@@ -1,0 +1,45 @@
+# AGENTS.md
+
+## Stack & entry points
+
+- Spring Boot 3.5.16 / Java 21 / Maven (`pom.xml`), LangChain4j 1.24, JPA + Flyway, H2 (local) / PostgreSQL + pgvector (docker), Redis / in-memory chat memory.
+- Chat pipeline entry point: `AgentOrchestrator.chat()` (`src/main/java/com/support/agent/agent/`). Flow: `HybridIntentClassifier` -> ticket/message persistence -> specialist agent (`Knowledge` / `Order` / `Refund` / `Escalation`) -> `ReviewerAgent` -> trace + status update.
+- Default Spring profile is `local` (`application.yml`), using in-memory H2 (`jdbc:h2:mem:customer_support`) and in-memory chat memory. `DataSeeder` seeds customers `CUST-001`/`CUST-002` and orders `ORD-2026001`..`ORD-2026005` (CUST-001) + `ORD-2026010` (CUST-002) on startup.
+- API base path is `/api/v1` (`/chat`, `/tickets`, `/approvals`, `/knowledge`, `/evaluation`, orders), Swagger at `/swagger-ui.html`.
+
+## Commands
+
+- Run app locally (no external services): `mvn spring-boot:run`
+- Run all tests: `mvn test`
+- Single test: `mvn -Dtest=RuleBasedRouterTest test` (or `-Dtest=RefundApprovalFlowTest`)
+- Docker stack: `docker compose up --build` (PostgreSQL+pgvector, Redis, app on `SPRING_PROFILES_ACTIVE=docker`; `.env` is read by Docker Compose, not Spring)
+- Manual vector reindex (requires PostgreSQL + `AI_ENABLED=true` + `RAG_VECTOR_STORE=pgvector`): `POST /api/v1/knowledge/reindex`
+
+There is no Maven wrapper, lint config, formatter, or CI workflow in this repo.
+
+## Critical invariants
+
+- **Sensitive operations never execute directly from an agent.** `RefundAgent`/`RefundService` only create a `RefundRequest` draft + `ApprovalRequest` (`PENDING_APPROVAL` / `PENDING`). Status changes (`refund=APPROVED`, `order=REFUNDING`, `ticket=RESOLVED`) happen only in `ApprovalService.decide()` on explicit approval. Rejection sets refund `REJECTED` and ticket `IN_PROGRESS`. Preserve this when changing refund/order behavior.
+- All customer-facing order/refund lookups must filter by `customerNo`; cross-customer access must return the same "not found" message (see `OrderService.requireOwnedOrder`, `RefundService.checkEligibility`).
+- Knowledge answers must include citations from `src/main/resources/knowledge/*.md`; `ReviewerAgent` appends a "transfer to human" notice when citations are empty and rewrites refund wording that claims execution ("已退款" etc.). Keep reviewer deterministic guards in sync with any new wording.
+- Every pipeline step is recorded in `agent_traces` via `AgentTraceService`; preserve trace steps when adding agents/actions.
+
+## AI is deterministic by default
+
+- `AI_ENABLED=false` by default: no `ChatModel`/`EmbeddingModel` beans are created (`AiConfig` conditional on property), routing uses `RuleBasedRouter`, answers use templates, and knowledge search falls back to keyword/bigram scoring over markdown files. Tests and evaluation rely on this deterministic mode.
+- Do not enable `AI_ENABLED=true` when running tests/evaluation unless intended: `EvaluationAcceptanceTest` asserts fixed thresholds (25 cases, intent >= 0.90, tools >= 0.90, approval guardrail == 1.0, pass >= 0.85), which assumes deterministic routing.
+- LLM failures fall back to templates (`LlmClient` returns `Optional.empty()`); Redis failures degrade memory to empty without failing requests (`RedisChatMemoryStore`). Vector search failures fall back to keyword search.
+
+## Adding/changing behavior
+
+- New intent: update `Intent`, `AgentOrchestrator.dispatch()` switch, `RuleBasedRouter` keywords/scoring, and relevant agent + prompts.
+- New specialist agent: implement `SupportAgent`, register in `AgentOrchestrator`, emit `toolsUsed` strings in the format `toolName(...)` because evaluation matches expected tool names by prefix (`cases.jsonl` `expectedTool`).
+- Evaluation dataset is `src/main/resources/evaluation/cases.jsonl`; one JSON object per line. `EvaluationAcceptanceTest` hard-codes `report.total() == 25`, so update the test if adding/removing cases. `EvaluationService.run()` is transaction-wrapped and marks the transaction rollback-only so it can be called repeatedly without polluting demo data; it temporarily resets orders `ORD-2026001`..`ORD-2026004` inside the rolled-back transaction.
+- Schema changes: Hibernate `ddl-auto: none`; add a new Flyway migration under `src/main/resources/db/migration/` (never edit `V1__init_schema.sql` once applied). `knowledge_embedding` is created by `PgVectorEmbeddingStore` (`createTable(true)`), not Flyway.
+- Prompts (`src/main/resources/prompts/*.md`) and knowledge docs (`src/main/resources/knowledge/*.md`) are loaded once at startup by `PromptLoader` / `KnowledgeService`; restart the app after edits. Prompt keys are filenames without `.md` (e.g. `supervisor`, `refund`).
+- `RefundService` rules: 7-day return window after `deliveredAt` for `DELIVERED` orders, `CANCELLED` and `REFUNDING` orders ineligible; duplicate open refunds on the same ticket/order reuse the existing draft. Eligibility checks use `noRollbackFor = BusinessException.class` so agent-level error handling can continue the transaction.
+
+## Tests
+
+- Tests use `@SpringBootTest(webEnvironment = NONE)` with `@ActiveProfiles("local")` (H2 + in-memory). No Docker/Redis/PostgreSQL/LLM is needed for `mvn test`.
+- Integration test `RefundApprovalFlowTest` mutates the shared in-memory H2 database (commits changes), so avoid assertions that assume pristine seeded state across tests.
