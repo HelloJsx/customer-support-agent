@@ -38,6 +38,7 @@ flowchart TD
 | 层级 | 选型 |
 |------|------|
 | 基础框架 | Spring Boot 3.5.16 / Java 21 |
+| 安全 | Spring Security（无状态 API Key + 服务间密钥鉴权） |
 | AI 编排 | LangChain4j 1.24（OpenAI-compatible ChatModel / EmbeddingModel / PgVector） |
 | 数据库 | PostgreSQL（生产）+ Flyway；H2（本地零依赖） |
 | 向量库 | PostgreSQL + pgvector（`knowledge_embedding` 表由 PgVectorEmbeddingStore 自动创建） |
@@ -59,7 +60,8 @@ src/main/java/com/support/agent
 │   ├── dto/        # API 入参/出参
 │   └── enums/      # 意图、工单状态、审批状态等
 ├── evaluation/     # 固定评估集执行器
-├── config/         # AI、Redis、OpenAPI、Demo 数据、Prompt 加载
+├── security/       # Spring Security 凭证注册、认证过滤器、客户数据隔离校验
+├── config/         # AI、Redis、Security、OpenAPI、Demo 数据、Prompt 加载
 └── common/         # 统一响应、异常、TraceId、订单号解析
 
 src/main/resources
@@ -90,6 +92,17 @@ mvn spring-boot:run
   - 用户名：`sa`，密码留空
 
 首次启动会自动建表并写入演示数据（客户 `CUST-001` 与 5 个订单）。
+
+本地 `local` profile 默认启用鉴权，并内置以下演示凭证（可通过环境变量覆盖）：
+
+| 身份 | 角色 | 请求头 | 本地默认密钥 |
+|------|------|--------|--------------|
+| 客户 API | `CUSTOMER`（绑定 `CUST-001`） | `X-API-Key` 或 `Authorization: Bearer` | `demo-customer-key` |
+| 客服 Agent | `AGENT` | `X-API-Key` 或 `Authorization: Bearer` | `demo-agent-key` |
+| 管理员 | `ADMIN` | `X-API-Key` 或 `Authorization: Bearer` | `demo-admin-key` |
+| 内部服务 | `SERVICE` | `X-Service-Key` | `demo-service-key` |
+
+> 本地仅用于演示。`docker` profile 默认不内置任何密钥，需在 `.env` 中配置 `CUSTOMER_API_KEY`、`AGENT_API_KEY`、`ADMIN_API_KEY`、`SERVICE_API_KEY`，未配置的凭证会被忽略（默认拒绝）。本地排障可临时设置 `SECURITY_ENABLED=false` 关闭鉴权。
 
 ### 4.2 Docker 一键启动（PostgreSQL + pgvector + Redis）
 
@@ -125,16 +138,29 @@ OpenAI 兼容端点均可，只需修改 `AI_BASE_URL`。使用 Ollama 时可指
 ```bash
 export RAG_VECTOR_STORE=pgvector
 # 启动后执行一次索引
-curl -X POST http://localhost:8080/api/v1/knowledge/reindex
+curl -X POST http://localhost:8080/api/v1/knowledge/reindex \
+  -H 'X-Service-Key: demo-service-key'
 ```
 
 ## 5. API 示例
+
+所有业务接口默认要求认证：外部/前端 API 使用 `X-API-Key`（或 `Authorization: Bearer <key>`），内部服务间调用使用 `X-Service-Key`。未认证返回 HTTP 401 + 业务码 `40100`，无权限返回 HTTP 403 + 业务码 `40300`。`/actuator/health`、`/actuator/info`、Swagger 文档与本地 H2 Console 保持公开。
+
+角色权限约定：
+
+| 角色 | 权限 |
+|------|------|
+| `CUSTOMER` | 对话、会话消息/记忆（仅限绑定 `customerNo`）、查询本客户订单 |
+| `AGENT` | 客户侧能力 + 工单列表/详情/创建/状态流转、审批单查询、知识检索 |
+| `ADMIN` | 全部管理能力，包括审批决策、知识重建索引、评估回归 |
+| `SERVICE` | 服务间调用：对话、订单、工单、知识检索/重建索引、评估；不能做审批决策 |
 
 ### 5.1 多轮对话
 
 ```bash
 curl -s -X POST http://localhost:8080/api/v1/chat \
   -H 'Content-Type: application/json' \
+  -H 'X-API-Key: demo-customer-key' \
   -d '{
     "customerNo": "CUST-001",
     "message": "我的订单 ORD-2026001 到哪了？"
@@ -148,16 +174,19 @@ curl -s -X POST http://localhost:8080/api/v1/chat \
 ```bash
 curl -s -X POST http://localhost:8080/api/v1/chat \
   -H 'Content-Type: application/json' \
+  -H 'X-API-Key: demo-customer-key' \
   -d '{"customerNo":"CUST-001","message":"我要退款，订单 ORD-2026001"}'
 ```
 
 响应中 `requiresApproval=true`，并返回 `approvalNo`。审批列表与决策：
 
 ```bash
-curl -s 'http://localhost:8080/api/v1/approvals?status=PENDING'
+curl -s 'http://localhost:8080/api/v1/approvals?status=PENDING' \
+  -H 'X-API-Key: demo-agent-key'
 
 curl -s -X POST http://localhost:8080/api/v1/approvals/{approvalNo}/decision \
   -H 'Content-Type: application/json' \
+  -H 'X-API-Key: demo-admin-key' \
   -d '{"approved":true,"decidedBy":"admin","comment":"符合 7 天无理由退货"}'
 ```
 
@@ -166,10 +195,11 @@ curl -s -X POST http://localhost:8080/api/v1/approvals/{approvalNo}/decision \
 ### 5.3 工单与轨迹
 
 ```bash
-curl -s 'http://localhost:8080/api/v1/tickets?status=WAITING_APPROVAL'
-curl -s http://localhost:8080/api/v1/tickets/{ticketNo}
-curl -s http://localhost:8080/api/v1/tickets/{ticketNo}/traces
-curl -s http://localhost:8080/api/v1/tickets/stats
+curl -s 'http://localhost:8080/api/v1/tickets?status=WAITING_APPROVAL' \
+  -H 'X-API-Key: demo-agent-key'
+curl -s http://localhost:8080/api/v1/tickets/{ticketNo} -H 'X-API-Key: demo-agent-key'
+curl -s http://localhost:8080/api/v1/tickets/{ticketNo}/traces -H 'X-API-Key: demo-agent-key'
+curl -s http://localhost:8080/api/v1/tickets/stats -H 'X-API-Key: demo-agent-key'
 ```
 
 ### 5.4 知识库检索
@@ -177,13 +207,15 @@ curl -s http://localhost:8080/api/v1/tickets/stats
 ```bash
 curl -s -X POST http://localhost:8080/api/v1/knowledge/search \
   -H 'Content-Type: application/json' \
+  -H 'X-API-Key: demo-customer-key' \
   -d '{"query":"退款多久到账？","topK":3}'
 ```
 
 ### 5.5 评估
 
 ```bash
-curl -s -X POST http://localhost:8080/api/v1/evaluation/run
+curl -s -X POST http://localhost:8080/api/v1/evaluation/run \
+  -H 'X-API-Key: demo-admin-key'
 ```
 
 返回意图准确率、工具调用率、审批护栏通过率、整体通过率与逐条明细。
@@ -223,10 +255,11 @@ mvn test
 1. `RuleBasedRouterTest`：路由规则单测（退款、订单、知识、升级）。
 2. `RefundApprovalFlowTest`：对话 → 退款草稿 → 审批通过 → 退款/订单/工单状态联动。
 3. `EvaluationAcceptanceTest`：25 条固定用例回归，断言意图准确率 ≥ 90%、审批护栏 100% 通过。
+4. `SecurityIntegrationTest`：401/403 统一响应、API Key / Bearer / 服务密钥认证、角色授权与客户数据隔离。
 
 ## 8. 生产化待办（骨架已留扩展点）
 
-- 接入 Spring Security / OAuth2，补齐租户与角色权限（当前按 `customerNo` 做数据隔离，但未做认证）。
+- 将静态 API Key / 服务密钥升级为 OAuth2 / JWT 与统一身份中心，支持密钥轮换、租户级角色与审计（当前已接入 Spring Security 无状态认证与角色授权）。
 - 审批执行接入真实支付/退款网关，增加幂等键与事务消息/Outbox。
 - 工单分配、SLA、通知、人工接管后台（P1）。
 - 流式输出（SSE）与前端聊天界面（P1）。

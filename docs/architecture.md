@@ -101,10 +101,13 @@ stateDiagram-v2
 
 ## 6. 安全边界
 
+- Spring Security 无状态过滤链：外部 API 使用 `X-API-Key` / `Authorization: Bearer`，服务间调用使用 `X-Service-Key`；未认证 401 / 无权限 403 均返回统一 `ApiResponse`。
+- 角色授权：`CUSTOMER` / `AGENT` / `ADMIN` / `SERVICE`；审批决策仅 `ADMIN`，重建索引与评估允许 `ADMIN` / `SERVICE`。
+- `CUSTOMER` 凭证绑定 `customerNo`，对话、会话记录与订单查询会校验归属，越权返回 403。
 - 所有订单查询校验 `customerNo`，越权查询统一返回“订单不存在”。
 - 退款只能生成草稿，审批通过后由服务端执行。
 - Reviewer 拦截“已退款 / 退款成功”等未授权表述。
-- 日志通过 `traceId` 串联，但不会记录 API Key 或完整模型请求（可通过 `app.ai.log-requests` 临时开启）。
+- 日志通过 `traceId` 串联，但不会记录 API Key、服务密钥或完整模型请求（可通过 `app.ai.log-requests` 临时开启）。
 
 ## 7. 后续演进
 

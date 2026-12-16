@@ -2,7 +2,7 @@
 
 ## Stack & entry points
 
-- Spring Boot 3.5.16 / Java 21 / Maven (`pom.xml`), LangChain4j 1.24, JPA + Flyway, H2 (local) / PostgreSQL + pgvector (docker), Redis / in-memory chat memory.
+- Spring Boot 3.5.16 / Java 21 / Maven (`pom.xml`), Spring Security (stateless API key + service key auth), LangChain4j 1.24, JPA + Flyway, H2 (local) / PostgreSQL + pgvector (docker), Redis / in-memory chat memory.
 - Chat pipeline entry point: `AgentOrchestrator.chat()` (`src/main/java/com/support/agent/agent/`). Flow: `HybridIntentClassifier` -> ticket/message persistence -> specialist agent (`Knowledge` / `Order` / `Refund` / `Escalation`) -> `ReviewerAgent` -> trace + status update.
 - Default Spring profile is `local` (`application.yml`), using in-memory H2 (`jdbc:h2:mem:customer_support`) and in-memory chat memory. `DataSeeder` seeds customers `CUST-001`/`CUST-002` and orders `ORD-2026001`..`ORD-2026005` (CUST-001) + `ORD-2026010` (CUST-002) on startup.
 - API base path is `/api/v1` (`/chat`, `/tickets`, `/approvals`, `/knowledge`, `/evaluation`, orders), Swagger at `/swagger-ui.html`.
@@ -21,6 +21,7 @@ There is no Maven wrapper, lint config, formatter, or CI workflow in this repo.
 
 - **Sensitive operations never execute directly from an agent.** `RefundAgent`/`RefundService` only create a `RefundRequest` draft + `ApprovalRequest` (`PENDING_APPROVAL` / `PENDING`). Status changes (`refund=APPROVED`, `order=REFUNDING`, `ticket=RESOLVED`) happen only in `ApprovalService.decide()` on explicit approval. Rejection sets refund `REJECTED` and ticket `IN_PROGRESS`. Preserve this when changing refund/order behavior.
 - All customer-facing order/refund lookups must filter by `customerNo`; cross-customer access must return the same "not found" message (see `OrderService.requireOwnedOrder`, `RefundService.checkEligibility`).
+- Spring Security is enabled by default (`SecurityConfig`, `app.security.*`). External API calls use `X-API-Key` or `Authorization: Bearer`, internal service calls use `X-Service-Key`; roles are `CUSTOMER`/`AGENT`/`ADMIN`/`SERVICE`. `CUSTOMER` keys bind to `customerNo` and `ClientAccessGuard` enforces ownership on chat/conversation/order controllers. Local profile seeds demo keys; docker profile has none by default (fail-closed). Keep new endpoints explicitly mapped in `SecurityConfig` and use `@PreAuthorize` for sensitive operations.
 - Knowledge answers must include citations from `src/main/resources/knowledge/*.md`; `ReviewerAgent` appends a "transfer to human" notice when citations are empty and rewrites refund wording that claims execution ("已退款" etc.). Keep reviewer deterministic guards in sync with any new wording.
 - Every pipeline step is recorded in `agent_traces` via `AgentTraceService`; preserve trace steps when adding agents/actions.
 
