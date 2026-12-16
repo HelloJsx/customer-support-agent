@@ -18,6 +18,22 @@ app:
     store: in-memory
   rag:
     vector-store: none
+  security:
+    api-clients:
+      - name: local-customer
+        key: ${CUSTOMER_API_KEY:demo-customer-key}
+        roles: [CUSTOMER]
+        customer-no: CUST-001
+      - name: local-agent
+        key: ${AGENT_API_KEY:demo-agent-key}
+        roles: [AGENT]
+      - name: local-admin
+        key: ${ADMIN_API_KEY:demo-admin-key}
+        roles: [ADMIN]
+    service-clients:
+      - name: local-internal-service
+        key: ${SERVICE_API_KEY:demo-service-key}
+        roles: [SERVICE]
 
 management:
   health:

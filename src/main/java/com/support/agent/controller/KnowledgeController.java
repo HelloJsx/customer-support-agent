@@ -9,6 +9,7 @@ import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -27,6 +28,7 @@ public class KnowledgeController {
         return ApiResponse.ok(knowledgeService.search(request.query(), request.topK()));
     }
 
+    @PreAuthorize("hasAnyRole('ADMIN', 'SERVICE')")
     @PostMapping("/reindex")
     public ApiResponse<ReindexResult> reindex() {
         return ApiResponse.ok(knowledgeService.reindex());

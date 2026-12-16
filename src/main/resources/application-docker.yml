@@ -18,6 +18,22 @@ app:
   rag:
     vector-store: ${RAG_VECTOR_STORE:pgvector}
     dimension: ${RAG_DIMENSION:1536}
+  security:
+    api-clients:
+      - name: customer-api
+        key: ${CUSTOMER_API_KEY:}
+        roles: [CUSTOMER]
+        customer-no: ${CUSTOMER_NO:CUST-001}
+      - name: support-agent
+        key: ${AGENT_API_KEY:}
+        roles: [AGENT]
+      - name: platform-admin
+        key: ${ADMIN_API_KEY:}
+        roles: [ADMIN]
+    service-clients:
+      - name: internal-service
+        key: ${SERVICE_API_KEY:}
+        roles: [SERVICE]
 
 management:
   health:

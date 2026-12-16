@@ -3,6 +3,7 @@ package com.support.agent.controller;
 import com.support.agent.common.api.ApiResponse;
 import com.support.agent.model.dto.order.LogisticsView;
 import com.support.agent.model.dto.order.OrderView;
+import com.support.agent.security.ClientAccessGuard;
 import com.support.agent.service.OrderService;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import java.util.List;
@@ -20,11 +21,13 @@ import org.springframework.web.bind.annotation.RestController;
 public class OrderController {
 
     private final OrderService orderService;
+    private final ClientAccessGuard accessGuard;
 
     @GetMapping("/orders/{orderNo}")
     public ApiResponse<OrderView> getOrder(
             @PathVariable String orderNo,
             @RequestParam String customerNo) {
+        accessGuard.requireCustomerAccess(customerNo);
         return ApiResponse.ok(orderService.getOrderView(orderNo, customerNo));
     }
 
@@ -32,11 +35,13 @@ public class OrderController {
     public ApiResponse<LogisticsView> getLogistics(
             @PathVariable String orderNo,
             @RequestParam String customerNo) {
+        accessGuard.requireCustomerAccess(customerNo);
         return ApiResponse.ok(orderService.getLogistics(orderNo, customerNo));
     }
 
     @GetMapping("/customers/{customerNo}/orders")
     public ApiResponse<List<OrderView>> customerOrders(@PathVariable String customerNo) {
+        accessGuard.requireCustomerAccess(customerNo);
         return ApiResponse.ok(orderService.ordersOf(customerNo));
     }
 }

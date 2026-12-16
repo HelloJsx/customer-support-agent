@@ -5,7 +5,9 @@ import com.support.agent.common.api.ApiResponse;
 import com.support.agent.model.dto.chat.ChatRequest;
 import com.support.agent.model.dto.chat.ChatResponse;
 import com.support.agent.model.dto.chat.MessageView;
+import com.support.agent.security.ClientAccessGuard;
 import com.support.agent.service.ConversationMemoryService;
+import com.support.agent.service.ConversationService;
 import com.support.agent.service.TicketService;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
@@ -27,21 +29,30 @@ public class ChatController {
 
     private final AgentOrchestrator orchestrator;
     private final TicketService ticketService;
+    private final ConversationService conversationService;
     private final ConversationMemoryService memoryService;
+    private final ClientAccessGuard accessGuard;
 
     @PostMapping
     public ApiResponse<ChatResponse> chat(@Valid @RequestBody ChatRequest request) {
+        accessGuard.requireCustomerAccess(request.customerNo());
         return ApiResponse.ok(orchestrator.chat(request));
     }
 
     @GetMapping("/{conversationId}/messages")
     public ApiResponse<List<MessageView>> history(@PathVariable String conversationId) {
+        requireConversationAccess(conversationId);
         return ApiResponse.ok(ticketService.messages(conversationId));
     }
 
     @DeleteMapping("/{conversationId}/memory")
     public ApiResponse<Void> clearMemory(@PathVariable String conversationId) {
+        requireConversationAccess(conversationId);
         memoryService.clear(conversationId);
         return ApiResponse.ok(null);
+    }
+
+    private void requireConversationAccess(String conversationId) {
+        accessGuard.requireCustomerAccess(conversationService.get(conversationId).getCustomerNo());
     }
 }

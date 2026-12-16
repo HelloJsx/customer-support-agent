@@ -6,6 +6,8 @@ public enum ErrorCode {
 
     BAD_REQUEST(40000, HttpStatus.BAD_REQUEST, "请求参数不合法"),
     VALIDATION_ERROR(40001, HttpStatus.BAD_REQUEST, "参数校验失败"),
+    UNAUTHENTICATED(40100, HttpStatus.UNAUTHORIZED, "未认证或凭证无效"),
+    FORBIDDEN(40300, HttpStatus.FORBIDDEN, "无权访问该资源"),
     NOT_FOUND(40400, HttpStatus.NOT_FOUND, "资源不存在"),
     INVALID_STATE(40900, HttpStatus.CONFLICT, "当前状态不允许该操作"),
     APPROVAL_REQUIRED(40901, HttpStatus.CONFLICT, "该操作需要人工审批"),

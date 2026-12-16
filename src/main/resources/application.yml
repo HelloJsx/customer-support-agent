@@ -55,6 +55,8 @@ app:
     store: ${MEMORY_STORE:in-memory}
     max-messages: 20
     ttl: 24h
+  security:
+    enabled: ${SECURITY_ENABLED:true}
 
 management:
   endpoints:

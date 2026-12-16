@@ -14,6 +14,7 @@ import java.util.List;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -46,6 +47,7 @@ public class ApprovalController {
         return ApiResponse.ok(approvalService.get(approvalNo));
     }
 
+    @PreAuthorize("hasRole('ADMIN')")
     @PostMapping("/{approvalNo}/decision")
     public ApiResponse<ApprovalView> decide(
             @PathVariable String approvalNo,

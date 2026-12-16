@@ -5,6 +5,7 @@ import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.embedding.EmbeddingModel;
 import dev.langchain4j.model.openai.OpenAiChatModel;
 import dev.langchain4j.model.openai.OpenAiEmbeddingModel;
+import com.support.agent.security.SecurityProperties;
 import dev.langchain4j.store.embedding.EmbeddingStore;
 import dev.langchain4j.store.embedding.pgvector.PgVectorEmbeddingStore;
 import javax.sql.DataSource;
@@ -19,7 +20,8 @@ import org.springframework.util.StringUtils;
  * evaluated in deterministic mode without any API key.
  */
 @Configuration
-@EnableConfigurationProperties({AiProperties.class, RagProperties.class, MemoryProperties.class, AgentProperties.class})
+@EnableConfigurationProperties({AiProperties.class, RagProperties.class, MemoryProperties.class,
+        AgentProperties.class, SecurityProperties.class})
 public class AiConfig {
 
     @Bean
