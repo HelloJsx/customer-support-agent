@@ -51,6 +51,9 @@ app:
   agent:
     reviewer-enabled: true
     seed-demo-data: true
+    # Tool-calling loop requires AI_ENABLED=true; disabled by default so deterministic mode is unchanged.
+    tool-loop-enabled: ${AGENT_TOOL_LOOP_ENABLED:false}
+    max-tool-rounds: 4
   memory:
     store: ${MEMORY_STORE:in-memory}
     max-messages: 20

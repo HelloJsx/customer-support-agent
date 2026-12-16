@@ -2,8 +2,11 @@ package com.support.agent.agent;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.support.agent.agent.loop.ToolLoopService;
+import com.support.agent.agent.loop.ToolLoopService.ToolLoopResult;
 import com.support.agent.common.exception.BusinessException;
 import com.support.agent.common.util.OrderNumbers;
+import com.support.agent.config.AgentProperties;
 import com.support.agent.config.PromptLoader;
 import com.support.agent.model.dto.order.LogisticsView;
 import com.support.agent.model.dto.order.OrderView;
@@ -11,6 +14,7 @@ import com.support.agent.model.enums.AgentType;
 import com.support.agent.model.enums.OrderStatus;
 import com.support.agent.service.LlmClient;
 import com.support.agent.service.OrderService;
+import com.support.agent.tool.OrderTool;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
@@ -32,9 +36,26 @@ public class OrderAgent implements SupportAgent {
     private final LlmClient llmClient;
     private final PromptLoader promptLoader;
     private final ObjectMapper objectMapper;
+    private final OrderTool orderTool;
+    private final ToolLoopService toolLoopService;
+    private final AgentProperties agentProperties;
 
     @Override
     public AgentResponse handle(AgentContext context) {
+        if (agentProperties.isToolLoopEnabled() && toolLoopService.isAvailable()) {
+            Optional<ToolLoopResult> agentic = toolLoopService.run(
+                    promptLoader.get("order-agentic"),
+                    context,
+                    orderTool.bindTo(context.getCustomerNo()));
+            if (agentic.isPresent()) {
+                return AgentResponse.builder()
+                        .agent(AgentType.ORDER)
+                        .content(agentic.get().answer())
+                        .toolsUsed(agentic.get().toolsUsed())
+                        .build();
+            }
+        }
+
         Optional<String> orderNo = OrderNumbers.extract(context.getUserMessage());
         if (orderNo.isEmpty()) {
             return AgentResponse.builder()
