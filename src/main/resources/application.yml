@@ -42,6 +42,8 @@ app:
     timeout: 60s
     max-retries: 2
     log-requests: false
+    input-cost-per-million-tokens: ${AI_INPUT_COST_PER_MILLION:0}
+    output-cost-per-million-tokens: ${AI_OUTPUT_COST_PER_MILLION:0}
   rag:
     vector-store: ${RAG_VECTOR_STORE:none}
     dimension: ${RAG_DIMENSION:1536}
@@ -54,6 +56,10 @@ app:
     # Tool-calling loop requires AI_ENABLED=true; disabled by default so deterministic mode is unchanged.
     tool-loop-enabled: ${AGENT_TOOL_LOOP_ENABLED:false}
     max-tool-rounds: 4
+    max-review-rounds: ${AGENT_MAX_REVIEW_ROUNDS:1}
+    # Parallel read-only secondary agents (ORDER / KNOWLEDGE) for mixed-intent requests.
+    parallel-agents-enabled: ${AGENT_PARALLEL_ENABLED:true}
+    parallel-agent-timeout: ${AGENT_PARALLEL_AGENT_TIMEOUT:30s}
   memory:
     store: ${MEMORY_STORE:in-memory}
     max-messages: 20

@@ -101,6 +101,24 @@ class SecurityIntegrationTest {
     }
 
     @Test
+    void usageEndpointRequiresStaffRole() throws Exception {
+        mockMvc.perform(get("/api/v1/usage/summary"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value(40100));
+
+        mockMvc.perform(get("/api/v1/usage/summary")
+                        .header("X-API-Key", "demo-customer-key"))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value(40300));
+
+        mockMvc.perform(get("/api/v1/usage/summary")
+                        .header("X-API-Key", "demo-agent-key"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data.byAgent").isArray());
+    }
+
+    @Test
     void adminKeyCanReachApprovalDecisionWhileAgentCannot() throws Exception {
         String body = """
                 {"approved":true,"decidedBy":"admin"}

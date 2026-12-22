@@ -1,5 +1,6 @@
 package com.support.agent.config;
 
+import java.time.Duration;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
@@ -15,4 +16,13 @@ public class AgentProperties {
     private boolean toolLoopEnabled = false;
 
     private int maxToolRounds = 4;
+
+    /** Maximum reviewer -> specialist revision rounds when an LLM is available. */
+    private int maxReviewRounds = 1;
+
+    /** Enables concurrent execution of read-only secondary intents (ORDER / KNOWLEDGE). */
+    private boolean parallelAgentsEnabled = true;
+
+    /** Maximum time to wait for secondary agents before returning the primary answer. */
+    private Duration parallelAgentTimeout = Duration.ofSeconds(30);
 }

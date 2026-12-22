@@ -46,5 +46,22 @@ class RuleBasedRouterTest {
         assertThat(decision.intent()).isEqualTo(Intent.KNOWLEDGE);
         assertThat(decision.confidence()).isEqualTo(0.3);
         assertThat(decision.reason()).isEqualTo("rule:fallback");
+        assertThat(decision.parallelIntents()).isEmpty();
+    }
+
+    @Test
+    void routesMixedOrderAndPolicyQuestionWithKnowledgeSecondary() {
+        RoutingDecision decision = router.route("订单 ORD-2026001 到哪了？退货政策是什么？");
+        assertThat(decision.intent()).isEqualTo(Intent.ORDER);
+        assertThat(decision.parallelIntents()).containsExactly(Intent.KNOWLEDGE);
+        assertThat(decision.reason()).contains("parallel=KNOWLEDGE");
+    }
+
+    @Test
+    void escalationNeverFansOutToSecondaryIntents() {
+        RoutingDecision decision = router.route("我要投诉，订单 ORD-2026001 的退货政策是什么？");
+        assertThat(decision.intent()).isEqualTo(Intent.ESCALATION);
+        assertThat(decision.parallelIntents()).isEmpty();
+        assertThat(decision.reason()).doesNotContain("parallel=");
     }
 }

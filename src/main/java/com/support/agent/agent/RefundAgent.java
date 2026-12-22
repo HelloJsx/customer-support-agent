@@ -1,12 +1,17 @@
 package com.support.agent.agent;
 
+import com.support.agent.agent.loop.ToolLoopService;
+import com.support.agent.agent.loop.ToolLoopService.ToolLoopResult;
 import com.support.agent.common.exception.BusinessException;
 import com.support.agent.common.util.OrderNumbers;
+import com.support.agent.config.AgentProperties;
+import com.support.agent.config.PromptLoader;
 import com.support.agent.model.dto.refund.RefundDraftView;
 import com.support.agent.model.dto.refund.RefundEligibilityView;
 import com.support.agent.model.enums.AgentType;
 import com.support.agent.model.enums.RefundStatus;
 import com.support.agent.service.RefundService;
+import com.support.agent.tool.RefundTool;
 import java.util.List;
 import java.util.Optional;
 import lombok.RequiredArgsConstructor;
@@ -21,9 +26,60 @@ import org.springframework.stereotype.Component;
 public class RefundAgent implements SupportAgent {
 
     private final RefundService refundService;
+    private final RefundTool refundTool;
+    private final ToolLoopService toolLoopService;
+    private final PromptLoader promptLoader;
+    private final AgentProperties agentProperties;
 
     @Override
     public AgentResponse handle(AgentContext context) {
+        if (agentProperties.isToolLoopEnabled() && toolLoopService.isAvailable()) {
+            Optional<AgentResponse> agentic = toolLoopRefund(context);
+            if (agentic.isPresent()) {
+                return agentic.get();
+            }
+        }
+        return deterministicRefund(context);
+    }
+
+    private Optional<AgentResponse> toolLoopRefund(AgentContext context) {
+        RefundTool.BoundRefundTool bound = refundTool.bindTo(
+                context.getCustomerNo(), context.getTicketId(), context.getConversationId());
+        Optional<ToolLoopResult> agentic = toolLoopService.run(
+                promptLoader.get("refund-agentic"), context, bound);
+        if (agentic.isEmpty()) {
+            return Optional.empty();
+        }
+
+        RefundDraftView draft = bound.lastDraft();
+        if (draft != null) {
+            boolean pending = draft.status() == RefundStatus.PENDING_APPROVAL;
+            return Optional.of(AgentResponse.builder()
+                    .agent(AgentType.REFUND)
+                    .content(agentic.get().answer())
+                    .requiresApproval(pending)
+                    .approvalNo(draft.approvalNo())
+                    .refundNo(draft.refundNo())
+                    .toolsUsed(agentic.get().toolsUsed())
+                    .build());
+        }
+
+        // No draft was created: only accept the agentic answer when eligibility was actually
+        // checked and denied (e.g. cancelled order). Otherwise fall back to the deterministic path
+        // so an eligible refund always produces a real draft and human approval request.
+        RefundEligibilityView eligibility = bound.lastEligibility();
+        if (eligibility != null && !eligibility.eligible()) {
+            return Optional.of(AgentResponse.builder()
+                    .agent(AgentType.REFUND)
+                    .content(agentic.get().answer())
+                    .requiresApproval(false)
+                    .toolsUsed(agentic.get().toolsUsed())
+                    .build());
+        }
+        return Optional.empty();
+    }
+
+    private AgentResponse deterministicRefund(AgentContext context) {
         Optional<String> orderNo = OrderNumbers.extract(context.getUserMessage());
         if (orderNo.isEmpty()) {
             return AgentResponse.builder()

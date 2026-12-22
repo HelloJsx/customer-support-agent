@@ -3,11 +3,14 @@ package com.support.agent.controller;
 import com.support.agent.common.api.ApiResponse;
 import com.support.agent.common.api.PageResult;
 import com.support.agent.model.dto.chat.AgentStepView;
+import com.support.agent.model.dto.chat.MessageView;
 import com.support.agent.model.dto.ticket.CreateTicketRequest;
+import com.support.agent.model.dto.ticket.HumanReplyRequest;
 import com.support.agent.model.dto.ticket.TicketDetailResponse;
 import com.support.agent.model.dto.ticket.TicketResponse;
 import com.support.agent.model.dto.ticket.UpdateTicketStatusRequest;
 import com.support.agent.model.enums.TicketStatus;
+import com.support.agent.security.AuthPrincipal;
 import com.support.agent.service.AgentTraceService;
 import com.support.agent.service.TicketService;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -19,6 +22,9 @@ import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
@@ -74,5 +80,33 @@ public class TicketController {
     @GetMapping("/{ticketNo}/traces")
     public ApiResponse<List<AgentStepView>> traces(@PathVariable String ticketNo) {
         return ApiResponse.ok(agentTraceService.byTicket(ticketService.getByTicketNo(ticketNo).getId()));
+    }
+
+    @PreAuthorize("hasAnyRole('AGENT', 'ADMIN')")
+    @PostMapping("/{ticketNo}/takeover")
+    public ApiResponse<TicketResponse> takeover(@PathVariable String ticketNo) {
+        return ApiResponse.ok(TicketResponse.from(ticketService.takeover(ticketNo, currentOperator())));
+    }
+
+    @PreAuthorize("hasAnyRole('AGENT', 'ADMIN')")
+    @PostMapping("/{ticketNo}/messages")
+    public ApiResponse<MessageView> humanReply(
+            @PathVariable String ticketNo,
+            @Valid @RequestBody HumanReplyRequest request) {
+        return ApiResponse.ok(ticketService.humanReply(ticketNo, currentOperator(), request.content()));
+    }
+
+    @PreAuthorize("hasAnyRole('AGENT', 'ADMIN')")
+    @PostMapping("/{ticketNo}/release")
+    public ApiResponse<TicketResponse> release(@PathVariable String ticketNo) {
+        return ApiResponse.ok(TicketResponse.from(ticketService.release(ticketNo, currentOperator())));
+    }
+
+    private String currentOperator() {
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        if (authentication != null && authentication.getPrincipal() instanceof AuthPrincipal principal) {
+            return principal.name();
+        }
+        return "human-agent";
     }
 }

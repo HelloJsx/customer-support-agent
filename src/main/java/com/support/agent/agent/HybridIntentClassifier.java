@@ -5,8 +5,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.support.agent.config.PromptLoader;
 import com.support.agent.model.enums.Intent;
 import com.support.agent.service.LlmClient;
+import java.util.ArrayList;
+import java.util.EnumSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -28,7 +32,7 @@ public class HybridIntentClassifier implements IntentClassifier {
     @Override
     public RoutingDecision classify(String message) {
         if (llmClient.available()) {
-            Optional<String> llmOutput = llmClient.complete(promptLoader.get("supervisor"), message);
+            Optional<String> llmOutput = llmClient.complete("SUPERVISOR", promptLoader.get("supervisor"), message);
             if (llmOutput.isPresent()) {
                 Optional<RoutingDecision> parsed = parse(llmOutput.get());
                 if (parsed.isPresent()) {
@@ -39,6 +43,8 @@ public class HybridIntentClassifier implements IntentClassifier {
         }
         return ruleBasedRouter.route(message);
     }
+
+    private static final Set<Intent> PARALLEL_ALLOWED = EnumSet.of(Intent.ORDER, Intent.KNOWLEDGE);
 
     private Optional<RoutingDecision> parse(String raw) {
         String json = stripCodeFence(raw);
@@ -51,11 +57,31 @@ public class HybridIntentClassifier implements IntentClassifier {
             Intent intent = Intent.valueOf(intentText);
             double confidence = Math.max(0.0, Math.min(1.0, node.path("confidence").asDouble(0.85)));
             String reason = node.path("reason").asText("llm");
-            return Optional.of(new RoutingDecision(intent, confidence, "llm:" + reason));
+            List<Intent> parallel = parseParallel(node.path("parallelIntents"), intent);
+            return Optional.of(new RoutingDecision(intent, confidence, "llm:" + reason, parallel));
         } catch (Exception ex) {
             log.debug("Invalid supervisor JSON: {}", ex.getMessage());
             return Optional.empty();
         }
+    }
+
+    private List<Intent> parseParallel(JsonNode arrayNode, Intent primary) {
+        if (arrayNode == null || !arrayNode.isArray()
+                || primary == Intent.ESCALATION || primary == Intent.UNKNOWN) {
+            return List.of();
+        }
+        List<Intent> result = new ArrayList<>();
+        for (JsonNode element : arrayNode) {
+            try {
+                Intent candidate = Intent.valueOf(element.asText("").trim().toUpperCase(Locale.ROOT));
+                if (candidate != primary && PARALLEL_ALLOWED.contains(candidate) && !result.contains(candidate)) {
+                    result.add(candidate);
+                }
+            } catch (IllegalArgumentException ignored) {
+                // Ignore unknown or non-read-only intents proposed by the model.
+            }
+        }
+        return List.copyOf(result);
     }
 
     private String stripCodeFence(String raw) {

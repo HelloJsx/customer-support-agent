@@ -1,0 +1,88 @@
+package com.support.agent.service;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.support.agent.agent.AgentOrchestrator;
+import com.support.agent.agent.ChatStreamListener;
+import com.support.agent.common.exception.BusinessException;
+import com.support.agent.common.exception.ErrorCode;
+import com.support.agent.model.dto.chat.ChatRequest;
+import com.support.agent.model.dto.chat.ChatResponse;
+import com.support.agent.model.dto.chat.StreamMeta;
+import jakarta.annotation.PreDestroy;
+import java.io.IOException;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.MediaType;
+import org.springframework.stereotype.Service;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+
+/**
+ * Bridges the blocking agent pipeline to Server-Sent Events on a virtual thread.
+ */
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class StreamingChatService {
+
+    private static final long SSE_TIMEOUT_MS = 120_000L;
+
+    private final AgentOrchestrator orchestrator;
+    private final ObjectMapper objectMapper;
+    private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+
+    public SseEmitter stream(ChatRequest request) {
+        SseEmitter emitter = new SseEmitter(SSE_TIMEOUT_MS);
+        emitter.onTimeout(emitter::complete);
+        emitter.onError(error -> log.debug("SSE connection error: {}", error.getMessage()));
+        executor.submit(() -> {
+            try {
+                orchestrator.chatStreaming(request, new ChatStreamListener() {
+                    @Override
+                    public void onMeta(StreamMeta meta) {
+                        send(emitter, "meta", meta);
+                    }
+
+                    @Override
+                    public void onToken(String delta) {
+                        send(emitter, "token", Map.of("delta", delta));
+                    }
+
+                    @Override
+                    public void onDone(ChatResponse response) {
+                        send(emitter, "done", response);
+                    }
+                });
+                emitter.complete();
+            } catch (BusinessException ex) {
+                sendError(emitter, ex.errorCode().code(), ex.getMessage());
+                emitter.complete();
+            } catch (Exception ex) {
+                log.error("Streaming chat failed", ex);
+                sendError(emitter, ErrorCode.INTERNAL_ERROR.code(), ErrorCode.INTERNAL_ERROR.defaultMessage());
+                emitter.complete();
+            }
+        });
+        return emitter;
+    }
+
+    private void send(SseEmitter emitter, String event, Object data) {
+        try {
+            String json = objectMapper.writeValueAsString(data);
+            emitter.send(SseEmitter.event().name(event).data(json, MediaType.APPLICATION_JSON));
+        } catch (IOException | IllegalStateException ex) {
+            log.debug("Failed to send SSE event '{}': {}", event, ex.getMessage());
+        }
+    }
+
+    private void sendError(SseEmitter emitter, int code, String message) {
+        send(emitter, "error", Map.of("code", code, "message", message == null ? "" : message));
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        executor.shutdownNow();
+    }
+}

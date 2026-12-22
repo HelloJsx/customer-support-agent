@@ -35,6 +35,22 @@ public class AgentTraceService {
     }
 
     @Transactional(readOnly = true)
+    public int nextStepNo(UUID ticketId) {
+        return agentTraceRepository.findByTicketIdOrderByStepNoAsc(ticketId).stream()
+                .mapToInt(AgentTrace::getStepNo)
+                .max()
+                .orElse(0) + 1;
+    }
+
+    @Transactional
+    public AgentStepView recordNext(UUID ticketId, String conversationId, AgentType agent,
+                                    String action, String inputSummary, String outputSummary,
+                                    String decision, long latencyMs) {
+        return record(ticketId, conversationId, nextStepNo(ticketId), agent, action,
+                inputSummary, outputSummary, decision, latencyMs);
+    }
+
+    @Transactional(readOnly = true)
     public List<AgentStepView> byTicket(UUID ticketId) {
         return agentTraceRepository.findByTicketIdOrderByStepNoAsc(ticketId).stream()
                 .map(trace -> new AgentStepView(

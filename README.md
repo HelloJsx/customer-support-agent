@@ -54,7 +54,7 @@ src/main/java/com/support/agent
 ├── tool/           # 暴露给 LangChain4j 的业务工具（@Tool）
 ├── service/        # 工单、退款、审批、订单、知识检索、LLM 客户端、评估
 ├── repository/     # Spring Data JPA
-├── controller/     # Chat / Ticket / Approval / Knowledge / Order / Evaluation
+├── controller/     # Chat / Ticket / Approval / Knowledge / Order / Evaluation / Usage
 ├── model/
 │   ├── entity/     # 持久化实体
 │   ├── dto/        # API 入参/出参
@@ -66,9 +66,10 @@ src/main/java/com/support/agent
 
 src/main/resources
 ├── application.yml / application-local.yml / application-docker.yml
-├── db/migration/   # Flyway V1 初始化脚本
+├── db/migration/   # Flyway V1 初始化、V2 人工接管、V3 Token 用量
 ├── knowledge/      # FAQ、退款、配送、保修知识文档
 ├── prompts/        # Supervisor / Knowledge / Order / Refund / Reviewer 提示词
+├── static/admin/   # 客服工作台（查看工单、人工接管、人工回复）
 └── evaluation/     # 25 条固定评估用例
 
 src/test/java         # 路由单测、退款审批集成测试、评估回归测试
@@ -222,6 +223,49 @@ curl -s -X POST http://localhost:8080/api/v1/evaluation/run \
 
 > 评估在单个事务内执行，结束后整体回滚，因此可重复运行且不会污染演示数据（订单状态会在评估事务内临时重置）。
 
+### 5.6 流式输出（SSE）
+
+```bash
+curl -N -X POST http://localhost:8080/api/v1/chat/stream \
+  -H 'Content-Type: application/json' \
+  -H 'X-API-Key: demo-customer-key' \
+  -d '{"customerNo":"CUST-001","message":"我的订单 ORD-2026001 到哪了？"}'
+```
+
+事件序列：`meta`（会话/工单/意图）→ 多个 `token`（`{"delta":"..."}`）→ `done`（完整 `ChatResponse`）；异常时返回 `error` 事件。配置 `AI_ENABLED=true` 且模型支持流式时逐 token 输出，确定性模式下按模板答案分段输出，事件格式一致。认证、客户隔离与同步 `/api/v1/chat` 相同。
+
+### 5.7 客服工作台与人工接管
+
+浏览器打开 <http://localhost:8080/admin/>，输入客服或管理员 API Key 后即可查看工单列表、详情（消息 / Agent 轨迹 / 审批单），执行人工接管、人工回复、交还 AI、状态流转与审批决策。
+
+对应接口（`AGENT` / `ADMIN`，服务密钥不可调用接管/回复）：
+
+```bash
+curl -X POST http://localhost:8080/api/v1/tickets/{ticketNo}/takeover -H 'X-API-Key: demo-agent-key'
+curl -X POST http://localhost:8080/api/v1/tickets/{ticketNo}/messages \
+  -H 'Content-Type: application/json' -H 'X-API-Key: demo-agent-key' \
+  -d '{"content":"您好，人工客服正在为您处理。"}'
+curl -X POST http://localhost:8080/api/v1/tickets/{ticketNo}/release -H 'X-API-Key: demo-agent-key'
+```
+
+接管后工单 `humanHandled=true`、`assignee/handledBy` 记录当前客服，客户继续发消息时 AI 暂停自动回复（仅落库并提示等待人工），人工回复以 `HUMAN_AGENT` 角色写入会话并同步记忆。点击“交还 AI”后恢复自动处理。
+
+### 5.8 Token 与成本统计
+
+```bash
+curl -s 'http://localhost:8080/api/v1/usage/summary' -H 'X-API-Key: demo-agent-key'
+curl -s 'http://localhost:8080/api/v1/usage/summary?from=2026-01-01T00:00:00Z&to=2026-12-31T23:59:59Z' \
+  -H 'X-API-Key: demo-admin-key'
+```
+
+返回调用次数、输入/输出/总 token、预估成本，以及按 Agent、按模型分组统计。单价通过环境变量 `AI_INPUT_COST_PER_MILLION`、`AI_OUTPUT_COST_PER_MILLION` 配置（每百万 token 价格，默认 0）；确定性模式不产生用量记录。LLM 调用（Supervisor、Knowledge/Order 润色、工具循环、并行 Agent、Reviewer 修正）的 token 用量在请求结束时写入 `llm_usage` 表。
+
+### 5.9 工具循环扩展与并行调度
+
+- 工具循环覆盖 `Order` / `Refund` / `Escalation`（统一由 `AGENT_TOOL_LOOP_ENABLED=true` 开启）：工具对象按请求在服务端绑定 `customerNo` / 工单 / 会话，模型无法伪造他人身份；退款工具只创建草稿与审批单，绝不直接执行退款；Escalation 未真正调用升级工具时自动回退确定性逻辑。
+- 同一轮模型返回多个工具调用时通过虚拟线程并发执行，结果按原请求顺序回填；单个工具调用保持内联执行。
+- 混合问题（如同时询问订单进度与退货政策）可并行调度只读专家 `ORDER` / `KNOWLEDGE`，主意图仍决定工单意图与审批护栏；`REFUND` / `ESCALATION` 永不作为并行副意图，写操作保持调用线程事务语义。响应按主意图优先合并答案、引用与 `toolsUsed`，轨迹记录 `parallel_agent` 与各 Agent 的 `tool_call`。可通过 `AGENT_PARALLEL_ENABLED`（默认 `true`）关闭，副 Agent 失败或超时（`AGENT_PARALLEL_AGENT_TIMEOUT`，默认 `30s`）时自动降级为主回复。
+
 ## 6. 数据模型
 
 | 表 | 说明 |
@@ -234,6 +278,7 @@ curl -s -X POST http://localhost:8080/api/v1/evaluation/run \
 | `agent_traces` | 每一步 Agent 决策、工具调用、耗时 |
 | `approval_requests` | 敏感操作审批单 |
 | `refund_requests` | 退款草稿与执行状态 |
+| `llm_usage` | 每次请求的 LLM Token 用量与预估成本 |
 | `knowledge_embedding` | pgvector 表，由应用启动时自动创建 |
 
 工单状态流转：
@@ -255,15 +300,31 @@ mvn test
 1. `RuleBasedRouterTest`：路由规则单测（退款、订单、知识、升级）。
 2. `RefundApprovalFlowTest`：对话 → 退款草稿 → 审批通过 → 退款/订单/工单状态联动。
 3. `EvaluationAcceptanceTest`：25 条固定用例回归，断言意图准确率 ≥ 90%、审批护栏 100% 通过。
-4. `SecurityIntegrationTest`：401/403 统一响应、API Key / Bearer / 服务密钥认证、角色授权与客户数据隔离。
+4. `SecurityIntegrationTest`：401/403 统一响应、API Key / Bearer / 服务密钥认证、角色授权、客户数据隔离与用量接口权限。
+5. `AdminTakeoverIntegrationTest`：人工接管、人工回复、AI 暂停/交还、终态工单拒绝接管与工作台页面访问。
+6. `StreamingChatIntegrationTest`：SSE `meta`/`token`/`done` 事件、流式内容与最终答案一致、流式接口认证与客户隔离。
+7. `ToolLoopIntegrationTest`：Order / Refund / Escalation 工具循环、提示注入隔离、退款草稿护栏、失败降级与 Token 用量/成本落库。
+8. `ReviewerAgentTest`：退款措辞与知识引用护栏、LLM 修正调用。
+9. `ToolLoopParallelToolExecutionTest`：同一轮多工具请求并发执行、结果顺序与耗时验证。
+10. `ParallelAgentDispatcherTest`：并行 Agent 合并、失败/超时降级、禁用开关与敏感意图过滤。
+11. `ParallelAgentIntegrationTest`：混合订单 + 政策问题并行调度、答案/引用/工具合并与 `parallel_agent` 轨迹。
+12. `LlmUsageServiceParallelTest`：并行工作线程中的 Token 用量归集与落库。
 
 ## 8. 生产化待办（骨架已留扩展点）
 
-- 将静态 API Key / 服务密钥升级为 OAuth2 / JWT 与统一身份中心，支持密钥轮换、租户级角色与审计（当前已接入 Spring Security 无状态认证与角色授权）。
+已完成 P1：
+
+- 流式输出（SSE，`POST /api/v1/chat/stream`；确定性模式分段输出，AI 模式支持逐 token）。
+- 简单管理后台（`/admin/` 查看工单、轨迹、审批）与人工接管 / 人工回复 / 交还 AI。
+- Token 与预估成本统计（`llm_usage` 表、`GET /api/v1/usage/summary`、按 Agent / 模型分组）。
+- 多 Agent 循环修正与并行编排：`Order` / `Refund` / `Escalation` LangChain4j 工具循环（默认关闭，`AGENT_TOOL_LOOP_ENABLED=true`）+ Reviewer 违规回传修订（`AGENT_MAX_REVIEW_ROUNDS`，默认 1）+ 多工具并发执行 + 只读 `ORDER` / `KNOWLEDGE` 并行调度（`AGENT_PARALLEL_ENABLED`，默认 `true`；超时 `AGENT_PARALLEL_AGENT_TIMEOUT`，默认 `30s`）。
+
+仍待扩展：
+
+- 可选的生产化增强：将静态 API Key / 服务密钥升级为可轮换、可吊销的凭证体系（如 API Key 数据库化管理，或接入 OAuth2 / JWT / 统一身份中心），支持租户级角色与审计（当前已接入 Spring Security 无状态认证与角色授权，演示与内部场景已够用）。
 - 审批执行接入真实支付/退款网关，增加幂等键与事务消息/Outbox。
-- 工单分配、SLA、通知、人工接管后台（P1）。
-- 流式输出（SSE）与前端聊天界面（P1）。
-- Token/成本统计、Micrometer 指标与链路追踪（P1）。
+- 工单分配、SLA、通知；管理后台前端体系化与多客服协同。
+- 前端聊天界面、Micrometer 指标与分布式链路追踪。
 - 向量索引增量更新与文档版本管理。
 - 评估集扩充到真实线上分布，并加入 LLM-as-judge 与人工抽检。
 

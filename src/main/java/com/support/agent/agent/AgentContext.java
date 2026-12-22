@@ -4,6 +4,7 @@ import com.support.agent.model.enums.Intent;
 import dev.langchain4j.data.message.ChatMessage;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Consumer;
 import lombok.Builder;
 import lombok.Getter;
 
@@ -24,4 +25,21 @@ public class AgentContext {
     private final UUID ticketId;
     private final String ticketNo;
     private final List<ChatMessage> history;
+    private final Consumer<String> tokenSink;
+
+    /** Returns a copy with token streaming disabled, used by agents running in parallel workers. */
+    public AgentContext withoutTokenSink() {
+        return AgentContext.builder()
+                .conversationId(conversationId)
+                .customerNo(customerNo)
+                .userMessage(userMessage)
+                .intent(intent)
+                .confidence(confidence)
+                .routingReason(routingReason)
+                .ticketId(ticketId)
+                .ticketNo(ticketNo)
+                .history(history)
+                .tokenSink(null)
+                .build();
+    }
 }

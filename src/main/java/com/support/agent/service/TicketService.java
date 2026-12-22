@@ -14,6 +14,7 @@ import com.support.agent.model.dto.ticket.TicketResponse;
 import com.support.agent.model.dto.ticket.UpdateTicketStatusRequest;
 import com.support.agent.model.entity.Ticket;
 import com.support.agent.model.entity.TicketMessage;
+import com.support.agent.model.enums.AgentType;
 import com.support.agent.model.enums.Intent;
 import com.support.agent.model.enums.MessageRole;
 import com.support.agent.model.enums.TicketPriority;
@@ -29,6 +30,7 @@ import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 import lombok.RequiredArgsConstructor;
@@ -56,6 +58,9 @@ public class TicketService {
     private final AgentTraceRepository agentTraceRepository;
     private final ApprovalRequestRepository approvalRequestRepository;
     private final ObjectMapper objectMapper;
+    private final AgentTraceService agentTraceService;
+    private final ConversationService conversationService;
+    private final ConversationMemoryService conversationMemoryService;
 
     @Transactional
     public Ticket findOrCreateActiveTicket(String conversationId, String customerNo, Intent intent, String message) {
@@ -96,8 +101,8 @@ public class TicketService {
     }
 
     @Transactional
-    public void appendMessage(UUID ticketId, String conversationId, MessageRole role, String content,
-                              List<Citation> citations, String agentName) {
+    public TicketMessage appendMessage(UUID ticketId, String conversationId, MessageRole role, String content,
+                                       List<Citation> citations, String agentName) {
         TicketMessage message = new TicketMessage();
         message.setTicketId(ticketId);
         message.setConversationId(conversationId);
@@ -105,7 +110,71 @@ public class TicketService {
         message.setContent(content);
         message.setAgentName(agentName);
         message.setCitations(writeCitations(citations));
-        ticketMessageRepository.save(message);
+        return ticketMessageRepository.save(message);
+    }
+
+    @Transactional(readOnly = true)
+    public Optional<Ticket> findActiveTicket(String conversationId) {
+        return ticketRepository.findTopByConversationIdAndStatusInOrderByCreatedAtDesc(
+                conversationId, ACTIVE_STATUSES);
+    }
+
+    @Transactional
+    public Ticket takeover(String ticketNo, String operator) {
+        Ticket ticket = getByTicketNo(ticketNo);
+        if (ticket.getStatus() == TicketStatus.RESOLVED || ticket.getStatus() == TicketStatus.CLOSED) {
+            throw BusinessException.invalidState("工单已结束，无法接管: " + ticketNo);
+        }
+        ticket.setHumanHandled(true);
+        ticket.setHandledBy(operator);
+        ticket.setAssignee(operator);
+        if (ticket.getStatus() == TicketStatus.PENDING || ticket.getStatus() == TicketStatus.ESCALATED) {
+            ticket.setStatus(TicketStatus.IN_PROGRESS);
+        }
+        ticket = ticketRepository.save(ticket);
+        agentTraceService.recordNext(ticket.getId(), ticket.getConversationId(), AgentType.HUMAN,
+                "human_takeover", operator, ticketNo, "taken_over", 0);
+        return ticket;
+    }
+
+    @Transactional
+    public MessageView humanReply(String ticketNo, String operator, String content) {
+        Ticket ticket = getByTicketNo(ticketNo);
+        requireTakeover(ticket, operator);
+        TicketMessage message = appendMessage(ticket.getId(), ticket.getConversationId(),
+                MessageRole.HUMAN_AGENT, content, List.of(), operator);
+        conversationMemoryService.addAssistantMessage(ticket.getConversationId(), content);
+        conversationService.touch(ticket.getConversationId(), content);
+        agentTraceService.recordNext(ticket.getId(), ticket.getConversationId(), AgentType.HUMAN,
+                "human_reply", truncate(content, 500), ticketNo, "replied", 0);
+        return toMessageView(message);
+    }
+
+    @Transactional
+    public Ticket release(String ticketNo, String operator) {
+        Ticket ticket = getByTicketNo(ticketNo);
+        if (!ticket.isHumanHandled()) {
+            throw BusinessException.invalidState("工单当前未由人工接管: " + ticketNo);
+        }
+        if (StringUtils.hasText(ticket.getHandledBy()) && !ticket.getHandledBy().equals(operator)) {
+            throw BusinessException.invalidState("工单已由 " + ticket.getHandledBy() + " 接管");
+        }
+        ticket.setHumanHandled(false);
+        ticket.setHandledBy(null);
+        ticket.setAssignee(null);
+        ticket = ticketRepository.save(ticket);
+        agentTraceService.recordNext(ticket.getId(), ticket.getConversationId(), AgentType.HUMAN,
+                "human_release", operator, ticketNo, "released", 0);
+        return ticket;
+    }
+
+    private void requireTakeover(Ticket ticket, String operator) {
+        if (!ticket.isHumanHandled()) {
+            throw BusinessException.invalidState("工单尚未人工接管，请先接管工单");
+        }
+        if (StringUtils.hasText(ticket.getHandledBy()) && !ticket.getHandledBy().equals(operator)) {
+            throw BusinessException.invalidState("工单已由 " + ticket.getHandledBy() + " 接管");
+        }
     }
 
     @Transactional

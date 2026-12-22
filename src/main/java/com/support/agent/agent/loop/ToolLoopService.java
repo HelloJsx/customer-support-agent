@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.support.agent.agent.AgentContext;
 import com.support.agent.agent.loop.ToolInvocationCollector.ToolInvocation;
 import com.support.agent.config.AgentProperties;
+import com.support.agent.service.LlmUsageService;
 import dev.langchain4j.agent.tool.Tool;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import dev.langchain4j.agent.tool.ToolSpecification;
@@ -24,6 +25,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
@@ -44,6 +49,7 @@ public class ToolLoopService {
     private final ObjectProvider<ChatModel> chatModelProvider;
     private final AgentProperties agentProperties;
     private final ObjectMapper objectMapper;
+    private final LlmUsageService llmUsageService;
 
     public boolean isAvailable() {
         return chatModelProvider.getIfAvailable() != null;
@@ -75,6 +81,10 @@ public class ToolLoopService {
                         .toolSpecifications(specifications)
                         .build();
                 ChatResponse response = chatModel.chat(request);
+                if (response != null) {
+                    String agentLabel = context.getIntent() == null ? "UNKNOWN" : context.getIntent().name();
+                    llmUsageService.record(agentLabel, response.modelName(), response.tokenUsage());
+                }
                 AiMessage aiMessage = response == null ? null : response.aiMessage();
                 if (aiMessage == null) {
                     return Optional.empty();
@@ -87,19 +97,61 @@ public class ToolLoopService {
                             : Optional.empty();
                 }
                 messages.add(aiMessage);
-                for (ToolExecutionRequest toolRequest : toolRequests) {
-                    long started = System.currentTimeMillis();
-                    String result = executeTool(executors, toolRequest);
-                    collector.record(toolRequest, result, System.currentTimeMillis() - started);
-                    messages.add(ToolExecutionResultMessage.from(toolRequest, result));
+                List<ToolExecutionOutcome> outcomes = executeTools(executors, toolRequests);
+                for (ToolExecutionOutcome outcome : outcomes) {
+                    collector.record(outcome.request(), outcome.result(), outcome.latencyMs());
+                    messages.add(ToolExecutionResultMessage.from(outcome.request(), outcome.result()));
                 }
             }
             log.warn("Tool loop exceeded {} rounds, falling back to deterministic path", maxRounds);
+            return Optional.empty();
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            log.warn("Tool loop interrupted, falling back to deterministic path");
             return Optional.empty();
         } catch (Exception ex) {
             log.warn("Tool loop failed, falling back to deterministic path: {}", ex.getMessage());
             return Optional.empty();
         }
+    }
+
+    /**
+     * Runs all tool calls requested in one model turn. Multiple independent calls execute
+     * concurrently on virtual threads, while results are collected and fed back to the model in
+     * the original request order so transcripts stay deterministic.
+     */
+    private List<ToolExecutionOutcome> executeTools(Map<String, ToolExecutor> executors,
+                                                    List<ToolExecutionRequest> requests)
+            throws InterruptedException {
+        if (requests.size() == 1) {
+            return List.of(executeTimed(executors, requests.get(0)));
+        }
+        ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+        try {
+            List<Future<ToolExecutionOutcome>> futures = new ArrayList<>(requests.size());
+            for (ToolExecutionRequest request : requests) {
+                futures.add(pool.submit(() -> executeTimed(executors, request)));
+            }
+            List<ToolExecutionOutcome> outcomes = new ArrayList<>(requests.size());
+            for (Future<ToolExecutionOutcome> future : futures) {
+                try {
+                    outcomes.add(future.get());
+                } catch (ExecutionException ex) {
+                    Throwable cause = ex.getCause() == null ? ex : ex.getCause();
+                    throw new IllegalStateException("Parallel tool execution failed: " + cause.getMessage(), cause);
+                }
+            }
+            return outcomes;
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private ToolExecutionOutcome executeTimed(Map<String, ToolExecutor> executors,
+                                              ToolExecutionRequest request) {
+        long started = System.currentTimeMillis();
+        String result = executeTool(executors, request);
+        return new ToolExecutionOutcome(request, result, System.currentTimeMillis() - started);
     }
 
     private String executeTool(Map<String, ToolExecutor> executors, ToolExecutionRequest request) {
@@ -126,6 +178,9 @@ public class ToolLoopService {
             }
         }
         return executors;
+    }
+
+    private record ToolExecutionOutcome(ToolExecutionRequest request, String result, long latencyMs) {
     }
 
     public record ToolLoopResult(String answer, List<ToolInvocation> invocations) {

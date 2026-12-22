@@ -2,9 +2,11 @@ package com.support.agent.config;
 
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.model.chat.ChatModel;
+import dev.langchain4j.model.chat.StreamingChatModel;
 import dev.langchain4j.model.embedding.EmbeddingModel;
 import dev.langchain4j.model.openai.OpenAiChatModel;
 import dev.langchain4j.model.openai.OpenAiEmbeddingModel;
+import dev.langchain4j.model.openai.OpenAiStreamingChatModel;
 import com.support.agent.security.SecurityProperties;
 import dev.langchain4j.store.embedding.EmbeddingStore;
 import dev.langchain4j.store.embedding.pgvector.PgVectorEmbeddingStore;
@@ -34,6 +36,19 @@ public class AiConfig {
                 .temperature(properties.getTemperature())
                 .timeout(properties.getTimeout())
                 .maxRetries(properties.getMaxRetries())
+                .logRequests(properties.isLogRequests())
+                .build();
+    }
+
+    @Bean
+    @ConditionalOnProperty(prefix = "app.ai", name = "enabled", havingValue = "true")
+    public StreamingChatModel streamingChatModel(AiProperties properties) {
+        return OpenAiStreamingChatModel.builder()
+                .baseUrl(properties.getBaseUrl())
+                .apiKey(properties.getApiKey())
+                .modelName(properties.getChatModel())
+                .temperature(properties.getTemperature())
+                .timeout(properties.getTimeout())
                 .logRequests(properties.isLogRequests())
                 .build();
     }

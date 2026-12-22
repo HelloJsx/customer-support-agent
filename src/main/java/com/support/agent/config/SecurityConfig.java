@@ -53,6 +53,8 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
                         .requestMatchers("/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**",
                                 "/h2-console/**", "/error").permitAll()
+                        // Static admin workbench shell; all data APIs remain authenticated.
+                        .requestMatchers(HttpMethod.GET, "/admin", "/admin/", "/admin/**").permitAll()
                         // Approval decision is admin-only; listing/detail is available to support staff.
                         .requestMatchers(HttpMethod.POST, "/api/v1/approvals/*/decision").hasRole("ADMIN")
                         .requestMatchers(HttpMethod.GET, "/api/v1/approvals", "/api/v1/approvals/**")
@@ -70,6 +72,8 @@ public class SecurityConfig {
                         .hasAnyRole("CUSTOMER", "AGENT", "ADMIN", "SERVICE")
                         // Ticket workbench endpoints are for support staff / internal services.
                         .requestMatchers("/api/v1/tickets", "/api/v1/tickets/**")
+                        .hasAnyRole("AGENT", "ADMIN", "SERVICE")
+                        .requestMatchers(HttpMethod.GET, "/api/v1/usage", "/api/v1/usage/**")
                         .hasAnyRole("AGENT", "ADMIN", "SERVICE")
                         .requestMatchers("/actuator/**").hasAnyRole("ADMIN", "SERVICE")
                         .anyRequest().authenticated())

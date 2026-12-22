@@ -4,6 +4,7 @@ import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
+import dev.langchain4j.model.output.TokenUsage;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -19,7 +20,11 @@ public class ScriptedToolLoopChatModel implements ChatModel {
     private final List<ChatRequest> requests = new ArrayList<>();
 
     public void enqueue(AiMessage message) {
-        script.add(message);
+        script.add(new ScriptedResponse(message, null));
+    }
+
+    public void enqueue(AiMessage message, TokenUsage usage) {
+        script.add(new ScriptedResponse(message, usage));
     }
 
     public void enqueueFailure(RuntimeException failure) {
@@ -45,6 +50,14 @@ public class ScriptedToolLoopChatModel implements ChatModel {
         if (next instanceof RuntimeException failure) {
             throw failure;
         }
-        return ChatResponse.builder().aiMessage((AiMessage) next).build();
+        ScriptedResponse scripted = (ScriptedResponse) next;
+        ChatResponse.Builder builder = ChatResponse.builder().aiMessage(scripted.message());
+        if (scripted.usage() != null) {
+            builder.tokenUsage(scripted.usage());
+        }
+        return builder.build();
+    }
+
+    private record ScriptedResponse(AiMessage message, TokenUsage usage) {
     }
 }

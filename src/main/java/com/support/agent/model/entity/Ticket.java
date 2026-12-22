@@ -50,6 +50,12 @@ public class Ticket extends BaseEntity {
     @Column(name = "resolution", columnDefinition = "TEXT")
     private String resolution;
 
+    @Column(name = "human_handled", nullable = false)
+    private boolean humanHandled = false;
+
+    @Column(name = "handled_by", length = 64)
+    private String handledBy;
+
     @Column(name = "closed_at")
     private Instant closedAt;
 }

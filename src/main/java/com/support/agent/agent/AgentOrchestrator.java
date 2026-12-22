@@ -1,9 +1,12 @@
 package com.support.agent.agent;
 
+import com.support.agent.agent.ParallelAgentDispatcher.AgentRun;
+import com.support.agent.agent.ParallelAgentDispatcher.DispatchOutcome;
 import com.support.agent.config.AgentProperties;
 import com.support.agent.model.dto.chat.AgentStepView;
 import com.support.agent.model.dto.chat.ChatRequest;
 import com.support.agent.model.dto.chat.ChatResponse;
+import com.support.agent.model.dto.chat.StreamMeta;
 import com.support.agent.model.entity.Conversation;
 import com.support.agent.model.entity.Ticket;
 import com.support.agent.model.enums.AgentType;
@@ -13,13 +16,23 @@ import com.support.agent.model.enums.TicketStatus;
 import com.support.agent.service.AgentTraceService;
 import com.support.agent.service.ConversationMemoryService;
 import com.support.agent.service.ConversationService;
+import com.support.agent.service.LlmUsageService;
 import com.support.agent.service.TicketService;
 import dev.langchain4j.data.message.ChatMessage;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.util.StringUtils;
 
 /**
  * Supervisor pipeline:
@@ -34,6 +47,8 @@ import org.springframework.transaction.annotation.Transactional;
 @RequiredArgsConstructor
 public class AgentOrchestrator {
 
+    private static final int STREAM_CHUNK_SIZE = 12;
+
     private final IntentClassifier intentClassifier;
     private final ConversationService conversationService;
     private final ConversationMemoryService conversationMemoryService;
@@ -44,14 +59,83 @@ public class AgentOrchestrator {
     private final RefundAgent refundAgent;
     private final EscalationAgent escalationAgent;
     private final ReviewerAgent reviewerAgent;
+    private final ParallelAgentDispatcher parallelAgentDispatcher;
     private final AgentProperties agentProperties;
+    private final LlmUsageService llmUsageService;
+    private final PlatformTransactionManager transactionManager;
 
     @Transactional
     public ChatResponse chat(ChatRequest request) {
+        llmUsageService.begin();
+        try {
+            return doChat(request);
+        } finally {
+            llmUsageService.clear();
+        }
+    }
+
+    private ChatResponse doChat(ChatRequest request) {
+        Prepared prepared = prepare(request, null, null);
+        if (prepared.humanResponse() != null) {
+            return prepared.humanResponse();
+        }
+        long agentStarted = System.currentTimeMillis();
+        DispatchOutcome outcome = dispatch(prepared.routing(), prepared.context());
+        long agentLatency = System.currentTimeMillis() - agentStarted;
+        return persistResponse(prepared, outcome, agentLatency);
+    }
+
+    /**
+     * Streaming variant: preparation and persistence run in short transactions while the agent
+     * dispatch (including LLM token streaming) runs outside any database transaction.
+     */
+    public ChatResponse chatStreaming(ChatRequest request, ChatStreamListener listener) {
+        llmUsageService.begin();
+        try {
+            TransactionTemplate tx = new TransactionTemplate(transactionManager);
+            AtomicBoolean streamed = new AtomicBoolean(false);
+            Prepared prepared = tx.execute(status -> prepare(request, listener, streamed));
+            if (prepared == null) {
+                throw new IllegalStateException("Failed to prepare chat request");
+            }
+            if (prepared.humanResponse() != null) {
+                ChatResponse human = prepared.humanResponse();
+                listener.onMeta(new StreamMeta(human.conversationId(), human.ticketNo(),
+                        human.intent(), human.confidence(), human.routingReason()));
+                emitChunks(human.answer(), listener);
+                listener.onDone(human);
+                return human;
+            }
+            listener.onMeta(new StreamMeta(prepared.conversationId(), prepared.ticket().getTicketNo(),
+                    prepared.routing().intent(), prepared.routing().confidence(), prepared.routing().reason()));
+            long agentStarted = System.currentTimeMillis();
+            DispatchOutcome outcome = dispatch(prepared.routing(), prepared.context());
+            long agentLatency = System.currentTimeMillis() - agentStarted;
+            ChatResponse response = tx.execute(status -> persistResponse(prepared, outcome, agentLatency));
+            if (response == null) {
+                throw new IllegalStateException("Failed to persist chat response");
+            }
+            if (!streamed.get()) {
+                emitChunks(response.answer(), listener);
+            }
+            listener.onDone(response);
+            return response;
+        } finally {
+            llmUsageService.clear();
+        }
+    }
+
+    private Prepared prepare(ChatRequest request, ChatStreamListener listener, AtomicBoolean streamed) {
         Conversation conversation = conversationService.getOrCreate(request.conversationId(), request.customerNo());
         String conversationId = conversation.getId();
         conversationMemoryService.addUserMessage(conversationId, request.message());
         List<ChatMessage> history = conversationMemoryService.history(conversationId);
+
+        Optional<Ticket> activeTicket = ticketService.findActiveTicket(conversationId);
+        if (activeTicket.isPresent() && activeTicket.get().isHumanHandled()) {
+            ChatResponse human = handleHumanHandled(activeTicket.get(), conversationId, request);
+            return new Prepared(conversationId, request, null, null, null, human, new ArrayList<>());
+        }
 
         long routeStarted = System.currentTimeMillis();
         RoutingDecision routing = intentClassifier.classify(request.message());
@@ -67,6 +151,15 @@ public class AgentOrchestrator {
                 ticket.getId(), conversationId, 1, AgentType.SUPERVISOR, "classify_intent",
                 request.message(), routing.intent().name(), routing.intent().name(), routeLatency));
 
+        Consumer<String> tokenSink = null;
+        if (listener != null) {
+            tokenSink = token -> {
+                if (StringUtils.hasText(token)) {
+                    streamed.set(true);
+                    listener.onToken(token);
+                }
+            };
+        }
         AgentContext context = AgentContext.builder()
                 .conversationId(conversationId)
                 .customerNo(request.customerNo())
@@ -77,62 +170,179 @@ public class AgentOrchestrator {
                 .ticketId(ticket.getId())
                 .ticketNo(ticket.getTicketNo())
                 .history(history)
+                .tokenSink(tokenSink)
                 .build();
+        return new Prepared(conversationId, request, routing, ticket, context, null, steps);
+    }
 
-        long agentStarted = System.currentTimeMillis();
-        AgentResponse draft = dispatch(routing.intent(), context);
-        long agentLatency = System.currentTimeMillis() - agentStarted;
+    private ChatResponse persistResponse(Prepared prepared, DispatchOutcome outcome, long agentLatency) {
+        Ticket ticket = prepared.ticket();
+        String conversationId = prepared.conversationId();
+        String userMessage = prepared.request().message();
+        List<AgentStepView> steps = prepared.steps();
+        AgentResponse draft = outcome.response();
 
-        int stepNo = 2;
-        for (String tool : draft.toolsUsed()) {
-            steps.add(agentTraceService.record(
-                    ticket.getId(), conversationId, stepNo++, draft.agent(), "tool_call",
-                    request.message(), tool, tool, 0));
+        StepCounter counter = new StepCounter(2);
+        if (outcome.parallel()) {
+            for (AgentRun run : outcome.runs()) {
+                String output = run.response() == null
+                        ? "no_response"
+                        : run.response().agent().name() + ":" + run.response().toolsUsed().size() + " tools";
+                steps.add(agentTraceService.record(
+                        ticket.getId(), conversationId, counter.next(), agentTypeFor(run.intent()),
+                        "parallel_agent", userMessage, output,
+                        run.failed() ? "failed" : "completed", run.latencyMs()));
+            }
+            for (AgentRun run : outcome.runs()) {
+                if (run.response() == null) {
+                    continue;
+                }
+                AgentType runAgent = agentTypeFor(run.intent());
+                for (String tool : run.response().toolsUsed()) {
+                    steps.add(agentTraceService.record(
+                            ticket.getId(), conversationId, counter.next(), runAgent, "tool_call",
+                            userMessage, tool, tool, 0));
+                }
+            }
+        } else {
+            for (String tool : draft.toolsUsed()) {
+                steps.add(agentTraceService.record(
+                        ticket.getId(), conversationId, counter.next(), draft.agent(), "tool_call",
+                        userMessage, tool, tool, 0));
+            }
         }
         steps.add(agentTraceService.record(
-                ticket.getId(), conversationId, stepNo++, draft.agent(), "draft_answer",
-                request.message(), draft.content(),
+                ticket.getId(), conversationId, counter.next(), draft.agent(), "draft_answer",
+                userMessage, draft.content(),
                 draft.requiresApproval() ? "approval_required" : "answered", agentLatency));
 
         AgentResponse reviewed = draft;
         if (agentProperties.isReviewerEnabled()) {
-            long reviewStarted = System.currentTimeMillis();
-            reviewed = reviewerAgent.review(context, draft);
-            long reviewLatency = System.currentTimeMillis() - reviewStarted;
-            steps.add(agentTraceService.record(
-                    ticket.getId(), conversationId, stepNo, AgentType.REVIEWER, "review_answer",
-                    draft.content(), reviewed.content(),
-                    reviewed.requiresApproval() ? "approval_required" : "approved", reviewLatency));
+            reviewed = reviewWithCorrection(
+                    ticket.getId(), conversationId, prepared.context(), draft, steps, counter);
         }
 
         ticketService.appendMessage(
                 ticket.getId(), conversationId, MessageRole.ASSISTANT,
                 reviewed.content(), reviewed.citations(), reviewed.agent().name());
         conversationMemoryService.addAssistantMessage(conversationId, reviewed.content());
-        conversationService.touch(conversationId, request.message());
-        updateTicketStatus(ticket, routing.intent(), reviewed);
+        conversationService.touch(conversationId, userMessage);
+        updateTicketStatus(ticket, prepared.routing().intent(), reviewed);
+        llmUsageService.flush(ticket.getId(), conversationId);
 
         return new ChatResponse(
                 conversationId,
                 ticket.getTicketNo(),
-                routing.intent(),
-                routing.confidence(),
-                routing.reason(),
+                prepared.routing().intent(),
+                prepared.routing().confidence(),
+                prepared.routing().reason(),
                 reviewed.content(),
                 reviewed.citations(),
                 reviewed.requiresApproval(),
                 reviewed.approvalNo(),
                 reviewed.refundNo(),
                 reviewed.toolsUsed(),
-                steps);
+                List.copyOf(steps),
+                false);
     }
 
-    private AgentResponse dispatch(Intent intent, AgentContext context) {
+    private AgentResponse reviewWithCorrection(UUID ticketId, String conversationId, AgentContext context,
+                                               AgentResponse draft, List<AgentStepView> steps, StepCounter counter) {
+        long reviewStarted = System.currentTimeMillis();
+        AgentResponse current = draft;
+        int round = 0;
+        Optional<String> violation = reviewerAgent.violation(context, current);
+        while (violation.isPresent() && round < agentProperties.getMaxReviewRounds()
+                && reviewerAgent.canRevise()) {
+            long reviseStarted = System.currentTimeMillis();
+            Optional<String> revised = reviewerAgent.revise(context, current, violation.get());
+            if (revised.isEmpty()) {
+                break;
+            }
+            round++;
+            current = withContent(current, revised.get());
+            long reviseLatency = System.currentTimeMillis() - reviseStarted;
+            steps.add(agentTraceService.record(
+                    ticketId, conversationId, counter.next(), current.agent(), "review_revision",
+                    draft.content(), current.content(), "revised_" + round, reviseLatency));
+            violation = reviewerAgent.violation(context, current);
+        }
+        AgentResponse reviewed = reviewerAgent.review(context, current);
+        long reviewLatency = System.currentTimeMillis() - reviewStarted;
+        steps.add(agentTraceService.record(
+                ticketId, conversationId, counter.next(), AgentType.REVIEWER, "review_answer",
+                draft.content(), reviewed.content(),
+                reviewed.requiresApproval() ? "approval_required" : "approved", reviewLatency));
+        return reviewed;
+    }
+
+    private AgentResponse withContent(AgentResponse response, String content) {
+        return AgentResponse.builder()
+                .agent(response.agent())
+                .content(content)
+                .citations(response.citations())
+                .requiresApproval(response.requiresApproval())
+                .approvalNo(response.approvalNo())
+                .refundNo(response.refundNo())
+                .toolsUsed(response.toolsUsed())
+                .build();
+    }
+
+    private void emitChunks(String answer, ChatStreamListener listener) {
+        if (!StringUtils.hasText(answer)) {
+            return;
+        }
+        for (int i = 0; i < answer.length(); i += STREAM_CHUNK_SIZE) {
+            listener.onToken(answer.substring(i, Math.min(answer.length(), i + STREAM_CHUNK_SIZE)));
+        }
+    }
+
+    private ChatResponse handleHumanHandled(Ticket ticket, String conversationId, ChatRequest request) {
+        ticketService.appendMessage(ticket.getId(), conversationId, MessageRole.USER,
+                request.message(), List.of(), null);
+        int stepNo = agentTraceService.nextStepNo(ticket.getId());
+        AgentStepView step = agentTraceService.record(
+                ticket.getId(), conversationId, stepNo, AgentType.HUMAN, "human_pending",
+                request.message(), "handled_by:" + ticket.getHandledBy(), "handled_by_human", 0);
+        conversationService.touch(conversationId, request.message());
+        String answer = "当前会话已由人工客服 " + ticket.getHandledBy() + " 接管，请等待人工回复。";
+        return new ChatResponse(
+                conversationId,
+                ticket.getTicketNo(),
+                ticket.getIntent(),
+                1.0,
+                "human_takeover",
+                answer,
+                List.of(),
+                false,
+                null,
+                null,
+                List.of(),
+                List.of(step),
+                true);
+    }
+
+    private DispatchOutcome dispatch(RoutingDecision routing, AgentContext context) {
+        return parallelAgentDispatcher.dispatch(
+                routing.intent(), routing.parallelIntents(), context, agentsByIntent());
+    }
+
+    private Map<Intent, SupportAgent> agentsByIntent() {
+        Map<Intent, SupportAgent> agents = new EnumMap<>(Intent.class);
+        agents.put(Intent.KNOWLEDGE, knowledgeAgent);
+        agents.put(Intent.ORDER, orderAgent);
+        agents.put(Intent.REFUND, refundAgent);
+        agents.put(Intent.ESCALATION, escalationAgent);
+        agents.put(Intent.UNKNOWN, escalationAgent);
+        return agents;
+    }
+
+    private AgentType agentTypeFor(Intent intent) {
         return switch (intent) {
-            case KNOWLEDGE -> knowledgeAgent.handle(context);
-            case ORDER -> orderAgent.handle(context);
-            case REFUND -> refundAgent.handle(context);
-            case ESCALATION, UNKNOWN -> escalationAgent.handle(context);
+            case KNOWLEDGE -> AgentType.KNOWLEDGE;
+            case ORDER -> AgentType.ORDER;
+            case REFUND -> AgentType.REFUND;
+            case ESCALATION, UNKNOWN -> AgentType.ESCALATION;
         };
     }
 
@@ -147,5 +357,27 @@ public class AgentOrchestrator {
             return;
         }
         ticketService.markInProgress(ticket);
+    }
+
+    private record Prepared(
+            String conversationId,
+            ChatRequest request,
+            RoutingDecision routing,
+            Ticket ticket,
+            AgentContext context,
+            ChatResponse humanResponse,
+            List<AgentStepView> steps) {
+    }
+
+    private static final class StepCounter {
+        private int current;
+
+        private StepCounter(int start) {
+            this.current = start;
+        }
+
+        private int next() {
+            return current++;
+        }
     }
 }

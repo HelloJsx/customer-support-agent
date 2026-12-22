@@ -1,17 +1,19 @@
 package com.support.agent.tool;
 
-import com.support.agent.common.exception.BusinessException;
 import com.support.agent.model.dto.refund.RefundDraftView;
 import com.support.agent.model.dto.refund.RefundEligibilityView;
 import com.support.agent.service.RefundService;
 import dev.langchain4j.agent.tool.P;
 import dev.langchain4j.agent.tool.Tool;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
 /**
  * Refund tools. {@code draftRefund} only creates a pending approval; it never executes a refund.
+ * {@link #bindTo(String, UUID, String)} captures the authenticated customer, ticket and
+ * conversation server-side so the LLM can only choose the order number and reason.
  */
 @Component
 @RequiredArgsConstructor
@@ -19,25 +21,44 @@ public class RefundTool {
 
     private final RefundService refundService;
 
-    @Tool(name = "checkRefundEligibility", value = "判断订单是否满足退款条件，返回是否可退、原因和最大可退金额。")
-    public RefundEligibilityView checkRefundEligibility(
-            @P("订单号，例如 ORD-2026001") String orderNo,
-            @P("客户编号，例如 CUST-001") String customerNo) {
-        return refundService.checkEligibility(orderNo, customerNo);
+    public BoundRefundTool bindTo(String customerNo, UUID ticketId, String conversationId) {
+        return new BoundRefundTool(refundService, customerNo, ticketId, conversationId);
     }
 
-    @Tool(name = "draftRefund", value = "创建退款草稿并发起人工审批。该工具不会直接执行退款。")
-    public RefundDraftView draftRefund(
-            @P("订单号") String orderNo,
-            @P("客户编号") String customerNo,
-            @P("退款原因") String reason,
-            @P("关联工单 ID (UUID)") String ticketId,
-            @P("会话 ID") String conversationId) {
-        try {
-            return refundService.createDraft(
-                    orderNo, customerNo, reason, UUID.fromString(ticketId), conversationId);
-        } catch (IllegalArgumentException ex) {
-            throw BusinessException.badRequest("ticketId 不是合法的 UUID");
+    @RequiredArgsConstructor
+    public static class BoundRefundTool {
+
+        private final RefundService refundService;
+        private final String customerNo;
+        private final UUID ticketId;
+        private final String conversationId;
+        private final AtomicReference<RefundEligibilityView> lastEligibility = new AtomicReference<>();
+        private final AtomicReference<RefundDraftView> lastDraft = new AtomicReference<>();
+
+        @Tool(name = "checkRefundEligibility", value = "判断订单是否满足退款条件，返回是否可退、原因和最大可退金额。")
+        public RefundEligibilityView checkRefundEligibility(
+                @P("订单号，例如 ORD-2026001") String orderNo) {
+            RefundEligibilityView eligibility = refundService.checkEligibility(orderNo, customerNo);
+            lastEligibility.set(eligibility);
+            return eligibility;
+        }
+
+        @Tool(name = "draftRefund", value = "创建退款草稿并发起人工审批。该工具不会直接执行退款。")
+        public synchronized RefundDraftView draftRefund(
+                @P("订单号，例如 ORD-2026001") String orderNo,
+                @P("退款原因") String reason) {
+            RefundDraftView draft = refundService.createDraft(
+                    orderNo, customerNo, reason, ticketId, conversationId);
+            lastDraft.set(draft);
+            return draft;
+        }
+
+        public RefundDraftView lastDraft() {
+            return lastDraft.get();
+        }
+
+        public RefundEligibilityView lastEligibility() {
+            return lastEligibility.get();
         }
     }
 }

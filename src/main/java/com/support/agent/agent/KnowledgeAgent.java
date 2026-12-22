@@ -6,6 +6,7 @@ import com.support.agent.model.enums.AgentType;
 import com.support.agent.service.KnowledgeService;
 import com.support.agent.service.LlmClient;
 import java.util.List;
+import java.util.Optional;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
@@ -35,7 +36,7 @@ public class KnowledgeAgent implements SupportAgent {
         String answer = fallback;
         if (llmClient.available()) {
             String systemPrompt = promptLoader.get("knowledge") + "\n\n检索资料：\n" + formatContext(citations);
-            answer = llmClient.complete(systemPrompt, context.getHistory())
+            answer = completeAnswer(systemPrompt, context)
                     .filter(StringUtils::hasText)
                     .orElse(fallback);
         }
@@ -46,6 +47,13 @@ public class KnowledgeAgent implements SupportAgent {
                 .citations(citations)
                 .toolsUsed(List.of("knowledgeSearch"))
                 .build();
+    }
+
+    private Optional<String> completeAnswer(String systemPrompt, AgentContext context) {
+        if (context.getTokenSink() != null) {
+            return llmClient.completeStreaming("KNOWLEDGE", systemPrompt, context.getHistory(), context.getTokenSink());
+        }
+        return llmClient.complete("KNOWLEDGE", systemPrompt, context.getHistory());
     }
 
     private String composeExtractiveAnswer(List<Citation> citations) {

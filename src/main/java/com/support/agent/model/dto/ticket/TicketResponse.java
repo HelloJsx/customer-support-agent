@@ -18,6 +18,8 @@ public record TicketResponse(
         TicketPriority priority,
         String assignee,
         String resolution,
+        boolean humanHandled,
+        String handledBy,
         Instant createdAt,
         Instant updatedAt,
         Instant closedAt) {
@@ -34,6 +36,8 @@ public record TicketResponse(
                 ticket.getPriority(),
                 ticket.getAssignee(),
                 ticket.getResolution(),
+                ticket.isHumanHandled(),
+                ticket.getHandledBy(),
                 ticket.getCreatedAt(),
                 ticket.getUpdatedAt(),
                 ticket.getClosedAt());

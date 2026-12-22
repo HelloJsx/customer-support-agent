@@ -2,6 +2,7 @@ package com.support.agent.agent;
 
 import com.support.agent.common.util.OrderNumbers;
 import com.support.agent.model.enums.Intent;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import org.springframework.stereotype.Component;
@@ -71,7 +72,22 @@ public class RuleBasedRouter {
         double confidence = Math.min(0.95, 0.5 + (double) max / Math.max(1, total));
         String reason = String.format(
                 "rule:escalation=%d,refund=%d,order=%d,knowledge=%d", escalation, refund, order, knowledge);
-        return new RoutingDecision(intent, round(confidence), reason);
+
+        // Mixed read-only asks can run concurrently with the primary specialist. Sensitive intents
+        // (REFUND / ESCALATION) only ever run as the primary intent.
+        List<Intent> parallel = new ArrayList<>();
+        if (intent != Intent.ESCALATION && intent != Intent.UNKNOWN) {
+            if (intent != Intent.ORDER && order > 0) {
+                parallel.add(Intent.ORDER);
+            }
+            if (intent != Intent.KNOWLEDGE && knowledge >= 2) {
+                parallel.add(Intent.KNOWLEDGE);
+            }
+        }
+        if (!parallel.isEmpty()) {
+            reason = reason + ";parallel=" + parallel.stream().map(Enum::name).reduce((a, b) -> a + "," + b).orElse("");
+        }
+        return new RoutingDecision(intent, round(confidence), reason, parallel);
     }
 
     private int matches(String text, List<String> words) {

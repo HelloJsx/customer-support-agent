@@ -46,20 +46,21 @@ flowchart LR
 1. `ConversationService` 获取/创建会话，校验会话归属。
 2. `ConversationMemoryService` 写入用户消息并读取最近上下文。
 3. `HybridIntentClassifier` 路由：
-   - 有 LLM：使用 `supervisor.md` 提示词输出 JSON；解析失败自动回退规则。
-   - 无 LLM：`RuleBasedRouter` 基于关键词与订单号打分。
+   - 有 LLM：使用 `supervisor.md` 提示词输出 JSON（可选 `parallelIntents`）；解析失败自动回退规则。
+   - 无 LLM：`RuleBasedRouter` 基于关键词与订单号打分，可为混合问题补充只读副意图。
 4. `TicketService` 找到会话下活跃工单，或创建新工单。
 5. 持久化用户消息。
-6. 按意图分发到专家 Agent：
+6. `ParallelAgentDispatcher` 按意图分发到专家 Agent（专家只读即可并行的 `ORDER` / `KNOWLEDGE` 副意图使用虚拟线程并行，`REFUND` / `ESCALATION` 只作为主意图且写操作保持在调用线程事务内）：
    - `KnowledgeAgent`：向量检索或本地关键词检索，生成带引用的回答。
    - `OrderAgent`：解析订单号，调用订单/物流服务。
-   - `RefundAgent`：校验资格，创建退款草稿和审批单。
+   - `RefundAgent`：校验资格，创建退款草稿和审批单（绝不执行退款）。
    - `EscalationAgent`：标记工单升级到人工队列。
-7. `ReviewerAgent` 做确定性护栏检查（敏感操作、退款措辞、引用缺失）。
+   - 开启 `AGENT_TOOL_LOOP_ENABLED=true` 时，Order / Refund / Escalation 通过 LangChain4j 工具循环调用服务端绑定的 `@Tool`；同一轮多个工具请求并发执行、按请求顺序回填结果，失败或无有效业务结果时回退确定性逻辑。
+7. `ReviewerAgent` 做确定性护栏检查（敏感操作、退款措辞、引用缺失），可用 LLM 做有限轮修正。
 8. 持久化 Agent 回复、更新工单状态、写入会话记忆。
-9. 返回 `ChatResponse`，包含完整 `trace`。
+9. 返回 `ChatResponse`（或经 SSE 输出 `meta` / `token` / `done`），包含完整 `trace`。
 
-每个步骤都会写入 `agent_traces`：`step_no`、`agent`、`action`、输入/输出摘要、`decision`、耗时。
+每个步骤都会写入 `agent_traces`：`step_no`、`agent`、`action`、输入/输出摘要、`decision`、耗时；并行调度额外记录 `parallel_agent` 步骤。
 
 ## 3. 人工审批状态机
 
@@ -98,6 +99,8 @@ stateDiagram-v2
 - **Redis 不可用**：记忆读写降级为空/忽略，工单消息仍完整落库。
 - **向量检索失败**：自动回退到关键词检索。
 - **知识库无命中**：明确告知无资料并提示转人工，不编造。
+- **工具循环失败 / 超轮次**：回退确定性 Agent；退款工具未成功生成草稿时同样回退确定性草稿流程。
+- **并行副 Agent 失败 / 超时**：只保留主回复，轨迹标记该副 Agent `failed`，不阻塞主流程。
 
 ## 6. 安全边界
 
@@ -111,7 +114,7 @@ stateDiagram-v2
 
 ## 7. 后续演进
 
-- 将 `AgentOrchestrator` 的 `switch` 分发替换为 LangChain4j `SupervisorAgent` / `sequence` 编排。
+- 将 `ParallelAgentDispatcher` 的分发替换为 LangChain4j `SupervisorAgent` / `sequence` 编排。
 - 审批执行改为事件驱动（Outbox + MQ），支持重试与幂等。
 - Tool 层接入真实订单/支付服务，并通过 AiServices 自动生成工具调用。
-- 增加 SSE 流式输出与前端工作台。
+- 补齐独立前端聊天界面与可观测性体系。

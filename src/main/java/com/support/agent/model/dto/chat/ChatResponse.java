@@ -15,5 +15,6 @@ public record ChatResponse(
         String approvalNo,
         String refundNo,
         List<String> toolsUsed,
-        List<AgentStepView> trace) {
+        List<AgentStepView> trace,
+        boolean handledByHuman) {
 }
