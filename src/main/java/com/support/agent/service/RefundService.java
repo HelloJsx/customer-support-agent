@@ -6,14 +6,12 @@ import com.support.agent.model.dto.refund.RefundEligibilityView;
 import com.support.agent.model.entity.ApprovalRequest;
 import com.support.agent.model.entity.CustomerOrder;
 import com.support.agent.model.entity.RefundRequest;
-import com.support.agent.model.entity.Ticket;
 import com.support.agent.model.enums.ApprovalActionType;
 import com.support.agent.model.enums.OrderStatus;
 import com.support.agent.model.enums.RefundStatus;
 import com.support.agent.model.enums.TicketStatus;
 import com.support.agent.repository.CustomerOrderRepository;
 import com.support.agent.repository.RefundRequestRepository;
-import com.support.agent.repository.TicketRepository;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
@@ -43,7 +41,7 @@ public class RefundService {
 
     private final CustomerOrderRepository orderRepository;
     private final RefundRequestRepository refundRepository;
-    private final TicketRepository ticketRepository;
+    private final TicketService ticketService;
     private final ApprovalService approvalService;
 
     @Transactional(readOnly = true, noRollbackFor = BusinessException.class)
@@ -111,10 +109,7 @@ public class RefundService {
         refund.setApprovalId(approval.getId());
         refund = refundRepository.save(refund);
 
-        ticketRepository.findById(ticketId).ifPresent(ticket -> {
-            ticket.setStatus(TicketStatus.WAITING_APPROVAL);
-            ticketRepository.save(ticket);
-        });
+        ticketService.transition(ticketId, TicketStatus.WAITING_APPROVAL);
 
         return new RefundDraftView(
                 refund.getRefundNo(),
@@ -150,7 +145,13 @@ public class RefundService {
     }
 
     private String nextRefundNo() {
-        return "R" + LocalDate.now().format(REFUND_DATE) + "-"
-                + Integer.toString(ThreadLocalRandom.current().nextInt(100000, 1000000));
+        for (int attempt = 0; attempt < 10; attempt++) {
+            String candidate = "R" + LocalDate.now().format(REFUND_DATE) + "-"
+                    + Integer.toString(ThreadLocalRandom.current().nextInt(100000, 1000000));
+            if (!refundRepository.existsByRefundNo(candidate)) {
+                return candidate;
+            }
+        }
+        throw BusinessException.invalidState("无法生成唯一退款单号，请重试");
     }
 }

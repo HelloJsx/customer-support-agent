@@ -81,6 +81,39 @@ stateDiagram-v2
 
 驳回则退款单变为 `REJECTED`，工单回到 `IN_PROGRESS`。
 
+审批执行与并发约束：
+
+- `ApprovalService` 通过 `ApprovalActionHandler` 策略按动作类型执行副作用，目前显式支持 `REFUND`；未知动作直接抛 `BusinessException.invalidState`（fail-closed），不会只记录日志就标记审批通过。
+- `decide()` 对审批单行加悲观锁（`PESSIMISTIC_WRITE`）并在同一事务内校验 `PENDING` 状态，重复或并发决策只有一次生效，其余返回“审批单已处理”。
+- 审批号 / 退款号 / 工单号在生成时做唯一性检查并重试，避免随机号冲突触发数据库唯一约束异常。
+
+工单状态机（所有状态变更统一经 `TicketService.transition()` 校验）：
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING
+    PENDING --> IN_PROGRESS
+    PENDING --> WAITING_APPROVAL
+    PENDING --> ESCALATED
+    PENDING --> RESOLVED
+    PENDING --> CLOSED
+    IN_PROGRESS --> WAITING_APPROVAL
+    IN_PROGRESS --> ESCALATED
+    IN_PROGRESS --> RESOLVED
+    IN_PROGRESS --> CLOSED
+    WAITING_APPROVAL --> IN_PROGRESS
+    WAITING_APPROVAL --> ESCALATED
+    WAITING_APPROVAL --> RESOLVED
+    WAITING_APPROVAL --> CLOSED
+    ESCALATED --> IN_PROGRESS
+    ESCALATED --> RESOLVED
+    ESCALATED --> CLOSED
+    RESOLVED --> CLOSED
+    CLOSED --> [*]
+```
+
+非法流转抛 `BusinessException.invalidState`；人工通过 `PATCH /api/v1/tickets/{ticketNo}/status` 变更状态时额外记录 `status_change` trace 步骤。`RESOLVED` / `CLOSED` 记录 `closedAt`，`CLOSED` 为终态。保留 `PENDING -> RESOLVED` 以兼容管理后台直接关闭新建工单的既有行为。
+
 ## 4. 记忆与持久化
 
 | 数据 | 存储 | 生命周期 |
@@ -94,13 +127,27 @@ stateDiagram-v2
 
 ## 5. 失败与降级
 
-- **无 API Key**：规则路由 + 模板回答，功能与审批链路不受影响。
-- **LLM 超时/异常**：`LlmClient` 捕获后返回空，Agent 使用模板答案。
+- **无 API Key / `AI_ENABLED=false`**：规则路由 + 模板回答 + 关键词检索，功能与审批链路不受影响。
+- **LLM 超时/异常/返回空**：`LlmClient` 返回空，Router 与各 Agent 自动回退规则/模板路径。
+- **Supervisor 输出非法 JSON / 未知意图**：`HybridIntentClassifier` 解析失败自动回退 `RuleBasedRouter`；LLM 给出的 `parallelIntents` 仅保留 `ORDER` / `KNOWLEDGE` 且去重，`ESCALATION` / `UNKNOWN` 主意图不并行。
 - **Redis 不可用**：记忆读写降级为空/忽略，工单消息仍完整落库。
-- **向量检索失败**：自动回退到关键词检索。
+- **向量检索失败**：自动回退到关键词/bigram 检索。
 - **知识库无命中**：明确告知无资料并提示转人工，不编造。
 - **工具循环失败 / 超轮次**：回退确定性 Agent；退款工具未成功生成草稿时同样回退确定性草稿流程。
 - **并行副 Agent 失败 / 超时**：只保留主回复，轨迹标记该副 Agent `failed`，不阻塞主流程。
+- **审批动作未注册处理器 / 重复决策**：未知动作 fail-closed 并回滚事务；重复或并发决策被拒绝，敏感操作最多执行一次。
+
+## 5.1 配置组合
+
+| 配置 | 默认 | 说明 |
+|------|------|------|
+| `AI_ENABLED` | `false` | 开启后才创建 Chat/Embedding 模型 Bean；测试与评估固定使用 `false` |
+| `AGENT_TOOL_LOOP_ENABLED` | `false` | 开启后 Order/Refund/Escalation 走 LangChain4j 工具循环，失败回退确定性逻辑 |
+| `AGENT_PARALLEL_ENABLED` | `true` | 允许只读 `ORDER` / `KNOWLEDGE` 副意图并行；关闭后串行/仅主意图 |
+| `AGENT_PARALLEL_AGENT_TIMEOUT` | `30s` | 副 Agent 超时后丢弃其答案并记录 `failed` |
+| `AGENT_REVIEWER_ENABLED` | `true` | 确定性 Reviewer 护栏；LLM 修正额外受 `AGENT_MAX_REVIEW_ROUNDS` 约束 |
+| `RAG_VECTOR_STORE` | `none` | 可选 `pgvector`（docker）；未启用或向量不可用时自动回退关键词/bigram 检索 |
+| `MEMORY_STORE` | `in-memory`（local） | `docker` 使用 `redis`；Redis 不可用时读写降级为空 |
 
 ## 6. 安全边界
 

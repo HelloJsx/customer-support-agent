@@ -281,13 +281,18 @@ curl -s 'http://localhost:8080/api/v1/usage/summary?from=2026-01-01T00:00:00Z&to
 | `llm_usage` | 每次请求的 LLM Token 用量与预估成本 |
 | `knowledge_embedding` | pgvector 表，由应用启动时自动创建 |
 
-工单状态流转：
+工单状态流转（`TicketService.transition` 统一校验，非法流转返回业务错误；`RESOLVED` / `CLOSED` 为终态，`CLOSED` 不可再变更）：
 
 ```text
-PENDING -> IN_PROGRESS -> RESOLVED / CLOSED
-                 |-> WAITING_APPROVAL -> RESOLVED / IN_PROGRESS
-                 |-> ESCALATED -> RESOLVED / CLOSED
+PENDING -----------> IN_PROGRESS / WAITING_APPROVAL / ESCALATED / RESOLVED / CLOSED
+IN_PROGRESS -------> WAITING_APPROVAL / ESCALATED / RESOLVED / CLOSED
+WAITING_APPROVAL --> IN_PROGRESS / ESCALATED / RESOLVED / CLOSED
+ESCALATED ---------> IN_PROGRESS / RESOLVED / CLOSED
+RESOLVED ----------> CLOSED
+CLOSED ------------> (终态)
 ```
+
+人工通过 `PATCH /api/v1/tickets/{ticketNo}/status` 变更状态时会记录 `status_change` trace 步骤。审批决策通过 `ApprovalRequest` 行级悲观锁保证重复/并发决策仅执行一次；未知审批动作 fail-closed 返回“暂不支持”。
 
 ## 7. 测试与评估
 
@@ -297,18 +302,33 @@ mvn test
 
 包含：
 
-1. `RuleBasedRouterTest`：路由规则单测（退款、订单、知识、升级）。
+1. `RuleBasedRouterTest` / `HybridIntentClassifierTest`：路由规则与 LLM JSON 解析单测（退款政策类问题、混合意图、LLM 异常/非法输出回退、敏感意图不并行）。
 2. `RefundApprovalFlowTest`：对话 → 退款草稿 → 审批通过 → 退款/订单/工单状态联动。
 3. `EvaluationAcceptanceTest`：25 条固定用例回归，断言意图准确率 ≥ 90%、审批护栏 100% 通过。
 4. `SecurityIntegrationTest`：401/403 统一响应、API Key / Bearer / 服务密钥认证、角色授权、客户数据隔离与用量接口权限。
 5. `AdminTakeoverIntegrationTest`：人工接管、人工回复、AI 暂停/交还、终态工单拒绝接管与工作台页面访问。
 6. `StreamingChatIntegrationTest`：SSE `meta`/`token`/`done` 事件、流式内容与最终答案一致、流式接口认证与客户隔离。
 7. `ToolLoopIntegrationTest`：Order / Refund / Escalation 工具循环、提示注入隔离、退款草稿护栏、失败降级与 Token 用量/成本落库。
-8. `ReviewerAgentTest`：退款措辞与知识引用护栏、LLM 修正调用。
+8. `ReviewerAgentTest`：退款措辞（含“退款成功”等变体）与知识引用护栏、LLM 修正调用、合法审批草稿不误伤。
 9. `ToolLoopParallelToolExecutionTest`：同一轮多工具请求并发执行、结果顺序与耗时验证。
 10. `ParallelAgentDispatcherTest`：并行 Agent 合并、失败/超时降级、禁用开关与敏感意图过滤。
 11. `ParallelAgentIntegrationTest`：混合订单 + 政策问题并行调度、答案/引用/工具合并与 `parallel_agent` 轨迹。
 12. `LlmUsageServiceParallelTest`：并行工作线程中的 Token 用量归集与落库。
+13. `AgentContractTest`：Knowledge / Order / Refund / Escalation 契约测试（引用、越权统一提示、只建草稿、实际升级）。
+14. `ApprovalAndTicketStateTest`：重复/并发审批幂等、未知审批动作 fail-closed、工单状态机校验与 `status_change` 轨迹。
+
+### 配置组合与降级路径
+
+| 配置 | 默认 | 行为 |
+|------|------|------|
+| `AI_ENABLED` | `false` | 规则路由 + 模板回答 + 关键词检索；开启后使用 LLM Supervisor 与 Agent 润色，异常自动回退确定性路径 |
+| `AGENT_TOOL_LOOP_ENABLED` | `false` | 开启后 Order/Refund/Escalation 走 LangChain4j 工具循环；超轮次/失败/未实际升级时回退确定性逻辑 |
+| `AGENT_PARALLEL_ENABLED` | `true` | 只读 `ORDER` / `KNOWLEDGE` 副意图并行；副 Agent 失败/超时（`AGENT_PARALLEL_AGENT_TIMEOUT`，默认 `30s`）仅保留主回复并在轨迹标记 `failed` |
+| `AGENT_MAX_REVIEW_ROUNDS` | `1` | Reviewer 对违规措辞（未授权退款表述、知识引用缺失）回传修正的最大轮数；确定性护栏始终生效 |
+| `RAG_VECTOR_STORE` | `none` | 可选 `pgvector`（docker）；未启用/向量失败时回退关键词/bigram 检索，无命中不编造并建议转人工 |
+| `MEMORY_STORE` | `in-memory` | `docker` 使用 `redis`；Redis 不可用时记忆读写降级为空，消息仍落库 |
+
+Supervisor 返回非法 JSON、未知意图或空结果时自动回退 `RuleBasedRouter`；LLM 输出的 `parallelIntents` 仅保留 `ORDER` / `KNOWLEDGE` 且 `ESCALATION` / `UNKNOWN` 主意图不并行。
 
 ## 8. 生产化待办（骨架已留扩展点）
 

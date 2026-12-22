@@ -44,10 +44,12 @@ public class RuleBasedRouter {
         if (refund > 0 && matches(text, REFUND_ACTION_WORDS) > 0) {
             refund += 3;
         }
-        // "怎么退款 / 退款政策 / 退款多久到账" are knowledge questions, not refund actions.
-        if (refund > 0 && matches(text, HOW_TO_WORDS) > 0 && !containsAny(text, "帮我", "我要", "我想")) {
+        // "怎么退款 / 怎么申请退款 / 退款政策 / 退款多久到账" are knowledge questions, not
+        // refund actions unless the customer explicitly asks to act on their own behalf.
+        if (refund > 0 && matches(text, HOW_TO_WORDS) > 0
+                && !containsAny(text, "帮我", "我要", "我想", "给我")) {
             knowledge += 3;
-            refund = Math.max(0, refund - 2);
+            refund = Math.max(0, refund - 4);
         }
 
         Intent intent;

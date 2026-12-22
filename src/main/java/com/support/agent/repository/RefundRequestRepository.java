@@ -11,6 +11,8 @@ public interface RefundRequestRepository extends JpaRepository<RefundRequest, UU
 
     Optional<RefundRequest> findByRefundNo(String refundNo);
 
+    boolean existsByRefundNo(String refundNo);
+
     Optional<RefundRequest> findByApprovalId(UUID approvalId);
 
     Optional<RefundRequest> findFirstByTicketIdAndOrderNoAndStatusInOrderByCreatedAtDesc(

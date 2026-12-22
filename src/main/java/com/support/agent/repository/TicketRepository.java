@@ -13,6 +13,8 @@ public interface TicketRepository extends JpaRepository<Ticket, UUID> {
 
     Optional<Ticket> findByTicketNo(String ticketNo);
 
+    boolean existsByTicketNo(String ticketNo);
+
     Optional<Ticket> findTopByConversationIdAndStatusInOrderByCreatedAtDesc(
             String conversationId, Collection<TicketStatus> statuses);
 

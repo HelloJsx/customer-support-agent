@@ -31,6 +31,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 import lombok.RequiredArgsConstructor;
@@ -49,6 +50,20 @@ public class TicketService {
     private static final Logger log = LoggerFactory.getLogger(TicketService.class);
     private static final EnumSet<TicketStatus> ACTIVE_STATUSES = EnumSet.of(
             TicketStatus.PENDING, TicketStatus.IN_PROGRESS, TicketStatus.WAITING_APPROVAL, TicketStatus.ESCALATED);
+    private static final Map<TicketStatus, Set<TicketStatus>> ALLOWED_TRANSITIONS = Map.of(
+            TicketStatus.PENDING, EnumSet.of(
+                    TicketStatus.IN_PROGRESS, TicketStatus.WAITING_APPROVAL, TicketStatus.ESCALATED,
+                    TicketStatus.RESOLVED, TicketStatus.CLOSED),
+            TicketStatus.IN_PROGRESS, EnumSet.of(
+                    TicketStatus.WAITING_APPROVAL, TicketStatus.ESCALATED,
+                    TicketStatus.RESOLVED, TicketStatus.CLOSED),
+            TicketStatus.WAITING_APPROVAL, EnumSet.of(
+                    TicketStatus.IN_PROGRESS, TicketStatus.ESCALATED,
+                    TicketStatus.RESOLVED, TicketStatus.CLOSED),
+            TicketStatus.ESCALATED, EnumSet.of(
+                    TicketStatus.IN_PROGRESS, TicketStatus.RESOLVED, TicketStatus.CLOSED),
+            TicketStatus.RESOLVED, EnumSet.of(TicketStatus.CLOSED),
+            TicketStatus.CLOSED, EnumSet.noneOf(TicketStatus.class));
     private static final DateTimeFormatter TICKET_DATE = DateTimeFormatter.ofPattern("yyyyMMdd");
     private static final TypeReference<List<Citation>> CITATION_LIST = new TypeReference<>() {
     };
@@ -129,9 +144,10 @@ public class TicketService {
         ticket.setHandledBy(operator);
         ticket.setAssignee(operator);
         if (ticket.getStatus() == TicketStatus.PENDING || ticket.getStatus() == TicketStatus.ESCALATED) {
-            ticket.setStatus(TicketStatus.IN_PROGRESS);
+            ticket = transition(ticket, TicketStatus.IN_PROGRESS);
+        } else {
+            ticket = ticketRepository.save(ticket);
         }
-        ticket = ticketRepository.save(ticket);
         agentTraceService.recordNext(ticket.getId(), ticket.getConversationId(), AgentType.HUMAN,
                 "human_takeover", operator, ticketNo, "taken_over", 0);
         return ticket;
@@ -180,38 +196,67 @@ public class TicketService {
     @Transactional
     public Ticket updateStatus(String ticketNo, UpdateTicketStatusRequest request) {
         Ticket ticket = getByTicketNo(ticketNo);
-        ticket.setStatus(request.status());
+        TicketStatus previous = ticket.getStatus();
         if (StringUtils.hasText(request.assignee())) {
             ticket.setAssignee(request.assignee());
         }
         if (StringUtils.hasText(request.resolution())) {
             ticket.setResolution(request.resolution());
         }
-        if (request.status() == TicketStatus.RESOLVED || request.status() == TicketStatus.CLOSED) {
-            ticket.setClosedAt(Instant.now());
+        Ticket updated = transition(ticket, request.status());
+        if (previous != updated.getStatus()) {
+            agentTraceService.recordNext(updated.getId(), updated.getConversationId(), AgentType.HUMAN,
+                    "status_change", previous.name(), updated.getStatus().name(), "status_changed", 0);
+        }
+        return updated;
+    }
+
+    /**
+     * Validates and applies a ticket status transition. Keeps every status change (agent, approval
+     * and admin paths) inside the same explicit state machine.
+     */
+    @Transactional
+    public Ticket transition(Ticket ticket, TicketStatus target) {
+        if (target == null) {
+            throw BusinessException.badRequest("目标状态不能为空");
+        }
+        if (ticket.getStatus() != target) {
+            Set<TicketStatus> allowed = ALLOWED_TRANSITIONS.getOrDefault(ticket.getStatus(), Set.of());
+            if (!allowed.contains(target)) {
+                throw BusinessException.invalidState(
+                        "工单状态不允许从 " + ticket.getStatus() + " 变更为 " + target);
+            }
+            ticket.setStatus(target);
+            if (target == TicketStatus.RESOLVED || target == TicketStatus.CLOSED) {
+                ticket.setClosedAt(Instant.now());
+            }
         }
         return ticketRepository.save(ticket);
     }
 
     @Transactional
+    public Ticket transition(UUID ticketId, TicketStatus target) {
+        Ticket ticket = ticketRepository.findById(ticketId)
+                .orElseThrow(() -> BusinessException.notFound("工单不存在: " + ticketId));
+        return transition(ticket, target);
+    }
+
+    @Transactional
     public void markWaitingApproval(Ticket ticket) {
-        ticket.setStatus(TicketStatus.WAITING_APPROVAL);
-        ticketRepository.save(ticket);
+        transition(ticket, TicketStatus.WAITING_APPROVAL);
     }
 
     @Transactional
     public void markEscalated(Ticket ticket) {
-        ticket.setStatus(TicketStatus.ESCALATED);
         ticket.setPriority(TicketPriority.HIGH);
         ticket.setAssignee("human-queue");
-        ticketRepository.save(ticket);
+        transition(ticket, TicketStatus.ESCALATED);
     }
 
     @Transactional
     public void markInProgress(Ticket ticket) {
         if (ticket.getStatus() == TicketStatus.PENDING) {
-            ticket.setStatus(TicketStatus.IN_PROGRESS);
-            ticketRepository.save(ticket);
+            transition(ticket, TicketStatus.IN_PROGRESS);
         }
     }
 
@@ -304,8 +349,14 @@ public class TicketService {
     }
 
     private String nextTicketNo() {
-        return "T" + LocalDate.now().format(TICKET_DATE) + "-"
-                + Integer.toString(ThreadLocalRandom.current().nextInt(100000, 1000000));
+        for (int attempt = 0; attempt < 10; attempt++) {
+            String candidate = "T" + LocalDate.now().format(TICKET_DATE) + "-"
+                    + Integer.toString(ThreadLocalRandom.current().nextInt(100000, 1000000));
+            if (!ticketRepository.existsByTicketNo(candidate)) {
+                return candidate;
+            }
+        }
+        throw BusinessException.invalidState("无法生成唯一工单号，请重试");
     }
 
     private String truncate(String text, int maxLength) {

@@ -6,22 +6,19 @@ import com.support.agent.common.exception.BusinessException;
 import com.support.agent.model.dto.approval.ApprovalDecisionRequest;
 import com.support.agent.model.dto.approval.ApprovalView;
 import com.support.agent.model.entity.ApprovalRequest;
-import com.support.agent.model.entity.RefundRequest;
 import com.support.agent.model.entity.Ticket;
 import com.support.agent.model.entity.TicketMessage;
 import com.support.agent.model.enums.ApprovalActionType;
 import com.support.agent.model.enums.ApprovalStatus;
 import com.support.agent.model.enums.MessageRole;
-import com.support.agent.model.enums.RefundStatus;
 import com.support.agent.model.enums.TicketStatus;
 import com.support.agent.repository.ApprovalRequestRepository;
-import com.support.agent.repository.CustomerOrderRepository;
-import com.support.agent.repository.RefundRequestRepository;
 import com.support.agent.repository.TicketMessageRepository;
 import com.support.agent.repository.TicketRepository;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
@@ -46,11 +43,10 @@ public class ApprovalService {
     private static final DateTimeFormatter APPROVAL_DATE = DateTimeFormatter.ofPattern("yyyyMMdd");
 
     private final ApprovalRequestRepository approvalRepository;
-    private final RefundRequestRepository refundRepository;
-    private final CustomerOrderRepository orderRepository;
     private final TicketRepository ticketRepository;
     private final TicketMessageRepository ticketMessageRepository;
-    private final OrderService orderService;
+    private final TicketService ticketService;
+    private final List<ApprovalActionHandler> actionHandlers;
     private final ObjectMapper objectMapper;
 
     @Transactional
@@ -70,30 +66,32 @@ public class ApprovalService {
 
     @Transactional
     public ApprovalView decide(String approvalNo, ApprovalDecisionRequest decision) {
-        ApprovalRequest request = approvalRepository.findByApprovalNo(approvalNo)
+        // Pessimistic row lock serializes concurrent decisions so a sensitive action can only
+        // ever execute once even when two approvers click at the same time.
+        ApprovalRequest request = approvalRepository.findByApprovalNoForUpdate(approvalNo)
                 .orElseThrow(() -> BusinessException.notFound("审批单不存在: " + approvalNo));
         if (request.getStatus() != ApprovalStatus.PENDING) {
             throw BusinessException.invalidState("审批单已处理: " + approvalNo);
         }
 
-        request.setStatus(Boolean.TRUE.equals(decision.approved())
-                ? ApprovalStatus.APPROVED
-                : ApprovalStatus.REJECTED);
+        boolean approved = Boolean.TRUE.equals(decision.approved());
+        ApprovalActionHandler handler = handlerFor(request.getActionType());
+        request.setStatus(approved ? ApprovalStatus.APPROVED : ApprovalStatus.REJECTED);
         request.setDecidedBy(decision.decidedBy());
         request.setDecidedAt(Instant.now());
         request.setComment(decision.comment());
         approvalRepository.save(request);
 
-        String effect = Boolean.TRUE.equals(decision.approved()) ? "APPROVED" : "REJECTED";
-        if (request.getActionType() == ApprovalActionType.REFUND) {
-            applyRefundDecision(request, Boolean.TRUE.equals(decision.approved()));
-        } else {
-            // Extension point: plug in order-update / data-deletion handlers here.
-            log.info("Approval {} for action {} decided as {}", approvalNo, request.getActionType(), effect);
-        }
-
-        updateTicket(request, Boolean.TRUE.equals(decision.approved()), decision);
+        handler.apply(request, approved);
+        updateTicket(request, approved, decision);
         return ApprovalView.from(request);
+    }
+
+    private ApprovalActionHandler handlerFor(ApprovalActionType actionType) {
+        return actionHandlers.stream()
+                .filter(handler -> handler.actionType() == actionType)
+                .findFirst()
+                .orElseThrow(() -> BusinessException.invalidState("暂不支持的审批动作: " + actionType));
     }
 
     @Transactional(readOnly = true)
@@ -123,26 +121,14 @@ public class ApprovalService {
                 .orElseThrow(() -> BusinessException.notFound("审批单不存在: " + id));
     }
 
-    private void applyRefundDecision(ApprovalRequest request, boolean approved) {
-        RefundRequest refund = refundRepository.findByApprovalId(request.getId())
-                .orElseThrow(() -> BusinessException.notFound("退款申请不存在"));
-        refund.setStatus(approved ? RefundStatus.APPROVED : RefundStatus.REJECTED);
-        refundRepository.save(refund);
-        if (approved) {
-            orderService.markRefunding(refund.getOrderNo());
-        }
-    }
-
     private void updateTicket(ApprovalRequest request, boolean approved, ApprovalDecisionRequest decision) {
         ticketRepository.findById(request.getTicketId()).ifPresent(ticket -> {
-            ticket.setStatus(approved ? TicketStatus.RESOLVED : TicketStatus.IN_PROGRESS);
             if (approved) {
-                ticket.setClosedAt(Instant.now());
                 ticket.setResolution("人工审批通过：" + request.getSummary());
             } else {
                 ticket.setResolution("人工审批驳回：" + (decision.comment() == null ? "" : decision.comment()));
             }
-            ticketRepository.save(ticket);
+            ticketService.transition(ticket, approved ? TicketStatus.RESOLVED : TicketStatus.IN_PROGRESS);
             appendSystemMessage(ticket, approved, request, decision);
         });
     }
@@ -175,7 +161,13 @@ public class ApprovalService {
     }
 
     private String nextApprovalNo() {
-        return "AP" + LocalDate.now().format(APPROVAL_DATE) + "-"
-                + Integer.toString(ThreadLocalRandom.current().nextInt(100000, 1000000));
+        for (int attempt = 0; attempt < 10; attempt++) {
+            String candidate = "AP" + LocalDate.now().format(APPROVAL_DATE) + "-"
+                    + Integer.toString(ThreadLocalRandom.current().nextInt(100000, 1000000));
+            if (!approvalRepository.existsByApprovalNo(candidate)) {
+                return candidate;
+            }
+        }
+        throw BusinessException.invalidState("无法生成唯一审批单号，请重试");
     }
 }

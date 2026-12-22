@@ -14,6 +14,26 @@ class RuleBasedRouterTest {
         RoutingDecision decision = router.route("我要退款，订单 ORD-2026001");
         assertThat(decision.intent()).isEqualTo(Intent.REFUND);
         assertThat(decision.confidence()).isGreaterThan(0.5);
+        assertThat(decision.parallelIntents()).containsExactly(Intent.ORDER);
+    }
+
+    @Test
+    void routesRefundPolicyQuestionToKnowledgeAgent() {
+        RoutingDecision decision = router.route("退款政策是什么？");
+        assertThat(decision.intent()).isEqualTo(Intent.KNOWLEDGE);
+        assertThat(decision.parallelIntents()).isEmpty();
+    }
+
+    @Test
+    void routesHowToApplyRefundQuestionToKnowledgeAgent() {
+        RoutingDecision decision = router.route("怎么申请退款");
+        assertThat(decision.intent()).isEqualTo(Intent.KNOWLEDGE);
+    }
+
+    @Test
+    void explicitRefundActionWithHowToDetailStillRoutesToRefundAgent() {
+        RoutingDecision decision = router.route("我想退款，流程是什么？");
+        assertThat(decision.intent()).isEqualTo(Intent.REFUND);
     }
 
     @Test

@@ -52,6 +52,35 @@ class ReviewerAgentTest {
     }
 
     @Test
+    void violationDetectsRefundSuccessWording() {
+        AgentContext context = context(Intent.REFUND);
+        AgentResponse draft = AgentResponse.builder()
+                .agent(AgentType.REFUND)
+                .content("退款成功，款项将在 3 个工作日内退回。")
+                .build();
+
+        assertThat(reviewerAgent.review(context, draft).content())
+                .contains("必须经过人工审批").doesNotContain("退款成功");
+    }
+
+    @Test
+    void approvedRefundDraftIsNotRewritten() {
+        AgentContext context = context(Intent.REFUND);
+        AgentResponse draft = AgentResponse.builder()
+                .agent(AgentType.REFUND)
+                .content("已为您创建退款草稿，需人工审批通过后才会执行。")
+                .requiresApproval(true)
+                .approvalNo("AP-1")
+                .build();
+
+        assertThat(reviewerAgent.violation(context, draft)).isEmpty();
+        AgentResponse reviewed = reviewerAgent.review(context, draft);
+        assertThat(reviewed.content()).contains("退款草稿");
+        assertThat(reviewed.requiresApproval()).isTrue();
+        assertThat(reviewed.approvalNo()).isEqualTo("AP-1");
+    }
+
+    @Test
     void violationDetectsKnowledgeAnswerWithoutCitation() {
         AgentContext context = context(Intent.KNOWLEDGE);
         AgentResponse draft = AgentResponse.builder()
