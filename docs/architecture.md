@@ -77,9 +77,27 @@ stateDiagram-v2
 
 1. `refund_requests.status = APPROVED`
 2. `orders.status = REFUNDING`
-3. `tickets.status = RESOLVED`，写入 `resolution` 与系统消息
+3. 写入 `outbox_events`（`REFUND_EXECUTION_REQUESTED`，聚合键为退款单号，保证幂等）
+4. 工单回到 `IN_PROGRESS`，写入 `resolution` 与系统消息说明“退款处理中，等待执行”，不宣称已执行
 
 驳回则退款单变为 `REJECTED`，工单回到 `IN_PROGRESS`。
+
+退款执行状态机（由 `RefundOutboxScheduler` 轮询 `RefundOutboxProcessor`，经 `RefundGateway` 执行；默认 `MockRefundGateway`，可通过 `app.refund.gateway` 替换）：
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING_APPROVAL: 创建退款草稿
+    PENDING_APPROVAL --> APPROVED: 审批通过并入 Outbox
+    PENDING_APPROVAL --> REJECTED: 审批驳回
+    APPROVED --> EXECUTING: 开始执行
+    EXECUTING --> EXECUTED: 网关成功
+    EXECUTING --> EXECUTING: 网关失败且未达重试上限（退避重试）
+    EXECUTING --> FAILED: 重试耗尽
+```
+
+- 执行成功：`refund_requests.status = EXECUTED`（记录 `executed_at` / `external_refund_no`）、`orders.status = REFUNDED`、工单 `RESOLVED` 并写入系统消息。
+- 重试耗尽：`refund_requests.status = FAILED`（记录 `failure_reason`）、工单 `ESCALATED` 转人工队列并写入失败消息。
+- 网关调用使用退款单号作为幂等键；Outbox 事件按 `(event_type, aggregate_key)` 唯一约束防止重复执行。
 
 审批执行与并发约束：
 
@@ -148,6 +166,9 @@ stateDiagram-v2
 | `AGENT_REVIEWER_ENABLED` | `true` | 确定性 Reviewer 护栏；LLM 修正额外受 `AGENT_MAX_REVIEW_ROUNDS` 约束 |
 | `RAG_VECTOR_STORE` | `none` | 可选 `pgvector`（docker）；未启用或向量不可用时自动回退关键词/bigram 检索 |
 | `MEMORY_STORE` | `in-memory`（local） | `docker` 使用 `redis`；Redis 不可用时读写降级为空 |
+| `REFUND_GATEWAY` | `mock` | 退款执行网关实现；默认 `MockRefundGateway`，真实渠道通过适配器接入 |
+| `REFUND_OUTBOX_ENABLED` | `true` | 是否启动退款 Outbox 后台轮询；测试可关闭后手动触发处理 |
+| `REFUND_OUTBOX_MAX_RETRIES` / `REFUND_OUTBOX_RETRY_BACKOFF` | `5` / `30s` | 退款执行失败重试上限与退避基数 |
 
 ## 6. 安全边界
 
@@ -155,7 +176,7 @@ stateDiagram-v2
 - 角色授权：`CUSTOMER` / `AGENT` / `ADMIN` / `SERVICE`；审批决策仅 `ADMIN`，重建索引与评估允许 `ADMIN` / `SERVICE`。
 - `CUSTOMER` 凭证绑定 `customerNo`，对话、会话记录与订单查询会校验归属，越权返回 403。
 - 所有订单查询校验 `customerNo`，越权查询统一返回“订单不存在”。
-- 退款只能生成草稿，审批通过后由服务端执行。
+- 退款只能生成草稿，审批通过后进入 Outbox 由服务端异步执行（当前默认 Mock 网关），执行成功后才推进订单与工单终态。
 - Reviewer 拦截“已退款 / 退款成功”等未授权表述。
 - 日志通过 `traceId` 串联，但不会记录 API Key、服务密钥或完整模型请求（可通过 `app.ai.log-requests` 临时开启）。
 

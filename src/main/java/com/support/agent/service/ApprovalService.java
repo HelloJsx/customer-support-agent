@@ -124,11 +124,13 @@ public class ApprovalService {
     private void updateTicket(ApprovalRequest request, boolean approved, ApprovalDecisionRequest decision) {
         ticketRepository.findById(request.getTicketId()).ifPresent(ticket -> {
             if (approved) {
-                ticket.setResolution("人工审批通过：" + request.getSummary());
+                ticket.setResolution("人工审批通过：" + request.getSummary() + "（退款处理中）");
             } else {
                 ticket.setResolution("人工审批驳回：" + (decision.comment() == null ? "" : decision.comment()));
             }
-            ticketService.transition(ticket, approved ? TicketStatus.RESOLVED : TicketStatus.IN_PROGRESS);
+            // Approval does not mean execution finished: keep the ticket open until the outbox
+            // execution step succeeds or exhausts retries.
+            ticketService.transition(ticket, TicketStatus.IN_PROGRESS);
             appendSystemMessage(ticket, approved, request, decision);
         });
     }
@@ -142,7 +144,8 @@ public class ApprovalService {
         message.setAgentName("approval-service");
         message.setCitations("[]");
         message.setContent(approved
-                ? "人工审批通过：" + request.getSummary() + "，操作已执行。"
+                ? "人工审批通过：" + request.getSummary()
+                        + "。退款申请已进入执行队列，正在为您办理退款，预计 1-3 个工作日原路退回（以实际到账为准）。"
                 : "人工审批驳回：" + request.getSummary()
                         + (StringUtils.hasText(decision.comment()) ? "，原因：" + decision.comment() : ""));
         ticketMessageRepository.save(message);

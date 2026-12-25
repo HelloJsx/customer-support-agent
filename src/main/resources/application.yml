@@ -64,6 +64,14 @@ app:
     store: ${MEMORY_STORE:in-memory}
     max-messages: 20
     ttl: 24h
+  refund:
+    gateway: ${REFUND_GATEWAY:mock}
+    outbox:
+      enabled: ${REFUND_OUTBOX_ENABLED:true}
+      poll-interval-ms: ${REFUND_OUTBOX_POLL_INTERVAL_MS:2000}
+      max-retries: ${REFUND_OUTBOX_MAX_RETRIES:5}
+      retry-backoff: ${REFUND_OUTBOX_RETRY_BACKOFF:30s}
+      batch-size: 20
   security:
     enabled: ${SECURITY_ENABLED:true}
 

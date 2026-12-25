@@ -80,6 +80,7 @@ public class OrderService {
             case DELIVERED -> "包裹已签收";
             case CANCELLED -> "订单已取消";
             case REFUNDING -> "退款处理中";
+            case REFUNDED -> "退款已完成";
         };
     }
 }

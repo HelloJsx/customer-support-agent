@@ -6,7 +6,9 @@ import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.Table;
+import jakarta.persistence.Version;
 import java.math.BigDecimal;
+import java.time.Instant;
 import java.util.UUID;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -43,4 +45,17 @@ public class RefundRequest extends BaseEntity {
 
     @Column(name = "approval_id")
     private UUID approvalId;
+
+    @Column(name = "executed_at")
+    private Instant executedAt;
+
+    @Column(name = "failure_reason", columnDefinition = "TEXT")
+    private String failureReason;
+
+    @Column(name = "external_refund_no", length = 128)
+    private String externalRefundNo;
+
+    @Version
+    @Column(name = "version", nullable = false)
+    private long version;
 }

@@ -36,8 +36,8 @@ public class RefundService {
 
     private static final Duration RETURN_WINDOW = Duration.ofDays(7);
     private static final DateTimeFormatter REFUND_DATE = DateTimeFormatter.ofPattern("yyyyMMdd");
-    private static final EnumSet<RefundStatus> OPEN_STATUSES =
-            EnumSet.of(RefundStatus.PENDING_APPROVAL, RefundStatus.APPROVED, RefundStatus.EXECUTED);
+    private static final EnumSet<RefundStatus> OPEN_STATUSES = EnumSet.of(
+            RefundStatus.PENDING_APPROVAL, RefundStatus.APPROVED, RefundStatus.EXECUTING);
 
     private final CustomerOrderRepository orderRepository;
     private final RefundRequestRepository refundRepository;
@@ -127,21 +127,31 @@ public class RefundService {
     }
 
     private RefundEligibilityView evaluate(CustomerOrder order) {
-        if (order.getStatus() == OrderStatus.CANCELLED) {
-            return new RefundEligibilityView(false, "订单已取消，无需退款", BigDecimal.ZERO);
+        return switch (order.getStatus()) {
+            case CANCELLED -> ineligible("订单已取消，无需退款");
+            case REFUNDING -> ineligible("该订单正在退款处理中");
+            case REFUNDED -> ineligible("该订单已完成退款");
+            case DELIVERED -> evaluateDelivered(order);
+            case PAID, SHIPPED -> new RefundEligibilityView(
+                    true, "订单尚未完成，可申请取消/退款", order.getTotalAmount());
+        };
+    }
+
+    private RefundEligibilityView evaluateDelivered(CustomerOrder order) {
+        Instant deliveredAt = order.getDeliveredAt();
+        if (deliveredAt == null) {
+            // Missing delivery timestamp is a data anomaly: fail closed and route to a human
+            // instead of granting a refund by default.
+            return ineligible("订单签收信息异常，暂不支持自助退款，请联系人工客服核实");
         }
-        if (order.getStatus() == OrderStatus.REFUNDING) {
-            return new RefundEligibilityView(false, "该订单正在退款处理中", BigDecimal.ZERO);
+        if (deliveredAt.isBefore(Instant.now().minus(RETURN_WINDOW))) {
+            return ineligible("已超过签收后 7 天无理由退货期限");
         }
-        if (order.getStatus() == OrderStatus.DELIVERED) {
-            Instant deliveredAt = order.getDeliveredAt();
-            if (deliveredAt != null && deliveredAt.isBefore(Instant.now().minus(RETURN_WINDOW))) {
-                return new RefundEligibilityView(false, "已超过签收后 7 天无理由退货期限",
-                        BigDecimal.ZERO);
-            }
-            return new RefundEligibilityView(true, "已签收且在 7 天无理由退货期内", order.getTotalAmount());
-        }
-        return new RefundEligibilityView(true, "订单尚未完成，可申请取消/退款", order.getTotalAmount());
+        return new RefundEligibilityView(true, "已签收且在 7 天无理由退货期内", order.getTotalAmount());
+    }
+
+    private RefundEligibilityView ineligible(String reason) {
+        return new RefundEligibilityView(false, reason, BigDecimal.ZERO);
     }
 
     private String nextRefundNo() {

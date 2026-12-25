@@ -128,6 +128,7 @@ public class OrderAgent implements SupportAgent {
             case DELIVERED -> "已签收";
             case CANCELLED -> "已取消";
             case REFUNDING -> "退款处理中";
+            case REFUNDED -> "已退款";
         };
     }
 }
