@@ -25,4 +25,10 @@ public class AgentProperties {
 
     /** Maximum time to wait for secondary agents before returning the primary answer. */
     private Duration parallelAgentTimeout = Duration.ofSeconds(30);
+
+    /** Overall budget for a streaming chat pipeline (LLM streaming call, review, persistence). */
+    private Duration streamTimeout = Duration.ofSeconds(110);
+
+    /** SSE emitter timeout; should be larger than streamTimeout so the inner pipeline finishes first. */
+    private Duration sseTimeout = Duration.ofSeconds(120);
 }

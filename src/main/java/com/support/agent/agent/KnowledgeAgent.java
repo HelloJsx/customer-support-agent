@@ -51,7 +51,8 @@ public class KnowledgeAgent implements SupportAgent {
 
     private Optional<String> completeAnswer(String systemPrompt, AgentContext context) {
         if (context.getTokenSink() != null) {
-            return llmClient.completeStreaming("KNOWLEDGE", systemPrompt, context.getHistory(), context.getTokenSink());
+            return llmClient.completeStreaming("KNOWLEDGE", systemPrompt, context.getHistory(),
+                    context.getTokenSink(), context.getStreamDeadlineNanos());
         }
         return llmClient.complete("KNOWLEDGE", systemPrompt, context.getHistory());
     }

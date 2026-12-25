@@ -5,6 +5,7 @@ import com.support.agent.agent.AgentOrchestrator;
 import com.support.agent.agent.ChatStreamListener;
 import com.support.agent.common.exception.BusinessException;
 import com.support.agent.common.exception.ErrorCode;
+import com.support.agent.config.AgentProperties;
 import com.support.agent.model.dto.chat.ChatRequest;
 import com.support.agent.model.dto.chat.ChatResponse;
 import com.support.agent.model.dto.chat.StreamMeta;
@@ -27,14 +28,13 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 @RequiredArgsConstructor
 public class StreamingChatService {
 
-    private static final long SSE_TIMEOUT_MS = 120_000L;
-
     private final AgentOrchestrator orchestrator;
     private final ObjectMapper objectMapper;
+    private final AgentProperties agentProperties;
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
 
     public SseEmitter stream(ChatRequest request) {
-        SseEmitter emitter = new SseEmitter(SSE_TIMEOUT_MS);
+        SseEmitter emitter = new SseEmitter(agentProperties.getSseTimeout().toMillis());
         emitter.onTimeout(emitter::complete);
         emitter.onError(error -> log.debug("SSE connection error: {}", error.getMessage()));
         executor.submit(() -> {
@@ -48,6 +48,16 @@ public class StreamingChatService {
                     @Override
                     public void onToken(String delta) {
                         send(emitter, "token", Map.of("delta", delta));
+                    }
+
+                    @Override
+                    public void onProgress(String message) {
+                        send(emitter, "progress", Map.of("message", message == null ? "" : message));
+                    }
+
+                    @Override
+                    public void onReplace(String finalAnswer) {
+                        send(emitter, "replace", Map.of("content", finalAnswer == null ? "" : finalAnswer));
                     }
 
                     @Override

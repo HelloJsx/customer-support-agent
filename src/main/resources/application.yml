@@ -60,6 +60,8 @@ app:
     # Parallel read-only secondary agents (ORDER / KNOWLEDGE) for mixed-intent requests.
     parallel-agents-enabled: ${AGENT_PARALLEL_ENABLED:true}
     parallel-agent-timeout: ${AGENT_PARALLEL_AGENT_TIMEOUT:30s}
+    stream-timeout: ${AGENT_STREAM_TIMEOUT:110s}
+    sse-timeout: ${AGENT_SSE_TIMEOUT:120s}
   memory:
     store: ${MEMORY_STORE:in-memory}
     max-messages: 20

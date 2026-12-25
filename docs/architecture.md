@@ -58,7 +58,13 @@ flowchart LR
    - 开启 `AGENT_TOOL_LOOP_ENABLED=true` 时，Order / Refund / Escalation 通过 LangChain4j 工具循环调用服务端绑定的 `@Tool`；同一轮多个工具请求并发执行、按请求顺序回填结果，失败或无有效业务结果时回退确定性逻辑。
 7. `ReviewerAgent` 做确定性护栏检查（敏感操作、退款措辞、引用缺失），可用 LLM 做有限轮修正。
 8. 持久化 Agent 回复、更新工单状态、写入会话记忆。
-9. 返回 `ChatResponse`（或经 SSE 输出 `meta` / `token` / `done`），包含完整 `trace`。
+9. 返回 `ChatResponse`（或经 SSE 输出 `meta` / `token` / `done`，按需附带 `progress` / `replace` 事件），包含完整 `trace`。
+
+SSE 流式一致性策略：
+
+- 仅低风险只读单 Agent（`KNOWLEDGE` / `ORDER`）、未开启工具循环且无并行副意图时允许模型 token 直推；其余路径（退款/升级、工具循环、并行）在生成阶段只推 `progress` 进度事件，Reviewer 审查通过后再按固定小段落发送 `token`，保证 `token` 拼接结果 == `done.answer` == 入库内容。
+- 已直推的场景如果 Reviewer 改写导致最终答案变化，发送 `replace` 事件（`{"content": "<最终答案>"}`）要求客户端全量替换；若流式调用在已输出部分内容后超时/失败，会向 token 流续接统一的“回复生成中断”兜底话术，保证客户端拼接结果与最终答案、入库内容一致。
+- 超时预算：`app.agent.stream-timeout`（整条流式链路预算，默认 110s）与 `app.agent.sse-timeout`（SseEmitter 超时，默认 120s）协同配置，单次流式 LLM 等待时间取 `app.ai.timeout` 与剩余链路预算的较小值。
 
 每个步骤都会写入 `agent_traces`：`step_no`、`agent`、`action`、输入/输出摘要、`decision`、耗时；并行调度额外记录 `parallel_agent` 步骤。
 
@@ -165,6 +171,8 @@ stateDiagram-v2
 | `AGENT_TOOL_LOOP_ENABLED` | `false` | 开启后 Order/Refund/Escalation 走 LangChain4j 工具循环，失败回退确定性逻辑 |
 | `AGENT_PARALLEL_ENABLED` | `true` | 允许只读 `ORDER` / `KNOWLEDGE` 副意图并行；关闭后串行/仅主意图 |
 | `AGENT_PARALLEL_AGENT_TIMEOUT` | `30s` | 副 Agent 超时后丢弃其答案并记录 `failed` |
+| `AGENT_STREAM_TIMEOUT` | `110s` | 流式请求整链路超时预算，约束单次流式 LLM 等待时间 |
+| `AGENT_SSE_TIMEOUT` | `120s` | SseEmitter 超时，应大于 `AGENT_STREAM_TIMEOUT` |
 | `AGENT_REVIEWER_ENABLED` | `true` | 确定性 Reviewer 护栏；LLM 修正额外受 `AGENT_MAX_REVIEW_ROUNDS` 约束 |
 | `RAG_VECTOR_STORE` | `none` | 可选 `pgvector`（docker）；未启用或向量不可用时自动回退关键词/bigram 检索 |
 | `MEMORY_STORE` | `in-memory`（local） | `docker` 使用 `redis`；Redis 不可用时读写降级为空 |

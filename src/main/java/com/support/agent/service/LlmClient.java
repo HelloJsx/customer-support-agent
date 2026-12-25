@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import lombok.RequiredArgsConstructor;
@@ -33,6 +34,8 @@ import org.springframework.util.StringUtils;
 public class LlmClient {
 
     private static final Logger log = LoggerFactory.getLogger(LlmClient.class);
+    private static final String STREAM_INTERRUPTED_SUFFIX =
+            "\n\n（回复生成中断，已展示部分内容；请稍后重试或回复“转人工”由人工客服协助。）";
 
     private final ObjectProvider<ChatModel> chatModelProvider;
     private final ObjectProvider<StreamingChatModel> streamingChatModelProvider;
@@ -82,6 +85,11 @@ public class LlmClient {
 
     public Optional<String> completeStreaming(String agent, String systemPrompt, List<ChatMessage> messages,
                                               Consumer<String> onToken) {
+        return completeStreaming(agent, systemPrompt, messages, onToken, null);
+    }
+
+    public Optional<String> completeStreaming(String agent, String systemPrompt, List<ChatMessage> messages,
+                                              Consumer<String> onToken, Long streamDeadlineNanos) {
         StreamingChatModel streamingChatModel = streamingChatModelProvider.getIfAvailable();
         if (streamingChatModel == null || onToken == null) {
             return complete(agent, systemPrompt, messages);
@@ -95,6 +103,7 @@ public class LlmClient {
         StringBuilder answer = new StringBuilder();
         AtomicReference<ChatResponse> finalResponse = new AtomicReference<>();
         AtomicReference<Throwable> failure = new AtomicReference<>();
+        AtomicBoolean stopped = new AtomicBoolean(false);
         CountDownLatch latch = new CountDownLatch(1);
 
         try {
@@ -102,37 +111,48 @@ public class LlmClient {
             streamingChatModel.chat(request, new StreamingChatResponseHandler() {
                 @Override
                 public void onPartialResponse(String partialResponse) {
+                    if (stopped.get()) {
+                        return;
+                    }
                     if (StringUtils.hasText(partialResponse)) {
                         answer.append(partialResponse);
-                        try {
-                            onToken.accept(partialResponse);
-                        } catch (Exception ex) {
-                            log.debug("Token consumer failed: {}", ex.getMessage());
-                        }
+                        safeAccept(onToken, partialResponse);
                     }
                 }
 
                 @Override
                 public void onCompleteResponse(ChatResponse response) {
+                    stopped.set(true);
                     finalResponse.set(response);
                     latch.countDown();
                 }
 
                 @Override
                 public void onError(Throwable error) {
+                    stopped.set(true);
                     failure.set(error);
                     latch.countDown();
                 }
             });
 
-            long timeoutSeconds = Math.max(1, aiProperties.getTimeout().toSeconds());
-            if (!latch.await(timeoutSeconds, TimeUnit.SECONDS)) {
-                log.warn("Streaming LLM call timed out after {}s", timeoutSeconds);
-                return Optional.empty();
+            long timeoutMillis = Math.max(1000L, aiProperties.getTimeout().toMillis());
+            if (streamDeadlineNanos != null) {
+                long remaining = TimeUnit.NANOSECONDS.toMillis(streamDeadlineNanos - System.nanoTime());
+                if (remaining <= 0) {
+                    stopped.set(true);
+                    log.warn("Streaming LLM call skipped: pipeline deadline exceeded");
+                    return partialOrEmpty(answer, onToken);
+                }
+                timeoutMillis = Math.min(timeoutMillis, remaining);
+            }
+            if (!latch.await(timeoutMillis, TimeUnit.MILLISECONDS)) {
+                stopped.set(true);
+                log.warn("Streaming LLM call timed out after {}ms", timeoutMillis);
+                return partialOrEmpty(answer, onToken);
             }
             if (failure.get() != null) {
                 log.warn("Streaming LLM call failed: {}", failure.get().getMessage());
-                return Optional.empty();
+                return partialOrEmpty(answer, onToken);
             }
             ChatResponse response = finalResponse.get();
             if (response != null) {
@@ -148,8 +168,31 @@ public class LlmClient {
             Thread.currentThread().interrupt();
             return Optional.empty();
         } catch (Exception ex) {
-            log.warn("Streaming LLM call failed, falling back to deterministic answer: {}", ex.getMessage());
+            log.warn("Streaming LLM call failed: {}", ex.getMessage());
+            stopped.set(true);
+            return partialOrEmpty(answer, onToken);
+        }
+    }
+
+    /**
+     * If partial tokens were already delivered, append a consistent interruption suffix and stream
+     * it too so the client-visible text matches the returned final answer. If nothing was streamed,
+     * return empty so callers can safely fall back to a complete deterministic answer.
+     */
+    private Optional<String> partialOrEmpty(StringBuilder answer, Consumer<String> onToken) {
+        if (answer.length() == 0) {
             return Optional.empty();
+        }
+        answer.append(STREAM_INTERRUPTED_SUFFIX);
+        safeAccept(onToken, STREAM_INTERRUPTED_SUFFIX);
+        return Optional.of(answer.toString().trim());
+    }
+
+    private void safeAccept(Consumer<String> onToken, String token) {
+        try {
+            onToken.accept(token);
+        } catch (Exception ex) {
+            log.debug("Token consumer failed: {}", ex.getMessage());
         }
     }
 

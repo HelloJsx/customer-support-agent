@@ -75,7 +75,7 @@ public class AgentOrchestrator {
     }
 
     private ChatResponse doChat(ChatRequest request) {
-        Prepared prepared = prepare(request, null, null);
+        Prepared prepared = prepare(request, null, null, null);
         if (prepared.humanResponse() != null) {
             return prepared.humanResponse();
         }
@@ -88,13 +88,21 @@ public class AgentOrchestrator {
     /**
      * Streaming variant: preparation and persistence run in short transactions while the agent
      * dispatch (including LLM token streaming) runs outside any database transaction.
+     *
+     * <p>Only low-risk read-only non-tool-loop answers may stream model tokens directly. Sensitive
+     * (REFUND / ESCALATION), tool-loop and parallel paths suppress token streaming until the
+     * reviewer has approved the final answer, then emit the final text in fixed chunks. If a
+     * directly streamed answer is rewritten by the reviewer, an explicit {@code replace} event is
+     * emitted so the client can align with {@code done.answer} and persisted content.</p>
      */
     public ChatResponse chatStreaming(ChatRequest request, ChatStreamListener listener) {
         llmUsageService.begin();
         try {
             TransactionTemplate tx = new TransactionTemplate(transactionManager);
-            AtomicBoolean streamed = new AtomicBoolean(false);
-            Prepared prepared = tx.execute(status -> prepare(request, listener, streamed));
+            StringBuilder streamedContent = new StringBuilder();
+            Long streamDeadlineNanos = System.nanoTime() + agentProperties.getStreamTimeout().toNanos();
+            Prepared prepared = tx.execute(status ->
+                    prepare(request, listener, streamedContent, streamDeadlineNanos));
             if (prepared == null) {
                 throw new IllegalStateException("Failed to prepare chat request");
             }
@@ -106,17 +114,32 @@ public class AgentOrchestrator {
                 listener.onDone(human);
                 return human;
             }
+            boolean directStreaming = prepared.context().getTokenSink() != null;
             listener.onMeta(new StreamMeta(prepared.conversationId(), prepared.ticket().getTicketNo(),
                     prepared.routing().intent(), prepared.routing().confidence(), prepared.routing().reason()));
+            if (!directStreaming) {
+                listener.onProgress(progressFor(prepared.routing().intent()));
+            }
             long agentStarted = System.currentTimeMillis();
             DispatchOutcome outcome = dispatch(prepared.routing(), prepared.context());
             long agentLatency = System.currentTimeMillis() - agentStarted;
+            if (!directStreaming && agentProperties.isReviewerEnabled()) {
+                listener.onProgress("正在安全审查回复内容");
+            }
             ChatResponse response = tx.execute(status -> persistResponse(prepared, outcome, agentLatency));
             if (response == null) {
                 throw new IllegalStateException("Failed to persist chat response");
             }
-            if (!streamed.get()) {
-                emitChunks(response.answer(), listener);
+            String finalAnswer = response.answer();
+            if (directStreaming) {
+                String streamed = streamedContent.toString();
+                if (!StringUtils.hasText(streamed)) {
+                    emitChunks(finalAnswer, listener);
+                } else if (!streamed.equals(finalAnswer)) {
+                    listener.onReplace(finalAnswer);
+                }
+            } else {
+                emitChunks(finalAnswer, listener);
             }
             listener.onDone(response);
             return response;
@@ -125,7 +148,8 @@ public class AgentOrchestrator {
         }
     }
 
-    private Prepared prepare(ChatRequest request, ChatStreamListener listener, AtomicBoolean streamed) {
+    private Prepared prepare(ChatRequest request, ChatStreamListener listener,
+                             StringBuilder streamedContent, Long streamDeadlineNanos) {
         Conversation conversation = conversationService.getOrCreate(request.conversationId(), request.customerNo());
         String conversationId = conversation.getId();
         conversationMemoryService.addUserMessage(conversationId, request.message());
@@ -152,10 +176,10 @@ public class AgentOrchestrator {
                 request.message(), routing.intent().name(), routing.intent().name(), routeLatency));
 
         Consumer<String> tokenSink = null;
-        if (listener != null) {
+        if (listener != null && isSafeToStreamDirectly(routing.intent(), routing.parallelIntents())) {
             tokenSink = token -> {
                 if (StringUtils.hasText(token)) {
-                    streamed.set(true);
+                    streamedContent.append(token);
                     listener.onToken(token);
                 }
             };
@@ -171,8 +195,35 @@ public class AgentOrchestrator {
                 .ticketNo(ticket.getTicketNo())
                 .history(history)
                 .tokenSink(tokenSink)
+                .streamDeadlineNanos(streamDeadlineNanos)
                 .build();
         return new Prepared(conversationId, request, routing, ticket, context, null, steps);
+    }
+
+    /**
+     * Direct model token streaming is only allowed for low-risk read-only single-agent answers
+     * without tool loops or parallel fan-out. Everything else is reviewed first and emitted as
+     * final chunks so client text, done.answer and persisted content stay identical.
+     */
+    boolean isSafeToStreamDirectly(Intent intent, List<Intent> parallelIntents) {
+        if (intent != Intent.KNOWLEDGE && intent != Intent.ORDER) {
+            return false;
+        }
+        if (agentProperties.isToolLoopEnabled()) {
+            return false;
+        }
+        return !agentProperties.isParallelAgentsEnabled()
+                || parallelIntents == null
+                || parallelIntents.isEmpty();
+    }
+
+    private String progressFor(Intent intent) {
+        return switch (intent) {
+            case REFUND -> "正在校验退款资格并创建退款草稿";
+            case ORDER -> "正在查询订单与物流信息";
+            case KNOWLEDGE -> "正在检索知识库资料";
+            case ESCALATION, UNKNOWN -> "正在为您转接人工客服";
+        };
     }
 
     private ChatResponse persistResponse(Prepared prepared, DispatchOutcome outcome, long agentLatency) {

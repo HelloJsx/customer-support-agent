@@ -26,6 +26,7 @@ public class AgentContext {
     private final String ticketNo;
     private final List<ChatMessage> history;
     private final Consumer<String> tokenSink;
+    private final Long streamDeadlineNanos;
 
     /** Returns a copy with token streaming disabled, used by agents running in parallel workers. */
     public AgentContext withoutTokenSink() {
@@ -40,6 +41,7 @@ public class AgentContext {
                 .ticketNo(ticketNo)
                 .history(history)
                 .tokenSink(null)
+                .streamDeadlineNanos(streamDeadlineNanos)
                 .build();
     }
 }

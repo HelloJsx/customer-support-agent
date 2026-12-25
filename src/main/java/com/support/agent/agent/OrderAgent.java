@@ -79,7 +79,8 @@ public class OrderAgent implements SupportAgent {
                     String systemPrompt = promptLoader.get("order")
                             + "\n\n业务数据(JSON)：\n" + objectMapper.writeValueAsString(data);
                     Optional<String> polished = context.getTokenSink() != null
-                            ? llmClient.completeStreaming("ORDER", systemPrompt, context.getHistory(), context.getTokenSink())
+                            ? llmClient.completeStreaming("ORDER", systemPrompt, context.getHistory(),
+                                    context.getTokenSink(), context.getStreamDeadlineNanos())
                             : llmClient.complete("ORDER", systemPrompt, context.getHistory());
                     answer = polished.filter(StringUtils::hasText).orElse(fallback);
                 } catch (JsonProcessingException ex) {
