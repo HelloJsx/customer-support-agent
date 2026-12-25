@@ -62,6 +62,8 @@ public class RefundAgent implements SupportAgent {
                     .approvalNo(draft.approvalNo())
                     .refundNo(draft.refundNo())
                     .toolsUsed(agentic.get().toolsUsed())
+                    .guardrailFacts(GuardrailFacts.refundDraft(
+                            draft.refundNo(), draft.approvalNo(), draft.amount()))
                     .build());
         }
 
@@ -139,6 +141,8 @@ public class RefundAgent implements SupportAgent {
                 .toolsUsed(List.of(
                         "checkRefundEligibility(" + number + ")",
                         "draftRefund(" + number + ")"))
+                .guardrailFacts(GuardrailFacts.refundDraft(
+                        draft.refundNo(), draft.approvalNo(), draft.amount()))
                 .build();
     }
 

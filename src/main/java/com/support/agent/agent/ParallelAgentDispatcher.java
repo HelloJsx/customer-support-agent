@@ -193,6 +193,7 @@ public class ParallelAgentDispatcher {
         boolean requiresApproval = primary.requiresApproval();
         String approvalNo = primary.approvalNo();
         String refundNo = primary.refundNo();
+        GuardrailFacts facts = primary.guardrailFacts();
 
         for (int i = 1; i < runs.size(); i++) {
             AgentResponse extra = runs.get(i).response();
@@ -214,6 +215,7 @@ public class ParallelAgentDispatcher {
             if (refundNo == null) {
                 refundNo = extra.refundNo();
             }
+            facts = facts.merge(extra.guardrailFacts());
         }
 
         return AgentResponse.builder()
@@ -224,6 +226,7 @@ public class ParallelAgentDispatcher {
                 .approvalNo(approvalNo)
                 .refundNo(refundNo)
                 .toolsUsed(new ArrayList<>(toolsUsed))
+                .guardrailFacts(facts)
                 .build();
     }
 

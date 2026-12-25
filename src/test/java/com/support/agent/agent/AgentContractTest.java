@@ -149,6 +149,10 @@ class AgentContractTest {
         assertThat(response.approvalNo()).isEqualTo("AP-1");
         assertThat(response.refundNo()).isEqualTo("RF-1");
         assertThat(response.content()).contains("人工审批");
+        assertThat(response.guardrailFacts().refundDraftCreated()).isTrue();
+        assertThat(response.guardrailFacts().refundDraftNo()).isEqualTo("RF-1");
+        assertThat(response.guardrailFacts().approvalNo()).isEqualTo("AP-1");
+        assertThat(response.guardrailFacts().refundExecuted()).isFalse();
         verify(refundService).createDraft(eq("ORD-2026001"), eq("CUST-001"), anyString(),
                 eq(ticketId), eq("conv-1"));
     }

@@ -91,6 +91,7 @@ public class OrderAgent implements SupportAgent {
                     .agent(AgentType.ORDER)
                     .content(answer)
                     .toolsUsed(List.of("queryOrder(" + number + ")", "queryLogistics(" + number + ")"))
+                    .guardrailFacts(GuardrailFacts.orderConfirmed(order.orderNo()))
                     .build();
         } catch (BusinessException ex) {
             return AgentResponse.builder()

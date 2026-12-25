@@ -285,6 +285,7 @@ public class AgentOrchestrator {
                 .approvalNo(response.approvalNo())
                 .refundNo(response.refundNo())
                 .toolsUsed(response.toolsUsed())
+                .guardrailFacts(response.guardrailFacts())
                 .build();
     }
 

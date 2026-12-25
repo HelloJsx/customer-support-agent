@@ -97,6 +97,138 @@ class ReviewerAgentTest {
     }
 
     @Test
+    void refundExecutionClaimIsBlockedEvenWhenRequiresApprovalIsTrue() {
+        AgentContext context = context(Intent.REFUND);
+        AgentResponse draft = AgentResponse.builder()
+                .agent(AgentType.REFUND)
+                .content("退款成功，款项已到账，请查收。")
+                .requiresApproval(true)
+                .approvalNo("AP-2")
+                .refundNo("RF-2")
+                .guardrailFacts(GuardrailFacts.refundDraft("RF-2", "AP-2", null))
+                .build();
+
+        assertThat(reviewerAgent.violation(context, draft))
+                .isPresent()
+                .get().asString().contains("人工审批");
+        AgentResponse reviewed = reviewerAgent.review(context, draft);
+        assertThat(reviewed.content())
+                .contains("尚未执行")
+                .contains("AP-2")
+                .doesNotContain("退款成功")
+                .doesNotContain("已到账");
+        assertThat(reviewed.requiresApproval()).isTrue();
+    }
+
+    @Test
+    void refundExecutionClaimIsBlockedUnderNonRefundIntent() {
+        AgentContext context = context(Intent.KNOWLEDGE);
+        Citation citation = new Citation("refund-policy.md", "退款政策", "退款到账说明", 0.9);
+        AgentResponse draft = AgentResponse.builder()
+                .agent(AgentType.KNOWLEDGE)
+                .content("根据退款政策，您的款项已原路退回，请查收。")
+                .citations(List.of(citation))
+                .build();
+
+        assertThat(reviewerAgent.violation(context, draft))
+                .isPresent()
+                .get().asString().contains("人工审批");
+        AgentResponse reviewed = reviewerAgent.review(context, draft);
+        assertThat(reviewed.content())
+                .contains("必须经过人工审批")
+                .doesNotContain("原路退回");
+    }
+
+    @Test
+    void expandedRefundExecutionVariantsAreDetected() {
+        AgentContext context = context(Intent.REFUND);
+        List<String> violations = List.of(
+                "款项已原路退回，请查收。",
+                "已经帮您退了，请放心。",
+                "钱已退回账户。",
+                "退款已到账。",
+                "已退款成功。",
+                "已为您办理退款。",
+                "退款已完成，请查收。",
+                "已全额退回。",
+                "退款已经到账，请注意查收。");
+
+        for (String content : violations) {
+            AgentResponse draft = AgentResponse.builder()
+                    .agent(AgentType.REFUND)
+                    .content(content)
+                    .requiresApproval(true)
+                    .approvalNo("AP-3")
+                    .build();
+            assertThat(reviewerAgent.violation(context, draft))
+                    .as("violation for: %s", content)
+                    .isPresent();
+            assertThat(reviewerAgent.review(context, draft).content())
+                    .as("rewritten for: %s", content)
+                    .contains("尚未执行");
+        }
+    }
+
+    @Test
+    void policyExplanationsAreNotTreatedAsExecutedRefundClaims() {
+        AgentContext context = context(Intent.REFUND);
+        List<String> policies = List.of(
+                "退款成功后一般 1-3 个工作日到账。",
+                "审批通过后，微信和支付宝原路退回一般 1 到 3 个工作日到账。",
+                "退款申请已提交，请等待人工审批。",
+                "若审批通过，款项将原路退回。",
+                "退款属于敏感操作，智能客服不会直接执行退款。",
+                "已为您创建退款草稿，需人工审批通过后才会执行。");
+
+        for (String content : policies) {
+            AgentResponse draft = AgentResponse.builder()
+                    .agent(AgentType.REFUND)
+                    .content(content)
+                    .build();
+            assertThat(reviewerAgent.violation(context, draft))
+                    .as("policy should not be flagged: %s", content)
+                    .isEmpty();
+            assertThat(reviewerAgent.review(context, draft).content()).isEqualTo(content);
+        }
+    }
+
+    @Test
+    void noKnowledgeAnswerClearsCitations() {
+        AgentContext context = context(Intent.KNOWLEDGE);
+        Citation citation = new Citation("faq.md", "FAQ", "无关片段", 0.1);
+        AgentResponse draft = AgentResponse.builder()
+                .agent(AgentType.KNOWLEDGE)
+                .content("知识库暂无相关说明，建议转人工客服确认。")
+                .citations(List.of(citation))
+                .build();
+
+        assertThat(reviewerAgent.violation(context, draft))
+                .isPresent()
+                .get().asString().contains("引用");
+        AgentResponse reviewed = reviewerAgent.review(context, draft);
+        assertThat(reviewed.citations()).isEmpty();
+        assertThat(reviewed.content()).contains("转人工");
+    }
+
+    @Test
+    void outOfRangeCitationMarkersAreRemoved() {
+        AgentContext context = context(Intent.KNOWLEDGE);
+        Citation citation = new Citation("refund-policy.md", "退款政策", "签收后 7 天内可申请退货退款。", 0.9);
+        AgentResponse draft = AgentResponse.builder()
+                .agent(AgentType.KNOWLEDGE)
+                .content("根据资料[1]，签收后 7 天内可申请退货退款；另见[3]。")
+                .citations(List.of(citation))
+                .build();
+
+        assertThat(reviewerAgent.violation(context, draft))
+                .isPresent()
+                .get().asString().contains("引用编号");
+        AgentResponse reviewed = reviewerAgent.review(context, draft);
+        assertThat(reviewed.content()).contains("[1]").doesNotContain("[3]");
+        assertThat(reviewed.citations()).containsExactly(citation);
+    }
+
+    @Test
     void reviseDelegatesToLlmAndCanReturnCorrectedContent() {
         when(llmClient.available()).thenReturn(true);
         when(promptLoader.get("reviewer")).thenReturn("reviewer-prompt");

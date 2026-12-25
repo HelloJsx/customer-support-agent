@@ -13,10 +13,12 @@ public record AgentResponse(
         boolean requiresApproval,
         String approvalNo,
         String refundNo,
-        List<String> toolsUsed) {
+        List<String> toolsUsed,
+        GuardrailFacts guardrailFacts) {
 
     public AgentResponse {
         citations = citations == null ? List.of() : List.copyOf(citations);
         toolsUsed = toolsUsed == null ? List.of() : List.copyOf(toolsUsed);
+        guardrailFacts = guardrailFacts == null ? GuardrailFacts.none() : guardrailFacts;
     }
 }
