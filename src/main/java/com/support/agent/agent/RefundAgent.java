@@ -3,6 +3,7 @@ package com.support.agent.agent;
 import com.support.agent.agent.loop.ToolLoopService;
 import com.support.agent.agent.loop.ToolLoopService.ToolLoopResult;
 import com.support.agent.common.exception.BusinessException;
+import com.support.agent.common.exception.RefundRejectionException;
 import com.support.agent.common.util.OrderNumbers;
 import com.support.agent.config.AgentProperties;
 import com.support.agent.config.PromptLoader;
@@ -89,8 +90,9 @@ public class RefundAgent implements SupportAgent {
         }
 
         String number = orderNo.get();
+        RefundEligibilityView eligibility;
         try {
-            RefundEligibilityView eligibility = refundService.checkEligibility(number, context.getCustomerNo());
+            eligibility = refundService.checkEligibility(number, context.getCustomerNo());
             if (!eligibility.eligible()) {
                 return AgentResponse.builder()
                         .agent(AgentType.REFUND)
@@ -99,37 +101,56 @@ public class RefundAgent implements SupportAgent {
                         .toolsUsed(List.of("checkRefundEligibility(" + number + ")"))
                         .build();
             }
+        } catch (BusinessException ex) {
+            return businessRejection(number, ex);
+        }
 
-            RefundDraftView draft = refundService.createDraft(
+        RefundDraftView draft;
+        try {
+            draft = refundService.createDraft(
                     number,
                     context.getCustomerNo(),
                     "用户申请退款：" + context.getUserMessage(),
                     context.getTicketId(),
                     context.getConversationId());
-
-            boolean pending = draft.status() == RefundStatus.PENDING_APPROVAL;
-            String content = pending
-                    ? "已为您创建退款草稿，退款金额 " + draft.amount() + " 元。\n"
-                            + "审批单号：" + draft.approvalNo() + "\n"
-                            + "退款属于敏感操作，需人工审批通过后才会执行，请耐心等待。"
-                    : "该订单已有退款申请，当前状态：" + draft.status() + "。";
-
-            return AgentResponse.builder()
-                    .agent(AgentType.REFUND)
-                    .content(content)
-                    .requiresApproval(pending)
-                    .approvalNo(draft.approvalNo())
-                    .refundNo(draft.refundNo())
-                    .toolsUsed(List.of(
-                            "checkRefundEligibility(" + number + ")",
-                            "draftRefund(" + number + ")"))
-                    .build();
         } catch (BusinessException ex) {
-            return AgentResponse.builder()
-                    .agent(AgentType.REFUND)
-                    .content(ex.getMessage() + "。请核对订单号后重试，或回复“转人工”由人工客服协助。")
-                    .toolsUsed(List.of("checkRefundEligibility(" + number + ")"))
-                    .build();
+            // Only expected business rejections become text replies. Ticket state / write
+            // exceptions must propagate so the transaction rolls back instead of committing
+            // partially written refund or approval rows.
+            if (isBusinessRejection(ex)) {
+                return businessRejection(number, ex);
+            }
+            throw ex;
         }
+
+        boolean pending = draft.status() == RefundStatus.PENDING_APPROVAL;
+        String content = pending
+                ? "已为您创建退款草稿，退款金额 " + draft.amount() + " 元。\n"
+                        + "审批单号：" + draft.approvalNo() + "\n"
+                        + "退款属于敏感操作，需人工审批通过后才会执行，请耐心等待。"
+                : "该订单已有退款申请，当前状态：" + draft.status() + "。";
+
+        return AgentResponse.builder()
+                .agent(AgentType.REFUND)
+                .content(content)
+                .requiresApproval(pending)
+                .approvalNo(draft.approvalNo())
+                .refundNo(draft.refundNo())
+                .toolsUsed(List.of(
+                        "checkRefundEligibility(" + number + ")",
+                        "draftRefund(" + number + ")"))
+                .build();
+    }
+
+    private boolean isBusinessRejection(BusinessException ex) {
+        return ex instanceof RefundRejectionException;
+    }
+
+    private AgentResponse businessRejection(String number, BusinessException ex) {
+        return AgentResponse.builder()
+                .agent(AgentType.REFUND)
+                .content(ex.getMessage() + "。请核对订单号后重试，或回复“转人工”由人工客服协助。")
+                .toolsUsed(List.of("checkRefundEligibility(" + number + ")"))
+                .build();
     }
 }

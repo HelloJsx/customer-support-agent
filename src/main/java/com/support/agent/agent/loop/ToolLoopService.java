@@ -3,6 +3,7 @@ package com.support.agent.agent.loop;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.support.agent.agent.AgentContext;
 import com.support.agent.agent.loop.ToolInvocationCollector.ToolInvocation;
+import com.support.agent.common.exception.TicketTransitionException;
 import com.support.agent.config.AgentProperties;
 import com.support.agent.service.LlmUsageService;
 import dev.langchain4j.agent.tool.Tool;
@@ -105,6 +106,10 @@ public class ToolLoopService {
             }
             log.warn("Tool loop exceeded {} rounds, falling back to deterministic path", maxRounds);
             return Optional.empty();
+        } catch (TicketTransitionException ex) {
+            // A write-path state conflict must roll back the surrounding transaction instead of
+            // being turned into a fallback answer.
+            throw ex;
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             log.warn("Tool loop interrupted, falling back to deterministic path");
@@ -138,6 +143,9 @@ public class ToolLoopService {
                     outcomes.add(future.get());
                 } catch (ExecutionException ex) {
                     Throwable cause = ex.getCause() == null ? ex : ex.getCause();
+                    if (cause instanceof TicketTransitionException transitionException) {
+                        throw transitionException;
+                    }
                     throw new IllegalStateException("Parallel tool execution failed: " + cause.getMessage(), cause);
                 }
             }
@@ -162,6 +170,8 @@ public class ToolLoopService {
         try {
             String result = executor.execute(request, null);
             return result == null ? "" : result;
+        } catch (TicketTransitionException ex) {
+            throw ex;
         } catch (Exception ex) {
             // Surface the failure to the model as a tool result so it can answer politely.
             log.warn("Tool '{}' execution failed: {}", request.name(), ex.getMessage());

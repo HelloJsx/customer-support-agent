@@ -1,11 +1,13 @@
 package com.support.agent.service;
 
 import com.support.agent.common.exception.BusinessException;
+import com.support.agent.common.exception.RefundRejectionException;
 import com.support.agent.model.dto.refund.RefundDraftView;
 import com.support.agent.model.dto.refund.RefundEligibilityView;
 import com.support.agent.model.entity.ApprovalRequest;
 import com.support.agent.model.entity.CustomerOrder;
 import com.support.agent.model.entity.RefundRequest;
+import com.support.agent.model.entity.Ticket;
 import com.support.agent.model.enums.ApprovalActionType;
 import com.support.agent.model.enums.OrderStatus;
 import com.support.agent.model.enums.RefundStatus;
@@ -52,17 +54,25 @@ public class RefundService {
         return evaluate(order);
     }
 
-    @Transactional(noRollbackFor = BusinessException.class)
+    @Transactional(noRollbackFor = RefundRejectionException.class)
     public RefundDraftView createDraft(String orderNo, String customerNo, String reason,
                                        UUID ticketId, String conversationId) {
         CustomerOrder order = orderRepository.findByOrderNo(orderNo)
                 .filter(candidate -> candidate.getCustomerNo().equals(customerNo))
-                .orElseThrow(() -> BusinessException.notFound("未查询到订单: " + orderNo));
+                .orElseThrow(() -> RefundRejectionException.notFound("未查询到订单: " + orderNo));
 
         RefundEligibilityView eligibility = evaluate(order);
         if (!eligibility.eligible()) {
-            throw BusinessException.invalidState("该订单暂不支持退款：" + eligibility.reason());
+            throw RefundRejectionException.ineligible("该订单暂不支持退款：" + eligibility.reason());
         }
+
+        // Validate the ticket state before inserting anything. Any later failure now rolls back
+        // the whole transaction instead of leaving orphan refund/approval rows behind.
+        Ticket ticket = ticketService.getById(ticketId);
+        if (!ticket.getCustomerNo().equals(customerNo)) {
+            throw BusinessException.notFound("工单不存在: " + ticketId);
+        }
+        ticketService.validateTransition(ticket, TicketStatus.WAITING_APPROVAL);
 
         RefundRequest existing = refundRepository
                 .findFirstByTicketIdAndOrderNoAndStatusInOrderByCreatedAtDesc(ticketId, orderNo, OPEN_STATUSES)
@@ -109,7 +119,7 @@ public class RefundService {
         refund.setApprovalId(approval.getId());
         refund = refundRepository.save(refund);
 
-        ticketService.transition(ticketId, TicketStatus.WAITING_APPROVAL);
+        ticketService.transition(ticket, TicketStatus.WAITING_APPROVAL);
 
         return new RefundDraftView(
                 refund.getRefundNo(),

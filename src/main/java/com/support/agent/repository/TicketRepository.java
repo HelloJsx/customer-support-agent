@@ -1,6 +1,7 @@
 package com.support.agent.repository;
 
 import com.support.agent.model.entity.Ticket;
+import com.support.agent.model.enums.Intent;
 import com.support.agent.model.enums.TicketStatus;
 import java.util.Collection;
 import java.util.Optional;
@@ -17,6 +18,15 @@ public interface TicketRepository extends JpaRepository<Ticket, UUID> {
 
     Optional<Ticket> findTopByConversationIdAndStatusInOrderByCreatedAtDesc(
             String conversationId, Collection<TicketStatus> statuses);
+
+    Optional<Ticket> findTopByConversationIdAndHumanHandledTrueAndStatusInOrderByCreatedAtDesc(
+            String conversationId, Collection<TicketStatus> statuses);
+
+    Optional<Ticket> findTopByConversationIdAndCustomerNoAndIntentAndStatusInOrderByCreatedAtDesc(
+            String conversationId, String customerNo, Intent intent, Collection<TicketStatus> statuses);
+
+    Optional<Ticket> findTopByConversationIdAndCustomerNoAndIntentInAndStatusInOrderByCreatedAtDesc(
+            String conversationId, String customerNo, Collection<Intent> intents, Collection<TicketStatus> statuses);
 
     Page<Ticket> findByStatus(TicketStatus status, Pageable pageable);
 

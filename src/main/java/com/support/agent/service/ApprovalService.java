@@ -123,14 +123,23 @@ public class ApprovalService {
 
     private void updateTicket(ApprovalRequest request, boolean approved, ApprovalDecisionRequest decision) {
         ticketRepository.findById(request.getTicketId()).ifPresent(ticket -> {
-            if (approved) {
-                ticket.setResolution("人工审批通过：" + request.getSummary() + "（退款处理中）");
+            String decisionNote = approved
+                    ? "人工审批通过：" + request.getSummary() + "（退款处理中）"
+                    : "人工审批驳回：" + (decision.comment() == null ? "" : decision.comment());
+            if (ticket.getStatus() == TicketStatus.RESOLVED || ticket.getStatus() == TicketStatus.CLOSED) {
+                // The ticket was closed while the approval was pending. Keep its terminal state
+                // instead of failing and blocking the approval forever; just append the decision.
+                String previous = ticket.getResolution();
+                ticket.setResolution(StringUtils.hasText(previous)
+                        ? previous + "；" + decisionNote
+                        : decisionNote);
+                ticketRepository.save(ticket);
             } else {
-                ticket.setResolution("人工审批驳回：" + (decision.comment() == null ? "" : decision.comment()));
+                ticket.setResolution(decisionNote);
+                // Approval does not mean execution finished: keep the ticket open until the outbox
+                // execution step succeeds or exhausts retries.
+                ticketService.transition(ticket, TicketStatus.IN_PROGRESS);
             }
-            // Approval does not mean execution finished: keep the ticket open until the outbox
-            // execution step succeeds or exhausts retries.
-            ticketService.transition(ticket, TicketStatus.IN_PROGRESS);
             appendSystemMessage(ticket, approved, request, decision);
         });
     }

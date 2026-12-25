@@ -131,9 +131,9 @@ public class AgentOrchestrator {
         conversationMemoryService.addUserMessage(conversationId, request.message());
         List<ChatMessage> history = conversationMemoryService.history(conversationId);
 
-        Optional<Ticket> activeTicket = ticketService.findActiveTicket(conversationId);
-        if (activeTicket.isPresent() && activeTicket.get().isHumanHandled()) {
-            ChatResponse human = handleHumanHandled(activeTicket.get(), conversationId, request);
+        Optional<Ticket> humanTicket = ticketService.findHumanHandledActiveTicket(conversationId);
+        if (humanTicket.isPresent()) {
+            ChatResponse human = handleHumanHandled(humanTicket.get(), conversationId, request);
             return new Prepared(conversationId, request, null, null, null, human, new ArrayList<>());
         }
 
@@ -347,16 +347,25 @@ public class AgentOrchestrator {
     }
 
     private void updateTicketStatus(Ticket ticket, Intent intent, AgentResponse response) {
-        if (response.requiresApproval()) {
-            if (ticket.getStatus() != TicketStatus.WAITING_APPROVAL) {
-                ticketService.markWaitingApproval(ticket);
+        if (intent == Intent.REFUND) {
+            if (response.requiresApproval()) {
+                if (ticket.getStatus() == TicketStatus.PENDING || ticket.getStatus() == TicketStatus.IN_PROGRESS) {
+                    ticketService.markWaitingApproval(ticket);
+                }
+                return;
             }
+            // Ineligible / duplicate refund requests only advance a brand new ticket; never move
+            // an approval-pending or escalated ticket backwards.
+            ticketService.markInProgress(ticket);
             return;
         }
         if (intent == Intent.ESCALATION || intent == Intent.UNKNOWN) {
             return;
         }
-        ticketService.markInProgress(ticket);
+        // Read-only KNOWLEDGE / ORDER requests never mutate WAITING_APPROVAL or ESCALATED tickets.
+        if (ticket.getStatus() == TicketStatus.PENDING) {
+            ticketService.markInProgress(ticket);
+        }
     }
 
     private record Prepared(

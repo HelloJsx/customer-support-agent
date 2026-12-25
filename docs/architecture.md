@@ -48,7 +48,7 @@ flowchart LR
 3. `HybridIntentClassifier` 路由：
    - 有 LLM：使用 `supervisor.md` 提示词输出 JSON（可选 `parallelIntents`）；解析失败自动回退规则。
    - 无 LLM：`RuleBasedRouter` 基于关键词与订单号打分，可为混合问题补充只读副意图。
-4. `TicketService` 找到会话下活跃工单，或创建新工单。
+4. `TicketService` 按意图/业务域查找可复用工单或创建独立工单（REFUND、ESCALATION/UNKNOWN、KNOWLEDGE/ORDER 各自隔离，不再跨类型复用同一活跃工单）。
 5. 持久化用户消息。
 6. `ParallelAgentDispatcher` 按意图分发到专家 Agent（专家只读即可并行的 `ORDER` / `KNOWLEDGE` 副意图使用虚拟线程并行，`REFUND` / `ESCALATION` 只作为主意图且写操作保持在调用线程事务内）：
    - `KnowledgeAgent`：向量检索或本地关键词检索，生成带引用的回答。
@@ -80,7 +80,9 @@ stateDiagram-v2
 3. 写入 `outbox_events`（`REFUND_EXECUTION_REQUESTED`，聚合键为退款单号，保证幂等）
 4. 工单回到 `IN_PROGRESS`，写入 `resolution` 与系统消息说明“退款处理中，等待执行”，不宣称已执行
 
-驳回则退款单变为 `REJECTED`，工单回到 `IN_PROGRESS`。
+驳回则退款单变为 `REJECTED`，工单回到 `IN_PROGRESS`。若审批单 `PENDING` 期间工单已被人工置为 `RESOLVED`/`CLOSED`，审批仍可正常通过或驳回：不强行回退工单状态，只追加 `resolution` 与审批决议系统消息。
+
+退款草稿创建会在任何写入前校验工单状态合法性；`createDraft` 不再使用 `noRollbackFor`，工单状态异常会向上抛出并回滚事务，不再产生孤儿退款单/审批单。
 
 退款执行状态机（由 `RefundOutboxScheduler` 轮询 `RefundOutboxProcessor`，经 `RefundGateway` 执行；默认 `MockRefundGateway`，可通过 `app.refund.gateway` 替换）：
 
@@ -105,7 +107,7 @@ stateDiagram-v2
 - `decide()` 对审批单行加悲观锁（`PESSIMISTIC_WRITE`）并在同一事务内校验 `PENDING` 状态，重复或并发决策只有一次生效，其余返回“审批单已处理”。
 - 审批号 / 退款号 / 工单号在生成时做唯一性检查并重试，避免随机号冲突触发数据库唯一约束异常。
 
-工单状态机（所有状态变更统一经 `TicketService.transition()` 校验）：
+工单状态机（所有状态变更统一经 `TicketService.transition()` / `validateTransition()` 校验；`ESCALATED` 不允许直接转 `WAITING_APPROVAL`，退款诉求使用独立退款工单）：
 
 ```mermaid
 stateDiagram-v2

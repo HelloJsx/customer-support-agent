@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.support.agent.common.exception.BusinessException;
+import com.support.agent.common.exception.TicketTransitionException;
 import com.support.agent.model.dto.approval.ApprovalView;
 import com.support.agent.model.dto.chat.AgentStepView;
 import com.support.agent.model.dto.chat.Citation;
@@ -50,6 +51,14 @@ public class TicketService {
     private static final Logger log = LoggerFactory.getLogger(TicketService.class);
     private static final EnumSet<TicketStatus> ACTIVE_STATUSES = EnumSet.of(
             TicketStatus.PENDING, TicketStatus.IN_PROGRESS, TicketStatus.WAITING_APPROVAL, TicketStatus.ESCALATED);
+    private static final EnumSet<TicketStatus> REFUND_TICKET_STATUSES = EnumSet.of(
+            TicketStatus.PENDING, TicketStatus.IN_PROGRESS, TicketStatus.WAITING_APPROVAL);
+    private static final EnumSet<TicketStatus> ESCALATION_TICKET_STATUSES = EnumSet.of(
+            TicketStatus.PENDING, TicketStatus.IN_PROGRESS, TicketStatus.ESCALATED);
+    private static final EnumSet<TicketStatus> READONLY_TICKET_STATUSES = EnumSet.of(
+            TicketStatus.PENDING, TicketStatus.IN_PROGRESS);
+    private static final EnumSet<Intent> ESCALATION_INTENTS = EnumSet.of(Intent.ESCALATION, Intent.UNKNOWN);
+    private static final EnumSet<Intent> READONLY_INTENTS = EnumSet.of(Intent.KNOWLEDGE, Intent.ORDER);
     private static final Map<TicketStatus, Set<TicketStatus>> ALLOWED_TRANSITIONS = Map.of(
             TicketStatus.PENDING, EnumSet.of(
                     TicketStatus.IN_PROGRESS, TicketStatus.WAITING_APPROVAL, TicketStatus.ESCALATED,
@@ -77,21 +86,36 @@ public class TicketService {
     private final ConversationService conversationService;
     private final ConversationMemoryService conversationMemoryService;
 
+    /**
+     * Finds or creates a ticket for the current intent instead of reusing any active ticket in the
+     * conversation. Refund, escalation and read-only consultation tickets are kept separate so one
+     * domain's state machine never blocks another domain's transitions.
+     */
     @Transactional
     public Ticket findOrCreateActiveTicket(String conversationId, String customerNo, Intent intent, String message) {
-        return ticketRepository
-                .findTopByConversationIdAndStatusInOrderByCreatedAtDesc(conversationId, ACTIVE_STATUSES)
-                .orElseGet(() -> {
-                    Ticket ticket = new Ticket();
-                    ticket.setTicketNo(nextTicketNo());
-                    ticket.setConversationId(conversationId);
-                    ticket.setCustomerNo(customerNo);
-                    ticket.setSubject(truncate(StringUtils.hasText(message) ? message : "新的客户咨询", 255));
-                    ticket.setIntent(intent == null ? Intent.UNKNOWN : intent);
-                    ticket.setStatus(TicketStatus.PENDING);
-                    ticket.setPriority(TicketPriority.NORMAL);
-                    return ticketRepository.save(ticket);
-                });
+        Intent ticketIntent = intent == null ? Intent.UNKNOWN : intent;
+        Optional<Ticket> existing = switch (ticketIntent) {
+            case REFUND -> ticketRepository
+                    .findTopByConversationIdAndCustomerNoAndIntentAndStatusInOrderByCreatedAtDesc(
+                            conversationId, customerNo, Intent.REFUND, REFUND_TICKET_STATUSES);
+            case ESCALATION, UNKNOWN -> ticketRepository
+                    .findTopByConversationIdAndCustomerNoAndIntentInAndStatusInOrderByCreatedAtDesc(
+                            conversationId, customerNo, ESCALATION_INTENTS, ESCALATION_TICKET_STATUSES);
+            case KNOWLEDGE, ORDER -> ticketRepository
+                    .findTopByConversationIdAndCustomerNoAndIntentInAndStatusInOrderByCreatedAtDesc(
+                            conversationId, customerNo, READONLY_INTENTS, READONLY_TICKET_STATUSES);
+        };
+        return existing.orElseGet(() -> {
+            Ticket ticket = new Ticket();
+            ticket.setTicketNo(nextTicketNo());
+            ticket.setConversationId(conversationId);
+            ticket.setCustomerNo(customerNo);
+            ticket.setSubject(truncate(StringUtils.hasText(message) ? message : "新的客户咨询", 255));
+            ticket.setIntent(ticketIntent);
+            ticket.setStatus(TicketStatus.PENDING);
+            ticket.setPriority(TicketPriority.NORMAL);
+            return ticketRepository.save(ticket);
+        });
     }
 
     @Transactional
@@ -131,6 +155,12 @@ public class TicketService {
     @Transactional(readOnly = true)
     public Optional<Ticket> findActiveTicket(String conversationId) {
         return ticketRepository.findTopByConversationIdAndStatusInOrderByCreatedAtDesc(
+                conversationId, ACTIVE_STATUSES);
+    }
+
+    @Transactional(readOnly = true)
+    public Optional<Ticket> findHumanHandledActiveTicket(String conversationId) {
+        return ticketRepository.findTopByConversationIdAndHumanHandledTrueAndStatusInOrderByCreatedAtDesc(
                 conversationId, ACTIVE_STATUSES);
     }
 
@@ -215,17 +245,27 @@ public class TicketService {
      * Validates and applies a ticket status transition. Keeps every status change (agent, approval
      * and admin paths) inside the same explicit state machine.
      */
-    @Transactional
-    public Ticket transition(Ticket ticket, TicketStatus target) {
+    public void validateTransition(Ticket ticket, TicketStatus target) {
+        if (ticket == null) {
+            throw BusinessException.badRequest("工单不能为空");
+        }
         if (target == null) {
             throw BusinessException.badRequest("目标状态不能为空");
         }
+        if (ticket.getStatus() == target) {
+            return;
+        }
+        Set<TicketStatus> allowed = ALLOWED_TRANSITIONS.getOrDefault(ticket.getStatus(), Set.of());
+        if (!allowed.contains(target)) {
+            throw new TicketTransitionException(
+                    "工单状态不允许从 " + ticket.getStatus() + " 变更为 " + target);
+        }
+    }
+
+    @Transactional
+    public Ticket transition(Ticket ticket, TicketStatus target) {
+        validateTransition(ticket, target);
         if (ticket.getStatus() != target) {
-            Set<TicketStatus> allowed = ALLOWED_TRANSITIONS.getOrDefault(ticket.getStatus(), Set.of());
-            if (!allowed.contains(target)) {
-                throw BusinessException.invalidState(
-                        "工单状态不允许从 " + ticket.getStatus() + " 变更为 " + target);
-            }
             ticket.setStatus(target);
             if (target == TicketStatus.RESOLVED || target == TicketStatus.CLOSED) {
                 ticket.setClosedAt(Instant.now());
@@ -264,6 +304,12 @@ public class TicketService {
     public Ticket getByTicketNo(String ticketNo) {
         return ticketRepository.findByTicketNo(ticketNo)
                 .orElseThrow(() -> BusinessException.notFound("工单不存在: " + ticketNo));
+    }
+
+    @Transactional(readOnly = true)
+    public Ticket getById(UUID ticketId) {
+        return ticketRepository.findById(ticketId)
+                .orElseThrow(() -> BusinessException.notFound("工单不存在: " + ticketId));
     }
 
     @Transactional(readOnly = true)
