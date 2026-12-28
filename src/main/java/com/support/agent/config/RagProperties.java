@@ -26,4 +26,7 @@ public class RagProperties {
     private int rrfK = 60;
 
     private String knowledgePath = "knowledge";
+
+    /** Index bundled knowledge documents on startup when the vector table is empty. */
+    private boolean autoReindex = true;
 }
