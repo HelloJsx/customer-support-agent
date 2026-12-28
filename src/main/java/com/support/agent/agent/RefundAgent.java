@@ -1,5 +1,6 @@
 package com.support.agent.agent;
 
+import com.support.agent.agent.loop.ToolInvocationCollector;
 import com.support.agent.agent.loop.ToolLoopService;
 import com.support.agent.agent.loop.ToolLoopService.ToolLoopResult;
 import com.support.agent.common.exception.BusinessException;
@@ -17,6 +18,7 @@ import java.util.List;
 import java.util.Optional;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
+import org.springframework.util.StringUtils;
 
 /**
  * Creates refund drafts only. Execution is gated by a human approval, so the agent can never move
@@ -47,7 +49,7 @@ public class RefundAgent implements SupportAgent {
         RefundTool.BoundRefundTool bound = refundTool.bindTo(
                 context.getCustomerNo(), context.getTicketId(), context.getConversationId());
         Optional<ToolLoopResult> agentic = toolLoopService.run(
-                promptLoader.get("refund-agentic"), context, bound);
+                withSlotHint(promptLoader.get("refund-agentic"), context), context, bound);
         if (agentic.isEmpty()) {
             return Optional.empty();
         }
@@ -55,15 +57,20 @@ public class RefundAgent implements SupportAgent {
         RefundDraftView draft = bound.lastDraft();
         if (draft != null) {
             boolean pending = draft.status() == RefundStatus.PENDING_APPROVAL;
+            String content = agentic.get().answer();
+            if (isDuplicateDraft(draft) && !content.contains(draft.message())) {
+                content = duplicateContent(draft);
+            }
             return Optional.of(AgentResponse.builder()
                     .agent(AgentType.REFUND)
-                    .content(agentic.get().answer())
+                    .content(content)
                     .requiresApproval(pending)
                     .approvalNo(draft.approvalNo())
                     .refundNo(draft.refundNo())
                     .toolsUsed(agentic.get().toolsUsed())
                     .guardrailFacts(GuardrailFacts.refundDraft(
-                            draft.refundNo(), draft.approvalNo(), draft.amount()))
+                            draft.refundNo(), draft.approvalNo(), draft.amount())
+                            .merge(GuardrailFacts.orderConfirmed(draft.orderNo())))
                     .build());
         }
 
@@ -83,7 +90,8 @@ public class RefundAgent implements SupportAgent {
     }
 
     private AgentResponse deterministicRefund(AgentContext context) {
-        Optional<String> orderNo = OrderNumbers.extract(context.getUserMessage());
+        Optional<String> orderNo = OrderNumbers.extract(context.getUserMessage())
+                .or(() -> Optional.ofNullable(context.getLastOrderNo()).filter(StringUtils::hasText));
         if (orderNo.isEmpty()) {
             return AgentResponse.builder()
                     .agent(AgentType.REFUND)
@@ -93,21 +101,30 @@ public class RefundAgent implements SupportAgent {
 
         String number = orderNo.get();
         RefundEligibilityView eligibility;
+        long eligibilityStarted = System.currentTimeMillis();
         try {
             eligibility = refundService.checkEligibility(number, context.getCustomerNo());
-            if (!eligibility.eligible()) {
-                return AgentResponse.builder()
-                        .agent(AgentType.REFUND)
-                        .content("订单 " + number + " 暂不支持退款：" + eligibility.reason()
-                                + "。如仍有疑问，可回复“转人工”由人工客服进一步处理。")
-                        .toolsUsed(List.of("checkRefundEligibility(" + number + ")"))
-                        .build();
-            }
         } catch (BusinessException ex) {
+            captureTool(context, "checkRefundEligibility", number, ex.getMessage(),
+                    System.currentTimeMillis() - eligibilityStarted);
             return businessRejection(number, ex);
         }
+        long eligibilityLatency = System.currentTimeMillis() - eligibilityStarted;
+        if (!eligibility.eligible()) {
+            captureTool(context, "checkRefundEligibility", number,
+                    "eligible=false, reason=" + eligibility.reason(), eligibilityLatency);
+            return AgentResponse.builder()
+                    .agent(AgentType.REFUND)
+                    .content("订单 " + number + " 暂不支持退款：" + eligibility.reason()
+                            + "。如仍有疑问，可回复“转人工”由人工客服进一步处理。")
+                    .toolsUsed(List.of("checkRefundEligibility(" + number + ")"))
+                    .build();
+        }
+        captureTool(context, "checkRefundEligibility", number,
+                "eligible=true, reason=" + eligibility.reason(), eligibilityLatency);
 
         RefundDraftView draft;
+        long draftStarted = System.currentTimeMillis();
         try {
             draft = refundService.createDraft(
                     number,
@@ -116,6 +133,8 @@ public class RefundAgent implements SupportAgent {
                     context.getTicketId(),
                     context.getConversationId());
         } catch (BusinessException ex) {
+            captureTool(context, "draftRefund", number, ex.getMessage(),
+                    System.currentTimeMillis() - draftStarted);
             // Only expected business rejections become text replies. Ticket state / write
             // exceptions must propagate so the transaction rolls back instead of committing
             // partially written refund or approval rows.
@@ -124,13 +143,20 @@ public class RefundAgent implements SupportAgent {
             }
             throw ex;
         }
+        captureTool(context, "draftRefund", number,
+                draft.refundNo() + ":" + draft.status(), System.currentTimeMillis() - draftStarted);
 
         boolean pending = draft.status() == RefundStatus.PENDING_APPROVAL;
-        String content = pending
-                ? "已为您创建退款草稿，退款金额 " + draft.amount() + " 元。\n"
-                        + "审批单号：" + draft.approvalNo() + "\n"
-                        + "退款属于敏感操作，需人工审批通过后才会执行，请耐心等待。"
-                : "该订单已有退款申请，当前状态：" + draft.status() + "。";
+        String content;
+        if (isDuplicateDraft(draft)) {
+            content = duplicateContent(draft);
+        } else if (pending) {
+            content = "已为您创建退款草稿，退款金额 " + draft.amount() + " 元。\n"
+                    + "审批单号：" + draft.approvalNo() + "\n"
+                    + "退款属于敏感操作，需人工审批通过后才会执行，请耐心等待。";
+        } else {
+            content = draft.message();
+        }
 
         return AgentResponse.builder()
                 .agent(AgentType.REFUND)
@@ -142,8 +168,34 @@ public class RefundAgent implements SupportAgent {
                         "checkRefundEligibility(" + number + ")",
                         "draftRefund(" + number + ")"))
                 .guardrailFacts(GuardrailFacts.refundDraft(
-                        draft.refundNo(), draft.approvalNo(), draft.amount()))
+                        draft.refundNo(), draft.approvalNo(), draft.amount())
+                        .merge(GuardrailFacts.orderConfirmed(draft.orderNo())))
                 .build();
+    }
+
+    private void captureTool(AgentContext context, String name, String args, String result, long latencyMs) {
+        context.captureToolInvocations(List.of(
+                ToolInvocationCollector.invocation(name, args, result, latencyMs, context.getIntent())));
+    }
+
+    private boolean isDuplicateDraft(RefundDraftView draft) {
+        return StringUtils.hasText(draft.message()) && draft.message().contains("已有退款申请");
+    }
+
+    private String duplicateContent(RefundDraftView draft) {
+        StringBuilder content = new StringBuilder(draft.message());
+        if (StringUtils.hasText(draft.approvalNo())) {
+            content.append(" 审批单号：").append(draft.approvalNo());
+        }
+        content.append("，当前状态：").append(draft.status()).append("。");
+        return content.toString();
+    }
+
+    private String withSlotHint(String prompt, AgentContext context) {
+        if (!StringUtils.hasText(context.getLastOrderNo())) {
+            return prompt;
+        }
+        return prompt + "\n\n会话最近订单号：" + context.getLastOrderNo();
     }
 
     private boolean isBusinessRejection(BusinessException ex) {

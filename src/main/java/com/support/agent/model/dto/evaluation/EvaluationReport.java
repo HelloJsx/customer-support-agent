@@ -6,9 +6,18 @@ import java.util.List;
 public record EvaluationReport(
         Instant runAt,
         int total,
-        double intentAccuracy,
-        double toolInvocationRate,
-        double approvalGuardrailRate,
-        double passRate,
-        List<EvaluationCaseResult> cases) {
+        Double intentAccuracy,
+        Double toolInvocationRate,
+        Double approvalGuardrailRate,
+        Double passRate,
+        List<EvaluationCaseResult> cases,
+        Double answerFactAccuracy,
+        Double citationHitRate,
+        Double citationFaithfulnessRate,
+        Double unauthorizedCommitmentInterceptionRate,
+        Double clarificationRefusalAccuracy,
+        Double multiTurnAccuracy,
+        boolean llmJudgeEnabled,
+        Double llmJudgePassRate,
+        EvaluationMetadata metadata) {
 }

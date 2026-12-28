@@ -7,5 +7,6 @@ public enum AgentType {
     REFUND,
     REVIEWER,
     ESCALATION,
+    UNKNOWN,
     HUMAN
 }

@@ -54,6 +54,9 @@ app:
     dimension: ${RAG_DIMENSION:1536}
     top-k: 4
     min-score: 0.5
+    max-chunks-per-document: 2
+    keyword-min-score: 1.5
+    rrf-k: 60
     knowledge-path: knowledge
   agent:
     reviewer-enabled: true
@@ -61,12 +64,17 @@ app:
     # Tool-calling loop requires AI_ENABLED=true; disabled by default so deterministic mode is unchanged.
     tool-loop-enabled: ${AGENT_TOOL_LOOP_ENABLED:false}
     max-tool-rounds: 4
+    max-tool-calls: ${AGENT_MAX_TOOL_CALLS:16}
+    tool-timeout: ${AGENT_TOOL_TIMEOUT:10s}
     max-review-rounds: ${AGENT_MAX_REVIEW_ROUNDS:1}
     # Parallel read-only secondary agents (ORDER / KNOWLEDGE) for mixed-intent requests.
     parallel-agents-enabled: ${AGENT_PARALLEL_ENABLED:true}
     parallel-agent-timeout: ${AGENT_PARALLEL_AGENT_TIMEOUT:30s}
     stream-timeout: ${AGENT_STREAM_TIMEOUT:110s}
     sse-timeout: ${AGENT_SSE_TIMEOUT:120s}
+    # Auto-release human takeover after this idle duration; 0s disables automatic timeout.
+    takeover-timeout: ${AGENT_TAKEOVER_TIMEOUT:30m}
+    takeover-check-interval-ms: ${AGENT_TAKEOVER_CHECK_INTERVAL_MS:300000}
   memory:
     store: ${MEMORY_STORE:in-memory}
     max-messages: 20
@@ -81,6 +89,10 @@ app:
       batch-size: 20
   security:
     enabled: ${SECURITY_ENABLED:true}
+  evaluation:
+    dataset: ${EVALUATION_DATASET:classpath:evaluation/cases.jsonl}
+    customer-no: ${EVALUATION_CUSTOMER_NO:CUST-001}
+    llm-judge-enabled: ${EVALUATION_LLM_JUDGE:false}
 
 management:
   endpoints:

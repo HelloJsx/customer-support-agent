@@ -22,6 +22,9 @@
         <langchain4j.version>1.24.0</langchain4j.version>
         <springdoc.version>2.8.17</springdoc.version>
         <lombok.version>1.18.48</lombok.version>
+        <!-- Manual real-LLM evaluation tests are tagged and excluded from the default suite. -->
+        <surefire.excludedGroups>ai-evaluation</surefire.excludedGroups>
+        <surefire.groups></surefire.groups>
     </properties>
 
     <dependencyManagement>
@@ -156,6 +159,24 @@
                     </annotationProcessorPaths>
                 </configuration>
             </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <excludedGroups>${surefire.excludedGroups}</excludedGroups>
+                    <groups>${surefire.groups}</groups>
+                </configuration>
+            </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <profile>
+            <id>ai-evaluation</id>
+            <properties>
+                <surefire.excludedGroups></surefire.excludedGroups>
+                <surefire.groups>ai-evaluation</surefire.groups>
+            </properties>
+        </profile>
+    </profiles>
 </project>

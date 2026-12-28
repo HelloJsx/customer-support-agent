@@ -55,22 +55,42 @@ public class SecurityConfig {
                                 "/h2-console/**", "/error").permitAll()
                         // Static admin workbench shell; all data APIs remain authenticated.
                         .requestMatchers(HttpMethod.GET, "/admin", "/admin/", "/admin/**").permitAll()
-                        // Approval decision is admin-only; listing/detail is available to support staff.
+                        // Approval decision is admin-only; customers may read their own approvals.
                         .requestMatchers(HttpMethod.POST, "/api/v1/approvals/*/decision").hasRole("ADMIN")
+                        .requestMatchers(HttpMethod.GET, "/api/v1/approvals/my", "/api/v1/approvals/my/**")
+                        .hasRole("CUSTOMER")
                         .requestMatchers(HttpMethod.GET, "/api/v1/approvals", "/api/v1/approvals/**")
-                        .hasAnyRole("AGENT", "ADMIN", "SERVICE")
+                        .hasAnyRole("CUSTOMER", "AGENT", "ADMIN", "SERVICE")
                         // Knowledge search requires authentication; reindex is an internal/admin operation.
                         .requestMatchers(HttpMethod.POST, "/api/v1/knowledge/reindex")
                         .hasAnyRole("ADMIN", "SERVICE")
+                        // Knowledge document operations: staff can read/preview, only ADMIN can mutate.
+                        .requestMatchers(HttpMethod.GET, "/api/v1/knowledge/documents",
+                                "/api/v1/knowledge/documents/**")
+                        .hasAnyRole("AGENT", "ADMIN", "SERVICE")
+                        .requestMatchers(HttpMethod.POST, "/api/v1/knowledge/documents/*/preview")
+                        .hasAnyRole("AGENT", "ADMIN", "SERVICE")
+                        .requestMatchers(HttpMethod.POST, "/api/v1/knowledge/documents/**")
+                        .hasRole("ADMIN")
+                        .requestMatchers(HttpMethod.PUT, "/api/v1/knowledge/documents/**")
+                        .hasRole("ADMIN")
                         .requestMatchers(HttpMethod.POST, "/api/v1/knowledge/search").authenticated()
-                        .requestMatchers(HttpMethod.POST, "/api/v1/evaluation/run")
+                        // Evaluation runs and failure-sample feedback cases are admin/service operations.
+                        .requestMatchers("/api/v1/evaluation/**")
                         .hasAnyRole("ADMIN", "SERVICE")
                         // Customer-facing chat and order lookup.
                         .requestMatchers("/api/v1/chat", "/api/v1/chat/**")
                         .hasAnyRole("CUSTOMER", "AGENT", "ADMIN", "SERVICE")
                         .requestMatchers(HttpMethod.GET, "/api/v1/orders/**", "/api/v1/customers/**")
                         .hasAnyRole("CUSTOMER", "AGENT", "ADMIN", "SERVICE")
-                        // Ticket workbench endpoints are for support staff / internal services.
+                        // Ticket workbench endpoints: staff full access, customers read-only own tickets.
+                        .requestMatchers(HttpMethod.GET, "/api/v1/tickets/stats")
+                        .hasAnyRole("AGENT", "ADMIN", "SERVICE")
+                        .requestMatchers(HttpMethod.GET, "/api/v1/tickets/my", "/api/v1/tickets/my/**")
+                        .hasRole("CUSTOMER")
+                        .requestMatchers(HttpMethod.GET, "/api/v1/tickets", "/api/v1/tickets/*",
+                                "/api/v1/tickets/*/traces")
+                        .hasAnyRole("CUSTOMER", "AGENT", "ADMIN", "SERVICE")
                         .requestMatchers("/api/v1/tickets", "/api/v1/tickets/**")
                         .hasAnyRole("AGENT", "ADMIN", "SERVICE")
                         .requestMatchers(HttpMethod.GET, "/api/v1/usage", "/api/v1/usage/**")

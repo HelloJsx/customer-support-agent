@@ -16,5 +16,14 @@ public class RagProperties {
 
     private double minScore = 0.5;
 
+    /** Maximum chunks retained from any single document. */
+    private int maxChunksPerDocument = 2;
+
+    /** Absolute minimum BM25 score for a keyword hit to be treated as relevant. */
+    private double keywordMinScore = 1.5;
+
+    /** Reciprocal rank fusion constant for hybrid keyword + vector retrieval. */
+    private int rrfK = 60;
+
     private String knowledgePath = "knowledge";
 }

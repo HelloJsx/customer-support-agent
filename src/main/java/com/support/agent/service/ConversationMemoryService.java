@@ -11,28 +11,41 @@ import org.springframework.stereotype.Service;
 
 /**
  * Short-term conversation memory. Backed by Redis in distributed deployments and by an in-memory
- * store for local development. The durable transcript lives in the ticket_messages table.
+ * store for local development. The durable transcript lives in the ticket_messages table. All
+ * read-modify-write operations are serialized per conversation by {@link ConversationMemoryLock}
+ * to prevent concurrent writes from overwriting each other.
  */
 @Service
 @RequiredArgsConstructor
 public class ConversationMemoryService {
 
     private final ChatMemoryProvider chatMemoryProvider;
+    private final ConversationMemoryLock conversationMemoryLock;
 
     public List<ChatMessage> history(String conversationId) {
-        return List.copyOf(memory(conversationId).messages());
+        return conversationMemoryLock.execute(conversationId,
+                () -> List.copyOf(memory(conversationId).messages()));
     }
 
     public void addUserMessage(String conversationId, String content) {
-        memory(conversationId).add(UserMessage.from(content));
+        conversationMemoryLock.execute(conversationId, () -> {
+            memory(conversationId).add(UserMessage.from(content));
+            return null;
+        });
     }
 
     public void addAssistantMessage(String conversationId, String content) {
-        memory(conversationId).add(AiMessage.from(content));
+        conversationMemoryLock.execute(conversationId, () -> {
+            memory(conversationId).add(AiMessage.from(content));
+            return null;
+        });
     }
 
     public void clear(String conversationId) {
-        memory(conversationId).clear();
+        conversationMemoryLock.execute(conversationId, () -> {
+            memory(conversationId).clear();
+            return null;
+        });
     }
 
     private ChatMemory memory(String conversationId) {

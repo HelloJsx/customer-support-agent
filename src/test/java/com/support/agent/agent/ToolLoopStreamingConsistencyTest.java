@@ -51,7 +51,6 @@ class ToolLoopStreamingConsistencyTest {
 
     @Test
     void toolLoopSuppressesGenerationTokensAndEmitsFinalChunksConsistently() {
-        chatModel.enqueue(AiMessage.from("{\"intent\":\"ORDER\",\"confidence\":0.95,\"reason\":\"test\"}"));
         chatModel.enqueue(AiMessage.from(toolRequest(
                 "call-1", "queryOrder", "{\"orderNo\":\"ORD-2026001\"}")));
         chatModel.enqueue(AiMessage.from("订单 ORD-2026001 已签收，承运商顺丰速运。"));

@@ -3,6 +3,7 @@ package com.support.agent.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.support.agent.agent.AgentOrchestrator;
 import com.support.agent.agent.ChatStreamListener;
+import com.support.agent.common.async.AsyncContextPropagation;
 import com.support.agent.common.exception.BusinessException;
 import com.support.agent.common.exception.ErrorCode;
 import com.support.agent.config.AgentProperties;
@@ -13,7 +14,6 @@ import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
@@ -31,7 +31,7 @@ public class StreamingChatService {
     private final AgentOrchestrator orchestrator;
     private final ObjectMapper objectMapper;
     private final AgentProperties agentProperties;
-    private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+    private final ExecutorService executor = AsyncContextPropagation.newVirtualThreadExecutor();
 
     public SseEmitter stream(ChatRequest request) {
         SseEmitter emitter = new SseEmitter(agentProperties.getSseTimeout().toMillis());

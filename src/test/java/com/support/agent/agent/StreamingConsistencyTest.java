@@ -56,7 +56,6 @@ class StreamingConsistencyTest {
 
     @Test
     void streamTimeoutAfterPartialTokensKeepsClientAndPersistedAnswerConsistent() {
-        chatModel.enqueue(AiMessage.from("{\"intent\":\"ORDER\",\"confidence\":0.95,\"reason\":\"test\"}"));
         streamingModel.enqueuePartialThenHang("订单 ORD-2026001 正在查询");
         RecordingListener listener = new RecordingListener();
         String conversationId = "test-stream-timeout-" + UUID.randomUUID();
@@ -75,7 +74,6 @@ class StreamingConsistencyTest {
 
     @Test
     void reviewerRewriteOfDirectStreamEmitsReplaceAndMatchesPersistedContent() {
-        chatModel.enqueue(AiMessage.from("{\"intent\":\"ORDER\",\"confidence\":0.95,\"reason\":\"test\"}"));
         streamingModel.enqueueTokens("订单 ORD-2026001 已退款成功。");
         chatModel.enqueue(AiMessage.from("订单 ORD-2026001 当前状态为已签收，退款需人工审批处理。"));
         RecordingListener listener = new RecordingListener();
@@ -102,7 +100,6 @@ class StreamingConsistencyTest {
 
     @Test
     void directStreamWithoutRewriteNeedsNoReplaceEvent() {
-        chatModel.enqueue(AiMessage.from("{\"intent\":\"ORDER\",\"confidence\":0.95,\"reason\":\"test\"}"));
         streamingModel.enqueueTokens("订单 ORD-2026001 ", "当前状态：已签收。");
         RecordingListener listener = new RecordingListener();
         String conversationId = "test-stream-ok-" + UUID.randomUUID();

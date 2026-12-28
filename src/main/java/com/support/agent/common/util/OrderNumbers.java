@@ -1,5 +1,7 @@
 package com.support.agent.common.util;
 
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -12,13 +14,19 @@ public final class OrderNumbers {
     }
 
     public static Optional<String> extract(String message) {
+        List<String> matches = extractAll(message);
+        return matches.isEmpty() ? Optional.empty() : Optional.of(matches.get(0));
+    }
+
+    public static List<String> extractAll(String message) {
         if (message == null) {
-            return Optional.empty();
+            return List.of();
         }
+        LinkedHashSet<String> results = new LinkedHashSet<>();
         Matcher matcher = ORDER_NO.matcher(message);
-        if (matcher.find()) {
-            return Optional.of(matcher.group().toUpperCase());
+        while (matcher.find()) {
+            results.add(matcher.group().toUpperCase());
         }
-        return Optional.empty();
+        return List.copyOf(results);
     }
 }

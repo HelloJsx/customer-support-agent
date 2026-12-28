@@ -4,6 +4,9 @@ import jakarta.annotation.PostConstruct;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.slf4j.Logger;
@@ -44,5 +47,23 @@ public class PromptLoader {
             return "";
         }
         return prompt;
+    }
+
+    /** Stable content hash of all loaded prompt templates, recorded in evaluation reports. */
+    public String version() {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            prompts.entrySet().stream()
+                    .sorted(Map.Entry.comparingByKey())
+                    .forEach(entry -> {
+                        digest.update(entry.getKey().getBytes(StandardCharsets.UTF_8));
+                        digest.update((byte) 0);
+                        digest.update(entry.getValue().getBytes(StandardCharsets.UTF_8));
+                        digest.update((byte) 0);
+                    });
+            return "sha256:" + HexFormat.of().formatHex(digest.digest()).substring(0, 16);
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 unavailable", ex);
+        }
     }
 }

@@ -7,6 +7,8 @@ import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
+import jakarta.persistence.PrePersist;
+import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
 import java.time.Instant;
 import lombok.Getter;
@@ -56,6 +58,50 @@ public class Ticket extends BaseEntity {
     @Column(name = "handled_by", length = 64)
     private String handledBy;
 
+    @Column(name = "human_last_active_at")
+    private Instant humanLastActivityAt;
+
     @Column(name = "closed_at")
     private Instant closedAt;
+
+    /** Non-null only while this ticket is the active ticket for its conversation/customer domain. */
+    @Column(name = "active_key", length = 200)
+    private String activeKey;
+
+    @PrePersist
+    @PreUpdate
+    void syncActiveKey() {
+        this.activeKey = activeScopeKey();
+    }
+
+    private String activeScopeKey() {
+        if (intent == null || status == null || conversationId == null || customerNo == null) {
+            return null;
+        }
+        String domain = switch (intent) {
+            case REFUND -> isRefundActive(status) ? "REFUND" : null;
+            case ESCALATION -> isEscalationActive(status) ? "ESCALATION" : null;
+            case KNOWLEDGE, ORDER, UNKNOWN -> isReadOnlyActive(status) ? "READONLY" : null;
+        };
+        if (domain == null) {
+            return null;
+        }
+        return conversationId + "|" + customerNo + "|" + domain;
+    }
+
+    private boolean isRefundActive(TicketStatus status) {
+        return status == TicketStatus.PENDING
+                || status == TicketStatus.IN_PROGRESS
+                || status == TicketStatus.WAITING_APPROVAL;
+    }
+
+    private boolean isEscalationActive(TicketStatus status) {
+        return status == TicketStatus.PENDING
+                || status == TicketStatus.IN_PROGRESS
+                || status == TicketStatus.ESCALATED;
+    }
+
+    private boolean isReadOnlyActive(TicketStatus status) {
+        return status == TicketStatus.PENDING || status == TicketStatus.IN_PROGRESS;
+    }
 }

@@ -19,9 +19,12 @@ import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.chat.ChatModel;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
+import org.slf4j.MDC;
 import org.springframework.beans.factory.ObjectProvider;
 
 class ToolLoopParallelToolExecutionTest {
@@ -56,8 +59,8 @@ class ToolLoopParallelToolExecutionTest {
                 .map(ToolExecutionResultMessage.class::cast)
                 .toList();
         assertThat(toolResults).hasSize(2);
-        assertThat(toolResults.get(0).text()).isEqualTo("first:a");
-        assertThat(toolResults.get(1).text()).isEqualTo("second:b");
+        assertThat(toolResults.get(0).text()).contains("first:a").doesNotContain("second:b");
+        assertThat(toolResults.get(1).text()).contains("second:b").doesNotContain("first:a");
     }
 
     @Test
@@ -79,13 +82,42 @@ class ToolLoopParallelToolExecutionTest {
                 .hasSize(1);
     }
 
+    @Test
+    void parallelToolExecutionPropagatesMdcTraceId() {
+        ScriptedToolLoopChatModel chatModel = new ScriptedToolLoopChatModel();
+        chatModel.enqueue(AiMessage.from(List.of(
+                toolRequest("call-1", "first", "{\"v\":\"a\"}"),
+                toolRequest("call-2", "second", "{\"v\":\"b\"}"))));
+        chatModel.enqueue(AiMessage.from("done"));
+        ToolLoopService service = newService(chatModel);
+        ReportingTools tools = new ReportingTools();
+        AgentContext context = AgentContext.builder()
+                .userMessage("check both")
+                .intent(Intent.ORDER)
+                .history(List.of())
+                .build();
+
+        MDC.put("traceId", "tool-trace-42");
+        try {
+            Optional<ToolLoopResult> result = service.run("system", context, tools);
+            assertThat(result).isPresent();
+        } finally {
+            MDC.clear();
+        }
+
+        assertThat(tools.traceIds).containsOnly("tool-trace-42");
+    }
+
     @SuppressWarnings("unchecked")
     private static ToolLoopService newService(ScriptedToolLoopChatModel chatModel) {
         ObjectProvider<ChatModel> provider = mock(ObjectProvider.class);
         when(provider.getIfAvailable()).thenReturn(chatModel);
         AgentProperties properties = new AgentProperties();
         properties.setMaxToolRounds(2);
-        return new ToolLoopService(provider, properties, new ObjectMapper(), mock(LlmUsageService.class));
+        LlmUsageService usage = new LlmUsageService(
+                mock(com.support.agent.repository.LlmUsageRepository.class),
+                new com.support.agent.config.AiProperties());
+        return new ToolLoopService(provider, properties, new ObjectMapper(), usage);
     }
 
     private static ToolExecutionRequest toolRequest(String id, String name, String arguments) {
@@ -113,6 +145,23 @@ class ToolLoopParallelToolExecutionTest {
         @Tool(name = "second", value = "second blocking tool")
         public String second(@P("value") String v) throws Exception {
             barrier.await(2, TimeUnit.SECONDS);
+            return "second:" + v;
+        }
+    }
+
+    public static class ReportingTools {
+
+        private final Set<String> traceIds = ConcurrentHashMap.newKeySet();
+
+        @Tool(name = "first", value = "first tool")
+        public String first(@P("value") String v) {
+            traceIds.add(String.valueOf(MDC.get("traceId")));
+            return "first:" + v;
+        }
+
+        @Tool(name = "second", value = "second tool")
+        public String second(@P("value") String v) {
+            traceIds.add(String.valueOf(MDC.get("traceId")));
             return "second:" + v;
         }
     }

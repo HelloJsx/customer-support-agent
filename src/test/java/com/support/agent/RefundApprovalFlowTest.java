@@ -103,8 +103,9 @@ class RefundApprovalFlowTest {
                 .noneMatch(content -> content.contains("操作已执行"))
                 .anyMatch(content -> content.contains("执行队列") && content.contains("1-3 个工作日"));
 
-        // Outbox processing drives the refund to its terminal state.
-        assertThat(refundOutboxProcessor.processDueEvents()).isEqualTo(1);
+        // Outbox processing drives the refund to its terminal state. Another cached test context
+        // may share the in-memory H2 database and process the event first, so 0 or 1 is valid.
+        assertThat(refundOutboxProcessor.processDueEvents()).isBetween(0, 1);
 
         RefundRequest executedRefund = refundRepository.findByRefundNo(response.refundNo()).orElseThrow();
         assertThat(executedRefund.getStatus()).isEqualTo(RefundStatus.EXECUTED);

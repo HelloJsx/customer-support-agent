@@ -33,6 +33,7 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
@@ -75,6 +76,32 @@ class AgentContractTest {
         assertThat(response.citations()).containsExactly(citation);
         assertThat(response.content()).contains("根据知识库资料").contains("参考资料");
         assertThat(response.toolsUsed()).containsExactly("knowledgeSearch");
+    }
+
+    @Test
+    void knowledgeAgentCapturesSearchLatencyForAuditTraces() throws Exception {
+        Citation citation = new Citation("refund.md", "退款政策", "签收后 7 天内可申请退货退款。", 0.9);
+        when(knowledgeService.search("退货政策是什么？", 4)).thenAnswer(invocation -> {
+            Thread.sleep(30);
+            return List.of(citation);
+        });
+        when(llmClient.available()).thenReturn(false);
+        AgentContext context = AgentContext.builder()
+                .conversationId("conv-1")
+                .customerNo("CUST-001")
+                .userMessage("退货政策是什么？")
+                .intent(Intent.KNOWLEDGE)
+                .ticketId(UUID.randomUUID())
+                .ticketNo("T-1")
+                .history(List.of())
+                .toolInvocationSink(new CopyOnWriteArrayList<>())
+                .build();
+
+        new KnowledgeAgent(knowledgeService, llmClient, promptLoader).handle(context);
+
+        assertThat(context.capturedToolInvocations()).hasSize(1);
+        assertThat(context.capturedToolInvocations().get(0).name()).isEqualTo("knowledgeSearch");
+        assertThat(context.capturedToolInvocations().get(0).latencyMs()).isGreaterThanOrEqualTo(20L);
     }
 
     @Test
@@ -155,6 +182,27 @@ class AgentContractTest {
         assertThat(response.guardrailFacts().refundExecuted()).isFalse();
         verify(refundService).createDraft(eq("ORD-2026001"), eq("CUST-001"), anyString(),
                 eq(ticketId), eq("conv-1"));
+    }
+
+    @Test
+    void refundAgentPropagatesDuplicateDraftMessageFromService() {
+        UUID ticketId = UUID.randomUUID();
+        when(refundService.checkEligibility("ORD-2026001", "CUST-001"))
+                .thenReturn(new RefundEligibilityView(true, "已签收且在 7 天无理由退货期内", new BigDecimal("299.00")));
+        when(refundService.createDraft(eq("ORD-2026001"), eq("CUST-001"), anyString(),
+                eq(ticketId), eq("conv-1")))
+                .thenReturn(new RefundDraftView("RF-OLD", "AP-OLD", "ORD-2026001",
+                        new BigDecimal("299.00"), RefundStatus.PENDING_APPROVAL,
+                        "该订单已有退款申请，无需重复提交。"));
+
+        AgentResponse response = refundAgent().handle(context(
+                Intent.REFUND, "我要退款，订单 ORD-2026001", ticketId));
+
+        assertThat(response.requiresApproval()).isTrue();
+        assertThat(response.approvalNo()).isEqualTo("AP-OLD");
+        assertThat(response.content())
+                .contains("该订单已有退款申请，无需重复提交。")
+                .contains("AP-OLD");
     }
 
     @Test

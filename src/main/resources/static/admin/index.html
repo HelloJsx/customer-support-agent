@@ -199,6 +199,7 @@ function renderDetail() {
             `<option value="${s}" ${s === t.status ? 'selected' : ''}>${s}</option>`).join('')}
         </select>
         <button onclick="updateStatus('${escapeHtml(t.ticketNo)}')">更新状态</button>
+        <button onclick="convertToEval('${escapeHtml(t.ticketNo)}')">转为评测用例</button>
       </div>
     </div>
     <div class="muted" style="margin-top:6px">主题：${escapeHtml(t.subject)} · 处理人：${escapeHtml(t.assignee || '-')} ${t.humanHandled ? '（人工接管）' : ''}</div>
@@ -247,6 +248,12 @@ async function updateStatus(ticketNo) {
       method: 'PATCH', body: JSON.stringify({ status, resolution })
     });
     await reload(ticketNo);
+  } catch (e) { alert(e.message); }
+}
+async function convertToEval(ticketNo) {
+  try {
+    const created = await api('/api/v1/evaluation/cases/from-ticket/' + encodeURIComponent(ticketNo), { method: 'POST' });
+    alert('已生成评测用例：' + created.caseId + '（分类：' + created.category + '）');
   } catch (e) { alert(e.message); }
 }
 async function decideApproval(approvalNo, approved) {

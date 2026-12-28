@@ -7,13 +7,11 @@ import com.support.agent.model.dto.approval.ApprovalDecisionRequest;
 import com.support.agent.model.dto.approval.ApprovalView;
 import com.support.agent.model.entity.ApprovalRequest;
 import com.support.agent.model.entity.Ticket;
-import com.support.agent.model.entity.TicketMessage;
 import com.support.agent.model.enums.ApprovalActionType;
 import com.support.agent.model.enums.ApprovalStatus;
 import com.support.agent.model.enums.MessageRole;
 import com.support.agent.model.enums.TicketStatus;
 import com.support.agent.repository.ApprovalRequestRepository;
-import com.support.agent.repository.TicketMessageRepository;
 import com.support.agent.repository.TicketRepository;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -27,6 +25,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
@@ -44,7 +43,6 @@ public class ApprovalService {
 
     private final ApprovalRequestRepository approvalRepository;
     private final TicketRepository ticketRepository;
-    private final TicketMessageRepository ticketMessageRepository;
     private final TicketService ticketService;
     private final List<ApprovalActionHandler> actionHandlers;
     private final ObjectMapper objectMapper;
@@ -110,6 +108,27 @@ public class ApprovalService {
     }
 
     @Transactional(readOnly = true)
+    public Page<ApprovalView> listForCustomer(String customerNo, ApprovalStatus status, Pageable pageable) {
+        if (!StringUtils.hasText(customerNo)) {
+            throw new AccessDeniedException("当前客户凭证未绑定 customerNo");
+        }
+        Page<ApprovalRequest> page = status == null
+                ? approvalRepository.findByCustomerNo(customerNo, pageable)
+                : approvalRepository.findByCustomerNoAndStatus(customerNo, status, pageable);
+        return page.map(ApprovalView::from);
+    }
+
+    @Transactional(readOnly = true)
+    public ApprovalView getForCustomer(String approvalNo, String customerNo) {
+        ApprovalRequest request = getEntity(approvalNo);
+        Ticket ticket = ticketService.getById(request.getTicketId());
+        if (!StringUtils.hasText(customerNo) || !customerNo.equals(ticket.getCustomerNo())) {
+            throw new AccessDeniedException("无权访问其他客户数据");
+        }
+        return ApprovalView.from(request);
+    }
+
+    @Transactional(readOnly = true)
     public ApprovalRequest getEntity(String approvalNo) {
         return approvalRepository.findByApprovalNo(approvalNo)
                 .orElseThrow(() -> BusinessException.notFound("审批单不存在: " + approvalNo));
@@ -146,18 +165,13 @@ public class ApprovalService {
 
     private void appendSystemMessage(Ticket ticket, boolean approved, ApprovalRequest request,
                                      ApprovalDecisionRequest decision) {
-        TicketMessage message = new TicketMessage();
-        message.setTicketId(ticket.getId());
-        message.setConversationId(ticket.getConversationId());
-        message.setRole(MessageRole.SYSTEM);
-        message.setAgentName("approval-service");
-        message.setCitations("[]");
-        message.setContent(approved
+        String content = approved
                 ? "人工审批通过：" + request.getSummary()
                         + "。退款申请已进入执行队列，正在为您办理退款，预计 1-3 个工作日原路退回（以实际到账为准）。"
                 : "人工审批驳回：" + request.getSummary()
-                        + (StringUtils.hasText(decision.comment()) ? "，原因：" + decision.comment() : ""));
-        ticketMessageRepository.save(message);
+                        + (StringUtils.hasText(decision.comment()) ? "，原因：" + decision.comment() : "");
+        ticketService.appendMessage(ticket.getId(), ticket.getConversationId(),
+                MessageRole.SYSTEM, content, List.of(), "approval-service");
     }
 
     private String writePayload(Map<String, Object> payload) {

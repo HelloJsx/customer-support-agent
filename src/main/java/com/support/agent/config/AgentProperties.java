@@ -17,6 +17,11 @@ public class AgentProperties {
 
     private int maxToolRounds = 4;
 
+    /** Per-tool execution timeout and overall tool-call budget per chat request. */
+    private Duration toolTimeout = Duration.ofSeconds(10);
+
+    private int maxToolCalls = 16;
+
     /** Maximum reviewer -> specialist revision rounds when an LLM is available. */
     private int maxReviewRounds = 1;
 
@@ -31,4 +36,7 @@ public class AgentProperties {
 
     /** SSE emitter timeout; should be larger than streamTimeout so the inner pipeline finishes first. */
     private Duration sseTimeout = Duration.ofSeconds(120);
+
+    /** Auto-release human takeover after this idle duration; zero or negative disables timeout. */
+    private Duration takeoverTimeout = Duration.ofMinutes(30);
 }

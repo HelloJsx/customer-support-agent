@@ -57,7 +57,7 @@ public class RefundService {
     @Transactional(noRollbackFor = RefundRejectionException.class)
     public RefundDraftView createDraft(String orderNo, String customerNo, String reason,
                                        UUID ticketId, String conversationId) {
-        CustomerOrder order = orderRepository.findByOrderNo(orderNo)
+        CustomerOrder order = orderRepository.findByOrderNoForUpdate(orderNo)
                 .filter(candidate -> candidate.getCustomerNo().equals(customerNo))
                 .orElseThrow(() -> RefundRejectionException.notFound("未查询到订单: " + orderNo));
 
@@ -75,7 +75,7 @@ public class RefundService {
         ticketService.validateTransition(ticket, TicketStatus.WAITING_APPROVAL);
 
         RefundRequest existing = refundRepository
-                .findFirstByTicketIdAndOrderNoAndStatusInOrderByCreatedAtDesc(ticketId, orderNo, OPEN_STATUSES)
+                .findFirstByOrderNoAndStatusInOrderByCreatedAtDesc(orderNo, OPEN_STATUSES)
                 .orElse(null);
         if (existing != null) {
             ApprovalRequest approval = existing.getApprovalId() == null

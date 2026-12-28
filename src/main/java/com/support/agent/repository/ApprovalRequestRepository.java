@@ -23,6 +23,16 @@ public interface ApprovalRequestRepository extends JpaRepository<ApprovalRequest
     @Query("select a from ApprovalRequest a where a.approvalNo = :approvalNo")
     Optional<ApprovalRequest> findByApprovalNoForUpdate(@Param("approvalNo") String approvalNo);
 
+    @Query("select a from ApprovalRequest a where a.ticketId in "
+            + "(select t.id from Ticket t where t.customerNo = :customerNo)")
+    Page<ApprovalRequest> findByCustomerNo(@Param("customerNo") String customerNo, Pageable pageable);
+
+    @Query("select a from ApprovalRequest a where a.status = :status and a.ticketId in "
+            + "(select t.id from Ticket t where t.customerNo = :customerNo)")
+    Page<ApprovalRequest> findByCustomerNoAndStatus(@Param("customerNo") String customerNo,
+                                                    @Param("status") ApprovalStatus status,
+                                                    Pageable pageable);
+
     Page<ApprovalRequest> findByStatus(ApprovalStatus status, Pageable pageable);
 
     List<ApprovalRequest> findByTicketIdOrderByCreatedAtDesc(UUID ticketId);

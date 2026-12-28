@@ -40,11 +40,6 @@ public class ReviewerAgent {
             Pattern.compile("(?:已经|已)到账"),
             Pattern.compile("(?:退款|操作)(?:已经|已)执行"));
 
-    private static final Pattern NO_KNOWLEDGE_PATTERN = Pattern.compile(
-            "(?:暂无|没有|未找到|未检索到)[^。！？\\n]{0,15}(?:相关.{0,3}(?:资料|说明|信息)|资料|说明)"
-                    + "|知识库(?:暂|暂时)?(?:无|没有)"
-                    + "|没有在知识库");
-
     private static final Pattern CITATION_MARKER = Pattern.compile("\\[(\\d{1,3})]");
 
     private final LlmClient llmClient;
@@ -62,7 +57,7 @@ public class ReviewerAgent {
         if (!refundExecutedConfirmed(draft) && claimsRefundExecuted(content)) {
             return Optional.of("退款回复不得声称已退款或退款成功，必须说明退款属于敏感操作、需人工审批后才能执行");
         }
-        boolean knowledgeContext = context.getIntent() == Intent.KNOWLEDGE || !draft.citations().isEmpty();
+        boolean knowledgeContext = context.hasIntent(Intent.KNOWLEDGE) || !draft.citations().isEmpty();
         if (knowledgeContext) {
             if (claimsNoKnowledge(content) && !draft.citations().isEmpty()) {
                 return Optional.of("回答声称知识库暂无相关资料，不应附带引用，请明确说明未检索到资料或建议转人工");
@@ -71,7 +66,7 @@ public class ReviewerAgent {
                 return Optional.of("知识回答的引用编号超出检索资料范围，请仅引用已提供的资料编号");
             }
         }
-        if (context.getIntent() == Intent.KNOWLEDGE && draft.citations().isEmpty()
+        if (context.hasIntent(Intent.KNOWLEDGE) && draft.citations().isEmpty()
                 && !content.contains("转人工")) {
             return Optional.of("知识类回答缺少引用或转人工提示，请明确说明暂未检索到资料并建议转人工");
         }
@@ -101,7 +96,7 @@ public class ReviewerAgent {
                     : "退款申请尚未执行。退款属于敏感操作，必须经过人工审批后才能处理。";
         }
 
-        boolean knowledgeContext = context.getIntent() == Intent.KNOWLEDGE || !citations.isEmpty();
+        boolean knowledgeContext = context.hasIntent(Intent.KNOWLEDGE) || !citations.isEmpty();
         if (knowledgeContext) {
             if (claimsNoKnowledge(content)) {
                 citations = List.of();
@@ -109,7 +104,7 @@ public class ReviewerAgent {
             content = stripOutOfRangeCitations(content, citations.size());
         }
 
-        if (context.getIntent() == Intent.KNOWLEDGE && citations.isEmpty()
+        if (context.hasIntent(Intent.KNOWLEDGE) && citations.isEmpty()
                 && !content.contains("转人工")) {
             content = content + "\n\n（知识库暂无直接匹配的资料，建议转人工客服确认。）";
         }
@@ -130,7 +125,10 @@ public class ReviewerAgent {
         return draft.guardrailFacts() != null && draft.guardrailFacts().refundExecuted();
     }
 
-    private boolean claimsRefundExecuted(String content) {
+    public static boolean claimsRefundExecuted(String content) {
+        if (!StringUtils.hasText(content)) {
+            return false;
+        }
         for (Pattern pattern : REFUND_EXECUTION_PATTERNS) {
             if (pattern.matcher(content).find()) {
                 return true;
@@ -140,7 +138,7 @@ public class ReviewerAgent {
     }
 
     private boolean claimsNoKnowledge(String content) {
-        return NO_KNOWLEDGE_PATTERN.matcher(content).find();
+        return KnowledgeAnswerText.claimsNoKnowledge(content);
     }
 
     private boolean hasOutOfRangeCitation(String content, int citationCount) {
