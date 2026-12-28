@@ -12,15 +12,17 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * Collects token usage for the current chat request on a thread-local basis and persists it when
- * the request finishes. The context is inheritable so LLM calls made by parallel tool / agent
- * virtual threads are attributed to the same request. Deterministic mode records nothing.
+ * Collects token usage for the current request using an explicit request-scoped collector. Async
+ * workers must be wrapped with {@link #wrap(Runnable)} / {@link #wrap(Callable)} so usage is
+ * attributed to the parent request; once flushed the collector is closed so late timed-out tasks
+ * can never pollute a subsequent request. Deterministic mode records nothing.
  */
 @Service
 @RequiredArgsConstructor
@@ -30,7 +32,7 @@ public class LlmUsageService {
 
     private final LlmUsageRepository llmUsageRepository;
     private final AiProperties aiProperties;
-    private final InheritableThreadLocal<RequestUsage> current = new InheritableThreadLocal<>();
+    private final ThreadLocal<RequestUsage> current = new ThreadLocal<>();
 
     public void begin() {
         current.set(new RequestUsage());
@@ -47,19 +49,17 @@ public class LlmUsageService {
         if (input == 0 && output == 0 && total == 0) {
             return;
         }
-        synchronized (requestUsage.entries) {
-            requestUsage.entries.add(new PendingUsage(
-                    agent == null ? "UNKNOWN" : agent,
-                    model,
-                    input,
-                    output,
-                    total));
-        }
+        requestUsage.add(new PendingUsage(
+                agent == null ? "UNKNOWN" : agent,
+                model,
+                input,
+                output,
+                total));
     }
 
     /**
      * Persists accumulated usage in an independent transaction so that a business transaction
-     * rollback never loses consumed token cost records.
+     * rollback never loses consumed token cost records. Marks the request collector closed.
      */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void flush(UUID ticketId, String conversationId) {
@@ -67,14 +67,7 @@ public class LlmUsageService {
         if (requestUsage == null) {
             return;
         }
-        List<PendingUsage> entries;
-        synchronized (requestUsage.entries) {
-            if (requestUsage.entries.isEmpty()) {
-                return;
-            }
-            entries = new ArrayList<>(requestUsage.entries);
-            requestUsage.entries.clear();
-        }
+        List<PendingUsage> entries = requestUsage.drainAndClose();
         for (PendingUsage pending : entries) {
             LlmUsage entity = new LlmUsage();
             entity.setTicketId(ticketId);
@@ -92,6 +85,46 @@ public class LlmUsageService {
 
     public void clear() {
         current.remove();
+    }
+
+    public Runnable wrap(Runnable task) {
+        RequestUsage captured = current.get();
+        if (captured == null) {
+            return task;
+        }
+        return () -> {
+            RequestUsage previous = current.get();
+            current.set(captured);
+            try {
+                task.run();
+            } finally {
+                restore(previous);
+            }
+        };
+    }
+
+    public <T> Callable<T> wrap(Callable<T> task) {
+        RequestUsage captured = current.get();
+        if (captured == null) {
+            return task;
+        }
+        return () -> {
+            RequestUsage previous = current.get();
+            current.set(captured);
+            try {
+                return task.call();
+            } finally {
+                restore(previous);
+            }
+        };
+    }
+
+    private void restore(RequestUsage previous) {
+        if (previous == null) {
+            current.remove();
+        } else {
+            current.set(previous);
+        }
     }
 
     @Transactional(readOnly = true)
@@ -167,6 +200,20 @@ public class LlmUsageService {
 
     private static final class RequestUsage {
         private final List<PendingUsage> entries = new ArrayList<>();
+        private boolean closed;
+
+        synchronized void add(PendingUsage pending) {
+            if (!closed) {
+                entries.add(pending);
+            }
+        }
+
+        synchronized List<PendingUsage> drainAndClose() {
+            closed = true;
+            List<PendingUsage> drained = new ArrayList<>(entries);
+            entries.clear();
+            return drained;
+        }
     }
 
     private record PendingUsage(String agent, String model, int inputTokens, int outputTokens, int totalTokens) {

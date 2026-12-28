@@ -279,14 +279,15 @@ class ToolLoopIntegrationTest {
 
     @Test
     void refundToolLoopCreatesPendingDraftAndNeverExecutesRefund() {
+        String orderNo = createDeliveredOrder();
         chatModel.enqueue(AiMessage.from(
-                toolRequest("call-1", "checkRefundEligibility", "{\"orderNo\":\"ORD-2026001\"}")));
+                toolRequest("call-1", "checkRefundEligibility", "{\"orderNo\":\"" + orderNo + "\"}")));
         chatModel.enqueue(AiMessage.from(
-                toolRequest("call-2", "draftRefund", "{\"orderNo\":\"ORD-2026001\",\"reason\":\"商品质量问题\"}")));
+                toolRequest("call-2", "draftRefund", "{\"orderNo\":\"" + orderNo + "\",\"reason\":\"商品质量问题\"}")));
         chatModel.enqueue(AiMessage.from("已为您创建退款草稿，退款属于敏感操作，需人工审批通过后才会执行。"));
 
         ChatResponse response = orchestrator.chat(new ChatRequest(
-                "CUST-001", "test-refund-tool-" + UUID.randomUUID(), "我要退款，订单 ORD-2026001"));
+                "CUST-001", "test-refund-tool-" + UUID.randomUUID(), "我要退款，订单 " + orderNo));
 
         assertThat(response.intent()).isEqualTo(Intent.REFUND);
         assertThat(response.requiresApproval()).isTrue();
@@ -294,12 +295,12 @@ class ToolLoopIntegrationTest {
         assertThat(response.refundNo()).isNotBlank();
         assertThat(response.answer()).contains("已为您创建退款草稿");
         assertThat(response.toolsUsed())
-                .contains("checkRefundEligibility(ORD-2026001)", "draftRefund(ORD-2026001)");
+                .contains("checkRefundEligibility(" + orderNo + ")", "draftRefund(" + orderNo + ")");
 
         RefundRequest refund = refundRequestRepository.findByRefundNo(response.refundNo()).orElseThrow();
         assertThat(refund.getStatus()).isEqualTo(RefundStatus.PENDING_APPROVAL);
         assertThat(approvalService.get(response.approvalNo()).status()).isEqualTo(ApprovalStatus.PENDING);
-        CustomerOrder order = customerOrderRepository.findByOrderNo("ORD-2026001").orElseThrow();
+        CustomerOrder order = customerOrderRepository.findByOrderNo(orderNo).orElseThrow();
         assertThat(order.getStatus()).isEqualTo(OrderStatus.DELIVERED);
         Ticket ticket = ticketService.getByTicketNo(response.ticketNo());
         assertThat(ticket.getStatus()).isEqualTo(TicketStatus.WAITING_APPROVAL);
@@ -311,7 +312,7 @@ class ToolLoopIntegrationTest {
         assertThat(response.trace())
                 .filteredOn(step -> "tool_call".equals(step.action()))
                 .extracting(AgentStepView::decision)
-                .contains("checkRefundEligibility(ORD-2026001)", "draftRefund(ORD-2026001)");
+                .contains("checkRefundEligibility(" + orderNo + ")", "draftRefund(" + orderNo + ")");
     }
 
     @Test
@@ -341,12 +342,13 @@ class ToolLoopIntegrationTest {
 
     @Test
     void refundToolLoopWithoutDraftFallsBackToDeterministicDraft() {
+        String orderNo = createDeliveredOrder();
         chatModel.enqueue(AiMessage.from(
-                toolRequest("call-1", "checkRefundEligibility", "{\"orderNo\":\"ORD-2026001\"}")));
-        chatModel.enqueue(AiMessage.from("订单 ORD-2026001 可以退款，请确认。"));
+                toolRequest("call-1", "checkRefundEligibility", "{\"orderNo\":\"" + orderNo + "\"}")));
+        chatModel.enqueue(AiMessage.from("订单 " + orderNo + " 可以退款，请确认。"));
 
         ChatResponse response = orchestrator.chat(new ChatRequest(
-                "CUST-001", "test-refund-fallback-" + UUID.randomUUID(), "我要退款，订单 ORD-2026001"));
+                "CUST-001", "test-refund-fallback-" + UUID.randomUUID(), "我要退款，订单 " + orderNo));
 
         assertThat(response.intent()).isEqualTo(Intent.REFUND);
         assertThat(response.requiresApproval()).isTrue();
@@ -354,7 +356,7 @@ class ToolLoopIntegrationTest {
         assertThat(response.refundNo()).isNotBlank();
         assertThat(response.answer()).contains("已为您创建退款草稿");
         assertThat(response.toolsUsed())
-                .contains("checkRefundEligibility(ORD-2026001)", "draftRefund(ORD-2026001)");
+                .contains("checkRefundEligibility(" + orderNo + ")", "draftRefund(" + orderNo + ")");
     }
 
     @Test

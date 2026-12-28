@@ -4,6 +4,8 @@ import com.support.agent.common.async.AsyncContextPropagation;
 import com.support.agent.config.AgentProperties;
 import com.support.agent.model.dto.chat.Citation;
 import com.support.agent.model.enums.Intent;
+import com.support.agent.service.LlmUsageService;
+import jakarta.annotation.PreDestroy;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.LinkedHashSet;
@@ -14,7 +16,6 @@ import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -37,6 +38,8 @@ public class ParallelAgentDispatcher {
     private static final Set<Intent> READ_ONLY_SECONDARIES = EnumSet.of(Intent.ORDER, Intent.KNOWLEDGE);
 
     private final AgentProperties agentProperties;
+    private final LlmUsageService llmUsageService;
+    private final ExecutorService executor = AsyncContextPropagation.newVirtualThreadExecutor();
 
     public DispatchOutcome dispatch(Intent primaryIntent, List<Intent> parallelIntents,
                                     AgentContext context, Map<Intent, SupportAgent> agents) {
@@ -50,32 +53,27 @@ public class ParallelAgentDispatcher {
         }
 
         AgentContext workerContext = context.withoutTokenSink();
-        ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
         long timeoutNanos = Math.max(0L, agentProperties.getParallelAgentTimeout().toNanos());
         long deadlineNanos = System.nanoTime() + timeoutNanos;
         List<AgentRun> runs = new ArrayList<>();
-        try {
-            if (isWriteIntent(primaryIntent)) {
-                // Refund / escalation may write inside the caller's transaction; keep the primary
-                // on this thread and run read-only secondaries alongside it.
-                List<Future<AgentRun>> secondaryFutures = submitSecondaries(
-                        executor, secondaries, workerContext, agents);
-                runs.add(runPrimary(primaryIntent, primaryAgent, workerContext));
-                runs.addAll(collectSecondaries(secondaries, secondaryFutures, deadlineNanos, timeoutNanos));
-            } else {
-                Future<AgentRun> primaryFuture = executor.submit(AsyncContextPropagation.wrap(() -> {
-                    return runPrimary(primaryIntent, primaryAgent, workerContext);
-                }));
-                List<Future<AgentRun>> secondaryFutures = submitSecondaries(
-                        executor, secondaries, workerContext, agents);
-                runs.add(awaitPrimary(primaryFuture));
-                runs.addAll(collectSecondaries(secondaries, secondaryFutures, deadlineNanos, timeoutNanos));
-            }
-            MergedResult merged = merge(runs);
-            return new DispatchOutcome(merged.response(), List.copyOf(runs), true, merged.effectiveIntents());
-        } finally {
-            executor.shutdownNow();
+        if (isWriteIntent(primaryIntent)) {
+            // Refund / escalation may write inside the caller's transaction; keep the primary
+            // on this thread and run read-only secondaries alongside it.
+            List<Future<AgentRun>> secondaryFutures = submitSecondaries(
+                    executor, secondaries, workerContext, agents);
+            runs.add(runPrimary(primaryIntent, primaryAgent, workerContext));
+            runs.addAll(collectSecondaries(secondaries, secondaryFutures, deadlineNanos, timeoutNanos));
+        } else {
+            Future<AgentRun> primaryFuture = executor.submit(llmUsageService.wrap(() -> {
+                return runPrimary(primaryIntent, primaryAgent, workerContext);
+            }));
+            List<Future<AgentRun>> secondaryFutures = submitSecondaries(
+                    executor, secondaries, workerContext, agents);
+            runs.add(awaitPrimary(primaryFuture));
+            runs.addAll(collectSecondaries(secondaries, secondaryFutures, deadlineNanos, timeoutNanos));
         }
+        MergedResult merged = merge(runs);
+        return new DispatchOutcome(merged.response(), List.copyOf(runs), true, merged.effectiveIntents());
     }
 
     private List<Intent> normalize(Intent primary, List<Intent> parallelIntents) {
@@ -112,7 +110,7 @@ public class ParallelAgentDispatcher {
         List<Future<AgentRun>> futures = new ArrayList<>(secondaries.size());
         for (Intent secondary : secondaries) {
             SupportAgent agent = resolve(agents, secondary);
-            futures.add(executor.submit(AsyncContextPropagation.wrap(() -> {
+            futures.add(executor.submit(llmUsageService.wrap(() -> {
                 return runSecondary(secondary, agent, context);
             })));
         }
@@ -292,5 +290,10 @@ public class ParallelAgentDispatcher {
     }
 
     public record AgentRun(Intent intent, AgentResponse response, long latencyMs, boolean failed) {
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        executor.shutdownNow();
     }
 }

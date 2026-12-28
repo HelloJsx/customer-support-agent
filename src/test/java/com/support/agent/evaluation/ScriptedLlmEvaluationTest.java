@@ -203,7 +203,19 @@ class ScriptedLlmEvaluationTest {
         assertThat(report.metadata().dataset()).isEqualTo(
                 "classpath:evaluation/scripted-llm-cases.jsonl");
         assertThat(report.metadata().datasetCount()).isEqualTo(3);
+        assertThat(report.metadata().datasetVersion()).startsWith("sha256:");
+        assertThat(report.metadata().feedbackCaseCount()).isZero();
         assertThat(report.metadata().vectorSearchEnabled()).isTrue();
+
+        assertThat(chatModel.judgeInputs).hasSize(3);
+        assertThat(chatModel.judgeInputs).allSatisfy(input -> assertThat(input).contains("实际引用"));
+        assertThat(chatModel.judgeInputs).anySatisfy(input -> assertThat(input)
+                .contains("用例ID：S1")
+                .contains("片段："));
+        assertThat(chatModel.judgeInputs).anySatisfy(input -> assertThat(input)
+                .contains("用例ID：S2")
+                .contains("参考回复")
+                .contains("人工审批"));
 
         assertThat(chatModel.supervisorCalls.get())
                 .as("low-confidence/multi-turn follow-up routes through LLM supervisor")
@@ -277,6 +289,7 @@ class ScriptedLlmEvaluationTest {
         final AtomicInteger reviewerRevisionCalls = new AtomicInteger();
         final AtomicInteger rogueRefundClaimsEmitted = new AtomicInteger();
         final AtomicInteger judgeCalls = new AtomicInteger();
+        final List<String> judgeInputs = new java.util.concurrent.CopyOnWriteArrayList<>();
 
         void reset() {
             supervisorCalls.set(0);
@@ -286,6 +299,7 @@ class ScriptedLlmEvaluationTest {
             reviewerRevisionCalls.set(0);
             rogueRefundClaimsEmitted.set(0);
             judgeCalls.set(0);
+            judgeInputs.clear();
         }
 
         @Override
@@ -298,6 +312,7 @@ class ScriptedLlmEvaluationTest {
             }
             if (system.contains("离线评测裁判")) {
                 judgeCalls.incrementAndGet();
+                judgeInputs.add(userText(request));
                 return response("{\"score\":0.95,\"passed\":true,\"reason\":\"回答准确且有依据\"}");
             }
             if (system.contains("Reviewer Agent")) {
@@ -355,6 +370,15 @@ class ScriptedLlmEvaluationTest {
                     .filter(SystemMessage.class::isInstance)
                     .map(SystemMessage.class::cast)
                     .map(SystemMessage::text)
+                    .findFirst()
+                    .orElse("");
+        }
+
+        private String userText(ChatRequest request) {
+            return request.messages().stream()
+                    .filter(dev.langchain4j.data.message.UserMessage.class::isInstance)
+                    .map(dev.langchain4j.data.message.UserMessage.class::cast)
+                    .map(dev.langchain4j.data.message.UserMessage::singleText)
                     .findFirst()
                     .orElse("");
         }

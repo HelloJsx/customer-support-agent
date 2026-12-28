@@ -6,35 +6,41 @@ import com.support.agent.model.enums.ConversationStatus;
 import com.support.agent.repository.ConversationRepository;
 import java.time.Instant;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import lombok.RequiredArgsConstructor;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.StringUtils;
 
 @Service
 @RequiredArgsConstructor
 public class ConversationService {
 
-    private final ConversationRepository conversationRepository;
+    private static final Pattern CONVERSATION_ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._:-]{0,63}");
 
-    @Transactional
+    private final ConversationRepository conversationRepository;
+    private final PlatformTransactionManager transactionManager;
+
     public Conversation getOrCreate(String conversationId, String customerNo) {
         if (StringUtils.hasText(conversationId)) {
-            return conversationRepository.findById(conversationId)
-                    .map(existing -> {
-                        if (!existing.getCustomerNo().equals(customerNo)) {
-                            throw BusinessException.badRequest("会话不属于当前客户");
-                        }
-                        return existing;
-                    })
-                    .orElseGet(() -> create(conversationId, customerNo));
+            validateConversationId(conversationId);
+            Conversation existing = conversationRepository.findById(conversationId).orElse(null);
+            if (existing != null) {
+                requireOwned(existing, customerNo);
+                return existing;
+            }
+            return createWithRetry(conversationId, customerNo);
         }
-        return create(UUID.randomUUID().toString(), customerNo);
+        return createWithRetry(UUID.randomUUID().toString(), customerNo);
     }
 
     @Transactional
     public void touch(String conversationId, String title) {
-        conversationRepository.findById(conversationId).ifPresent(conversation -> {
+        conversationRepository.findByIdForUpdate(conversationId).ifPresent(conversation -> {
             if (!StringUtils.hasText(conversation.getTitle()) && StringUtils.hasText(title)) {
                 conversation.setTitle(truncate(title, 100));
             }
@@ -47,13 +53,43 @@ public class ConversationService {
                 .orElseThrow(() -> BusinessException.notFound("会话不存在: " + conversationId));
     }
 
-    private Conversation create(String id, String customerNo) {
-        Conversation conversation = new Conversation();
-        conversation.setId(id);
-        conversation.setCustomerNo(customerNo);
-        conversation.setStatus(ConversationStatus.ACTIVE);
-        conversation.setLastMessageAt(Instant.now());
-        return conversationRepository.save(conversation);
+    private Conversation createWithRetry(String id, String customerNo) {
+        TransactionTemplate requiresNew = new TransactionTemplate(transactionManager);
+        requiresNew.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        try {
+            Conversation created = requiresNew.execute(status -> {
+                Conversation conversation = new Conversation();
+                conversation.setId(id);
+                conversation.setCustomerNo(customerNo);
+                conversation.setStatus(ConversationStatus.ACTIVE);
+                conversation.setLastMessageAt(Instant.now());
+                return conversationRepository.saveAndFlush(conversation);
+            });
+            if (created == null) {
+                throw new IllegalStateException("Failed to create conversation: " + id);
+            }
+            return created;
+        } catch (DataIntegrityViolationException ex) {
+            Conversation existing = conversationRepository.findById(id)
+                    .orElseThrow(() -> ex);
+            requireOwned(existing, customerNo);
+            return existing;
+        }
+    }
+
+    private void validateConversationId(String conversationId) {
+        if (conversationId.length() > 64) {
+            throw BusinessException.badRequest("conversationId 长度不能超过 64");
+        }
+        if (!CONVERSATION_ID.matcher(conversationId).matches()) {
+            throw BusinessException.badRequest("conversationId 格式不合法");
+        }
+    }
+
+    private void requireOwned(Conversation conversation, String customerNo) {
+        if (!conversation.getCustomerNo().equals(customerNo)) {
+            throw BusinessException.notFound("会话不存在: " + conversation.getId());
+        }
     }
 
     private String truncate(String text, int maxLength) {

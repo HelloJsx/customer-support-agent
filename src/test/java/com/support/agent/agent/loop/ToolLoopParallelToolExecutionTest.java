@@ -59,8 +59,8 @@ class ToolLoopParallelToolExecutionTest {
                 .map(ToolExecutionResultMessage.class::cast)
                 .toList();
         assertThat(toolResults).hasSize(2);
-        assertThat(toolResults.get(0).text()).isEqualTo("first:a");
-        assertThat(toolResults.get(1).text()).isEqualTo("second:b");
+        assertThat(toolResults.get(0).text()).contains("first:a").doesNotContain("second:b");
+        assertThat(toolResults.get(1).text()).contains("second:b").doesNotContain("first:a");
     }
 
     @Test
@@ -114,7 +114,10 @@ class ToolLoopParallelToolExecutionTest {
         when(provider.getIfAvailable()).thenReturn(chatModel);
         AgentProperties properties = new AgentProperties();
         properties.setMaxToolRounds(2);
-        return new ToolLoopService(provider, properties, new ObjectMapper(), mock(LlmUsageService.class));
+        LlmUsageService usage = new LlmUsageService(
+                mock(com.support.agent.repository.LlmUsageRepository.class),
+                new com.support.agent.config.AiProperties());
+        return new ToolLoopService(provider, properties, new ObjectMapper(), usage);
     }
 
     private static ToolExecutionRequest toolRequest(String id, String name, String arguments) {

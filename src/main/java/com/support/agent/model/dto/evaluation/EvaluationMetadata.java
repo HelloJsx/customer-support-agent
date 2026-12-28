@@ -7,5 +7,7 @@ public record EvaluationMetadata(
         String knowledgeVersion,
         String dataset,
         int datasetCount,
-        boolean vectorSearchEnabled) {
+        boolean vectorSearchEnabled,
+        String datasetVersion,
+        int feedbackCaseCount) {
 }

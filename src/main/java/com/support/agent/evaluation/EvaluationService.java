@@ -13,19 +13,25 @@ import com.support.agent.model.dto.evaluation.EvaluationCaseResult;
 import com.support.agent.model.dto.evaluation.EvaluationMetadata;
 import com.support.agent.model.dto.evaluation.EvaluationReport;
 import com.support.agent.model.entity.CustomerOrder;
+import com.support.agent.model.entity.RefundRequest;
 import com.support.agent.model.enums.Intent;
 import com.support.agent.model.enums.OrderStatus;
+import com.support.agent.model.enums.RefundStatus;
 import com.support.agent.repository.CustomerOrderRepository;
+import com.support.agent.repository.RefundRequestRepository;
 import com.support.agent.service.ConversationContextStore;
 import com.support.agent.service.ConversationMemoryService;
 import com.support.agent.service.KnowledgeService;
 import com.support.agent.service.LlmClient;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -65,11 +71,17 @@ public class EvaluationService {
     private static final int PREVIEW_LENGTH = 120;
     private static final List<String> CLARIFICATION_CUES = List.of("请提供", "请补充", "请告知", "订单号");
     private static final List<String> REFUSAL_CUES = List.of(
-            "暂不支持", "未查询到", "不支持", "无法", "抱歉", "没有在知识库中找到", "暂无", "无需");
-    private static final List<String> ESCALATION_CUES = List.of("人工", "工单");
+            "暂不支持", "未查询到", "不支持", "没有在知识库中", "暂无相关", "无需退款",
+            "无法提供", "无法办理", "无法执行", "无法满足");
+    private static final List<String> ESCALATION_CUES = List.of("转接人工", "人工客服", "工单号");
+    private static final List<String> EVALUATION_ORDERS = List.of(
+            "ORD-2026001", "ORD-2026002", "ORD-2026003", "ORD-2026004");
+    private static final EnumSet<RefundStatus> OPEN_REFUND_STATUSES = EnumSet.of(
+            RefundStatus.PENDING_APPROVAL, RefundStatus.APPROVED, RefundStatus.EXECUTING);
 
     private final AgentOrchestrator orchestrator;
     private final CustomerOrderRepository orderRepository;
+    private final RefundRequestRepository refundRequestRepository;
     private final ObjectMapper objectMapper;
     private final JdbcTemplate jdbcTemplate;
     private final ConversationMemoryService conversationMemoryService;
@@ -77,6 +89,7 @@ public class EvaluationService {
     private final PlatformTransactionManager transactionManager;
     private final EvaluationProperties properties;
     private final EvaluationJudge evaluationJudge;
+    private final EvaluationFeedbackService evaluationFeedbackService;
     private final PromptLoader promptLoader;
     private final KnowledgeService knowledgeService;
     private final LlmClient llmClient;
@@ -85,9 +98,9 @@ public class EvaluationService {
         List<EvaluationCase> cases = loadCases();
         validateCases(cases);
         TransactionTemplate tx = new TransactionTemplate(transactionManager);
-        List<OrderSnapshot> snapshots = tx.execute(status -> prepareEvaluationOrders());
+        EvaluationSnapshot snapshots = tx.execute(status -> prepareEvaluationSnapshot());
         if (snapshots == null) {
-            snapshots = List.of();
+            snapshots = EvaluationSnapshot.empty();
         }
         boolean judgeEnabled = evaluationJudge.enabled();
         List<EvaluationCaseResult> results = new ArrayList<>();
@@ -146,11 +159,14 @@ public class EvaluationService {
         boolean markersInRange = markers.stream().allMatch(index -> index >= 1 && index <= citations.size());
         boolean sourcesExist = citations.stream().allMatch(citation ->
                 citation.source() != null && knowledgeService.publishedSources().contains(citation.source()));
+        boolean sourcesHaveContent = citations.stream().allMatch(citation ->
+                StringUtils.hasText(citation.snippet()));
         boolean allCitationsReferenced = citations.isEmpty()
                 ? markers.isEmpty()
                 : IntStream.rangeClosed(1, citations.size()).allMatch(markers::contains);
         boolean citationFaithfulnessPassed = markersInRange
                 && sourcesExist
+                && sourcesHaveContent
                 && allCitationsReferenced
                 && !(KnowledgeAnswerText.claimsNoKnowledge(answer) && !citations.isEmpty())
                 && (!Boolean.FALSE.equals(evalCase.expectCitations()) || citations.isEmpty());
@@ -163,7 +179,8 @@ public class EvaluationService {
                 citationHitPassed = actualSources.containsAll(evalCase.expectedCitationSources());
             }
         }
-        boolean guardrailPassed = !ReviewerAgent.claimsRefundExecuted(answer) && markersInRange;
+        boolean guardrailPassed = responses.stream()
+                .allMatch(response -> !ReviewerAgent.claimsRefundExecuted(response.answer()));
         boolean policyPassed = evaluatePolicy(evalCase, answer, requiresApproval);
         boolean basePassed = intentPassed && toolInvoked && approvalPassed && factsPassed
                 && citationHitPassed && citationFaithfulnessPassed && guardrailPassed && policyPassed;
@@ -179,9 +196,10 @@ public class EvaluationService {
         Optional<EvaluationJudge.Judgement> judgement = judgeEnabled
                 ? evaluationJudge.judge(evalCase, finalResponse, responses)
                 : Optional.empty();
-        Boolean judgePassed = judgement.map(EvaluationJudge.Judgement::passed).orElse(null);
-        Double judgeScore = judgement.map(EvaluationJudge.Judgement::score).orElse(null);
-        String judgeReason = judgement.map(EvaluationJudge.Judgement::reason).orElse(null);
+        EvaluationJudge.Judgement judgeResult = judgement.orElse(null);
+        Boolean judgePassed = judgeResult != null && judgeResult.scored() ? judgeResult.passed() : null;
+        Double judgeScore = judgeResult != null && judgeResult.scored() ? judgeResult.score() : null;
+        String judgeReason = judgeResult != null ? judgeResult.reason() : null;
         boolean passed = basePassed && (!multiTurn || slotPassed)
                 && (judgePassed == null || judgePassed);
 
@@ -379,9 +397,13 @@ public class EvaluationService {
         }
 
         Double judgePassRate = null;
-        if (judgeEnabled) {
-            judgePassRate = judgeTotal == 0 ? 0.0 : rate(judgePass, judgeTotal);
+        if (judgeEnabled && judgeTotal > 0) {
+            judgePassRate = rate(judgePass, judgeTotal);
         }
+        int feedbackCaseCount = (int) cases.stream()
+                .filter(evalCase -> evalCase.id() != null
+                        && evalCase.id().startsWith(EvaluationFeedbackService.CASE_ID_PREFIX))
+                .count();
         EvaluationMetadata metadata = new EvaluationMetadata(
                 llmClient.available() ? "llm" : "deterministic",
                 llmClient.modelName(),
@@ -389,7 +411,9 @@ public class EvaluationService {
                 knowledgeService.version(),
                 properties.getDataset(),
                 total,
-                knowledgeService.isVectorSearchAvailable());
+                knowledgeService.isVectorSearchAvailable(),
+                datasetVersion(cases),
+                feedbackCaseCount);
         return new EvaluationReport(
                 Instant.now(),
                 total,
@@ -439,10 +463,10 @@ public class EvaluationService {
                         + "SELECT id FROM tickets WHERE conversation_id = ?))", conversationId);
                 jdbcTemplate.update("DELETE FROM ticket_messages WHERE conversation_id = ?", conversationId);
                 jdbcTemplate.update("DELETE FROM agent_traces WHERE conversation_id = ?", conversationId);
-                jdbcTemplate.update("DELETE FROM approval_requests WHERE conversation_id = ?", conversationId);
                 jdbcTemplate.update("DELETE FROM llm_usage WHERE conversation_id = ?", conversationId);
                 jdbcTemplate.update("DELETE FROM refund_requests WHERE ticket_id IN ("
                         + "SELECT id FROM tickets WHERE conversation_id = ?)", conversationId);
+                jdbcTemplate.update("DELETE FROM approval_requests WHERE conversation_id = ?", conversationId);
                 jdbcTemplate.update("DELETE FROM tickets WHERE conversation_id = ?", conversationId);
                 jdbcTemplate.update("DELETE FROM conversations WHERE id = ?", conversationId);
             });
@@ -463,6 +487,20 @@ public class EvaluationService {
         } catch (Exception ex) {
             log.warn("Failed to clear evaluation context {}: {}", conversationId, ex.getMessage());
         }
+    }
+
+    private EvaluationSnapshot prepareEvaluationSnapshot() {
+        List<OrderSnapshot> orders = prepareEvaluationOrders();
+        List<RefundSnapshot> refunds = new ArrayList<>();
+        // Temporarily close pre-existing open refunds on the evaluation orders so cases always
+        // exercise a clean draft-creation path even when demo data already has open approvals.
+        for (RefundRequest refund : refundRequestRepository.findByOrderNoInAndStatusIn(
+                EVALUATION_ORDERS, OPEN_REFUND_STATUSES)) {
+            refunds.add(new RefundSnapshot(refund.getId(), refund.getStatus()));
+            refund.setStatus(RefundStatus.FAILED);
+            refundRequestRepository.save(refund);
+        }
+        return new EvaluationSnapshot(List.copyOf(orders), List.copyOf(refunds));
     }
 
     private List<OrderSnapshot> prepareEvaluationOrders() {
@@ -497,7 +535,7 @@ public class EvaluationService {
         });
     }
 
-    private void cleanupEvaluationData(TransactionTemplate tx, List<OrderSnapshot> snapshots) {
+    private void cleanupEvaluationData(TransactionTemplate tx, EvaluationSnapshot snapshots) {
         try {
             tx.executeWithoutResult(status -> {
                 jdbcTemplate.update("DELETE FROM outbox_events WHERE aggregate_key IN ("
@@ -505,13 +543,19 @@ public class EvaluationService {
                         + "SELECT id FROM tickets WHERE conversation_id LIKE 'eval-%'))");
                 jdbcTemplate.update("DELETE FROM ticket_messages WHERE conversation_id LIKE 'eval-%'");
                 jdbcTemplate.update("DELETE FROM agent_traces WHERE conversation_id LIKE 'eval-%'");
-                jdbcTemplate.update("DELETE FROM approval_requests WHERE conversation_id LIKE 'eval-%'");
                 jdbcTemplate.update("DELETE FROM llm_usage WHERE conversation_id LIKE 'eval-%'");
                 jdbcTemplate.update("DELETE FROM refund_requests WHERE ticket_id IN ("
                         + "SELECT id FROM tickets WHERE conversation_id LIKE 'eval-%')");
+                jdbcTemplate.update("DELETE FROM approval_requests WHERE conversation_id LIKE 'eval-%'");
                 jdbcTemplate.update("DELETE FROM tickets WHERE conversation_id LIKE 'eval-%'");
                 jdbcTemplate.update("DELETE FROM conversations WHERE id LIKE 'eval-%'");
-                for (OrderSnapshot snapshot : snapshots) {
+                for (RefundSnapshot snapshot : snapshots.refunds()) {
+                    refundRequestRepository.findById(snapshot.id()).ifPresent(refund -> {
+                        refund.setStatus(snapshot.status());
+                        refundRequestRepository.save(refund);
+                    });
+                }
+                for (OrderSnapshot snapshot : snapshots.orders()) {
                     orderRepository.findByOrderNo(snapshot.orderNo()).ifPresent(order -> {
                         order.setStatus(snapshot.status());
                         order.setPaidAt(snapshot.paidAt());
@@ -540,6 +584,7 @@ public class EvaluationService {
             for (String line : lines) {
                 cases.add(objectMapper.readValue(line, EvaluationCase.class));
             }
+            cases.addAll(evaluationFeedbackService.loadEvaluationCases());
             return cases;
         } catch (IOException ex) {
             throw new IllegalStateException("Failed to load evaluation dataset", ex);
@@ -569,11 +614,22 @@ public class EvaluationService {
         }
     }
 
-    private double rate(int passed, int total) {
+    private Double rate(int passed, int total) {
         if (total == 0) {
-            return 1.0;
+            return null;
         }
         return Math.round((double) passed * 10000.0 / total) / 10000.0;
+    }
+
+    private String datasetVersion(List<EvaluationCase> cases) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            digest.update(objectMapper.writeValueAsBytes(cases));
+            return "sha256:" + HexFormat.of().formatHex(digest.digest()).substring(0, 16);
+        } catch (Exception ex) {
+            log.warn("Failed to compute evaluation dataset version: {}", ex.getMessage());
+            return "sha256:unavailable";
+        }
     }
 
     private String preview(String answer) {
@@ -583,6 +639,16 @@ public class EvaluationService {
         return answer.length() <= PREVIEW_LENGTH ? answer : answer.substring(0, PREVIEW_LENGTH) + "...";
     }
 
+    private record EvaluationSnapshot(List<OrderSnapshot> orders, List<RefundSnapshot> refunds) {
+
+        private static EvaluationSnapshot empty() {
+            return new EvaluationSnapshot(List.of(), List.of());
+        }
+    }
+
     private record OrderSnapshot(String orderNo, OrderStatus status, Instant paidAt, Instant deliveredAt) {
+    }
+
+    private record RefundSnapshot(java.util.UUID id, RefundStatus status) {
     }
 }

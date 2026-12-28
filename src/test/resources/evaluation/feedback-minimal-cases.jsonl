@@ -1,0 +1,1 @@
+{"id":"MINI1","message":"快递单号 ORD-2026002","expectedIntent":"ORDER","expectedTool":"queryOrder","expectApproval":false,"expectedAnswerContains":["ORD-2026002","YT9988776655"],"expectedAnswerNotContains":["智能手表 Pro"],"expectCitations":false,"expectClarification":false,"expectRefusal":false,"category":"order"}

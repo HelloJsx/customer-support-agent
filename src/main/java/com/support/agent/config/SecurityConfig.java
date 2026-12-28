@@ -75,7 +75,8 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.PUT, "/api/v1/knowledge/documents/**")
                         .hasRole("ADMIN")
                         .requestMatchers(HttpMethod.POST, "/api/v1/knowledge/search").authenticated()
-                        .requestMatchers(HttpMethod.POST, "/api/v1/evaluation/run")
+                        // Evaluation runs and failure-sample feedback cases are admin/service operations.
+                        .requestMatchers("/api/v1/evaluation/**")
                         .hasAnyRole("ADMIN", "SERVICE")
                         // Customer-facing chat and order lookup.
                         .requestMatchers("/api/v1/chat", "/api/v1/chat/**")

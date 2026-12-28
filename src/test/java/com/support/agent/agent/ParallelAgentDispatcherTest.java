@@ -1,10 +1,14 @@
 package com.support.agent.agent;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
 
 import com.support.agent.agent.ParallelAgentDispatcher.AgentRun;
 import com.support.agent.agent.ParallelAgentDispatcher.DispatchOutcome;
 import com.support.agent.config.AgentProperties;
+import com.support.agent.config.AiProperties;
+import com.support.agent.repository.LlmUsageRepository;
+import com.support.agent.service.LlmUsageService;
 import com.support.agent.model.dto.chat.Citation;
 import com.support.agent.model.enums.AgentType;
 import com.support.agent.model.enums.Intent;
@@ -29,7 +33,7 @@ class ParallelAgentDispatcherTest {
     void runsPrimaryWriteAgentOnCallerThreadAndReadOnlySecondariesConcurrently() {
         AgentProperties properties = new AgentProperties();
         properties.setParallelAgentTimeout(Duration.ofSeconds(5));
-        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties);
+        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties, newUsageService());
 
         CyclicBarrier barrier = new CyclicBarrier(3);
         Citation shared = new Citation("shared.md", "Shared", "shared snippet", 0.9);
@@ -111,7 +115,7 @@ class ParallelAgentDispatcherTest {
     void secondaryFailureAndTimeoutDegradeWithoutBlockingPrimary() {
         AgentProperties properties = new AgentProperties();
         properties.setParallelAgentTimeout(Duration.ofMillis(150));
-        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties);
+        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties, newUsageService());
 
         Citation primaryCitation = new Citation("refund.md", "Refund", "refund snippet", 0.9);
         Map<Intent, SupportAgent> agents = new EnumMap<>(Intent.class);
@@ -170,7 +174,7 @@ class ParallelAgentDispatcherTest {
     void disabledParallelExecutionRunsOnlyPrimaryWithOriginalContext() {
         AgentProperties properties = new AgentProperties();
         properties.setParallelAgentsEnabled(false);
-        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties);
+        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties, newUsageService());
 
         AtomicBoolean sawTokenSink = new AtomicBoolean(false);
         Map<Intent, SupportAgent> agents = new EnumMap<>(Intent.class);
@@ -204,7 +208,7 @@ class ParallelAgentDispatcherTest {
     @Test
     void escalationPrimaryHasNoParallelSecondaries() {
         AgentProperties properties = new AgentProperties();
-        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties);
+        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties, newUsageService());
 
         Map<Intent, SupportAgent> agents = new EnumMap<>(Intent.class);
         agents.put(Intent.ESCALATION, context -> AgentResponse.builder()
@@ -231,7 +235,7 @@ class ParallelAgentDispatcherTest {
     @Test
     void sensitiveAndDuplicateIntentsAreFilteredFromSecondaries() {
         AgentProperties properties = new AgentProperties();
-        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties);
+        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties, newUsageService());
 
         Map<Intent, SupportAgent> agents = new EnumMap<>(Intent.class);
         agents.put(Intent.ORDER, context -> AgentResponse.builder()
@@ -259,7 +263,7 @@ class ParallelAgentDispatcherTest {
     @Test
     void unmatchedKnowledgeSecondaryIsOmittedFromMergedAnswer() {
         AgentProperties properties = new AgentProperties();
-        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties);
+        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties, newUsageService());
 
         Map<Intent, SupportAgent> agents = new EnumMap<>(Intent.class);
         agents.put(Intent.ORDER, context -> AgentResponse.builder()
@@ -288,7 +292,7 @@ class ParallelAgentDispatcherTest {
     @Test
     void duplicateParagraphsFromSecondaryAreMergedOnlyOnce() {
         AgentProperties properties = new AgentProperties();
-        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties);
+        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties, newUsageService());
         Citation citation = new Citation("refund-policy.md", "退款政策", "签收后 7 天内可申请退货退款。", 0.9);
 
         Map<Intent, SupportAgent> agents = new EnumMap<>(Intent.class);
@@ -315,7 +319,7 @@ class ParallelAgentDispatcherTest {
     @Test
     void workerThreadsInheritMdcTraceIdAndSecurityContext() {
         AgentProperties properties = new AgentProperties();
-        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties);
+        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties, newUsageService());
 
         Set<String> traceIds = ConcurrentHashMap.newKeySet();
         Set<String> principals = ConcurrentHashMap.newKeySet();
@@ -355,7 +359,7 @@ class ParallelAgentDispatcherTest {
     @Test
     void workerContextPreservesHistoryUserMessageAndSlots() {
         AgentProperties properties = new AgentProperties();
-        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties);
+        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties, newUsageService());
 
         Map<Intent, SupportAgent> agents = new EnumMap<>(Intent.class);
         agents.put(Intent.ORDER, context -> AgentResponse.builder()
@@ -389,5 +393,9 @@ class ParallelAgentDispatcherTest {
         } catch (Exception ex) {
             throw new IllegalStateException("Concurrent agents did not reach the barrier", ex);
         }
+    }
+
+    private static LlmUsageService newUsageService() {
+        return new LlmUsageService(mock(LlmUsageRepository.class), new AiProperties());
     }
 }

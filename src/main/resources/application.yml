@@ -64,6 +64,8 @@ app:
     # Tool-calling loop requires AI_ENABLED=true; disabled by default so deterministic mode is unchanged.
     tool-loop-enabled: ${AGENT_TOOL_LOOP_ENABLED:false}
     max-tool-rounds: 4
+    max-tool-calls: ${AGENT_MAX_TOOL_CALLS:16}
+    tool-timeout: ${AGENT_TOOL_TIMEOUT:10s}
     max-review-rounds: ${AGENT_MAX_REVIEW_ROUNDS:1}
     # Parallel read-only secondary agents (ORDER / KNOWLEDGE) for mixed-intent requests.
     parallel-agents-enabled: ${AGENT_PARALLEL_ENABLED:true}

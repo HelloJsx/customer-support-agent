@@ -6,8 +6,9 @@ import java.util.List;
 
 /**
  * One evaluation case. Existing single-turn fields stay backward compatible; richer cases may
- * declare follow-up turns, expected facts, citation sources, refusal/clarification policy and
- * multi-turn slot expectations. Missing optional fields default to empty and mean "not asserted".
+ * declare follow-up turns, expected facts, citation sources, refusal/clarification policy,
+ * multi-turn slot expectations and an optional human reference answer used by the LLM judge.
+ * Missing optional fields default to empty and mean "not asserted".
  */
 public record EvaluationCase(
         String id,
@@ -24,7 +25,8 @@ public record EvaluationCase(
         Boolean expectClarification,
         Boolean expectRefusal,
         String expectedLastOrderNo,
-        String category) {
+        String category,
+        String referenceAnswer) {
 
     public EvaluationCase {
         followUpMessages = followUpMessages == null ? List.of() : List.copyOf(followUpMessages);

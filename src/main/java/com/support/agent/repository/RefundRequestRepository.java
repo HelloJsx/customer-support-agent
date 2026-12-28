@@ -4,6 +4,7 @@ import com.support.agent.model.entity.RefundRequest;
 import com.support.agent.model.enums.RefundStatus;
 import jakarta.persistence.LockModeType;
 import java.util.Collection;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.data.jpa.repository.JpaRepository;
@@ -23,6 +24,9 @@ public interface RefundRequestRepository extends JpaRepository<RefundRequest, UU
 
     Optional<RefundRequest> findByApprovalId(UUID approvalId);
 
-    Optional<RefundRequest> findFirstByTicketIdAndOrderNoAndStatusInOrderByCreatedAtDesc(
-            UUID ticketId, String orderNo, Collection<RefundStatus> statuses);
+    Optional<RefundRequest> findFirstByOrderNoAndStatusInOrderByCreatedAtDesc(
+            String orderNo, Collection<RefundStatus> statuses);
+
+    List<RefundRequest> findByOrderNoInAndStatusIn(
+            Collection<String> orderNos, Collection<RefundStatus> statuses);
 }

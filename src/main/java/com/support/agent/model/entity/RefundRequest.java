@@ -5,10 +5,13 @@ import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
+import jakarta.persistence.PrePersist;
+import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
 import jakarta.persistence.Version;
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.EnumSet;
 import java.util.UUID;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -21,6 +24,9 @@ import lombok.Setter;
 @Table(name = "refund_requests")
 public class RefundRequest extends BaseEntity {
 
+    private static final EnumSet<RefundStatus> OPEN_STATUSES = EnumSet.of(
+            RefundStatus.PENDING_APPROVAL, RefundStatus.APPROVED, RefundStatus.EXECUTING);
+
     @Column(name = "refund_no", nullable = false, unique = true, length = 64)
     private String refundNo;
 
@@ -29,6 +35,10 @@ public class RefundRequest extends BaseEntity {
 
     @Column(name = "order_no", nullable = false, length = 64)
     private String orderNo;
+
+    /** Set only for open refunds so the unique index enforces one open refund per order. */
+    @Column(name = "open_order_key", length = 64)
+    private String openOrderKey;
 
     @Column(name = "customer_no", nullable = false, length = 64)
     private String customerNo;
@@ -58,4 +68,10 @@ public class RefundRequest extends BaseEntity {
     @Version
     @Column(name = "version", nullable = false)
     private long version;
+
+    @PrePersist
+    @PreUpdate
+    void syncOpenOrderKey() {
+        this.openOrderKey = status != null && OPEN_STATUSES.contains(status) ? orderNo : null;
+    }
 }

@@ -17,6 +17,11 @@ public class AgentProperties {
 
     private int maxToolRounds = 4;
 
+    /** Per-tool execution timeout and overall tool-call budget per chat request. */
+    private Duration toolTimeout = Duration.ofSeconds(10);
+
+    private int maxToolCalls = 16;
+
     /** Maximum reviewer -> specialist revision rounds when an LLM is available. */
     private int maxReviewRounds = 1;
 

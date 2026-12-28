@@ -51,4 +51,22 @@ class AsyncContextPropagationTest {
             assertThat(future.get()).isEqualTo("trace-456:bob");
         }
     }
+
+    @Test
+    void virtualThreadExecutorPropagatesContextAutomaticallyAndRestoresCallerContext() throws Exception {
+        MDC.put("traceId", "trace-789");
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken("carol", "n/a", List.of()));
+
+        try (ExecutorService executor = AsyncContextPropagation.newVirtualThreadExecutor()) {
+            Future<String[]> future = executor.submit(() -> new String[] {
+                    MDC.get("traceId"),
+                    SecurityContextHolder.getContext().getAuthentication().getName()
+            });
+
+            assertThat(future.get()).containsExactly("trace-789", "carol");
+        }
+        assertThat(MDC.get("traceId")).isEqualTo("trace-789");
+        assertThat(SecurityContextHolder.getContext().getAuthentication().getName()).isEqualTo("carol");
+    }
 }

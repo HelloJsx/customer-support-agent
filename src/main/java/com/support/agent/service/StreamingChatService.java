@@ -14,7 +14,6 @@ import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
@@ -32,13 +31,13 @@ public class StreamingChatService {
     private final AgentOrchestrator orchestrator;
     private final ObjectMapper objectMapper;
     private final AgentProperties agentProperties;
-    private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+    private final ExecutorService executor = AsyncContextPropagation.newVirtualThreadExecutor();
 
     public SseEmitter stream(ChatRequest request) {
         SseEmitter emitter = new SseEmitter(agentProperties.getSseTimeout().toMillis());
         emitter.onTimeout(emitter::complete);
         emitter.onError(error -> log.debug("SSE connection error: {}", error.getMessage()));
-        executor.submit(AsyncContextPropagation.wrap(() -> {
+        executor.submit(() -> {
             try {
                 orchestrator.chatStreaming(request, new ChatStreamListener() {
                     @Override
@@ -75,7 +74,7 @@ public class StreamingChatService {
                 sendError(emitter, ErrorCode.INTERNAL_ERROR.code(), ErrorCode.INTERNAL_ERROR.defaultMessage());
                 emitter.complete();
             }
-        }));
+        });
         return emitter;
     }
 

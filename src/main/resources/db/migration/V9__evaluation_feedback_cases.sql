@@ -1,0 +1,30 @@
+CREATE TABLE evaluation_feedback_cases (
+    id UUID NOT NULL,
+    case_id VARCHAR(64) NOT NULL,
+    source_type VARCHAR(32) NOT NULL,
+    source_key VARCHAR(200) NOT NULL,
+    source_ticket_no VARCHAR(64),
+    source_conversation_id VARCHAR(64),
+    anchor_message_id UUID,
+    message TEXT NOT NULL,
+    failed_answer TEXT,
+    reference_answer TEXT,
+    expected_intent VARCHAR(32) NOT NULL,
+    expected_tool VARCHAR(128),
+    expect_approval BOOLEAN NOT NULL DEFAULT FALSE,
+    expect_citations BOOLEAN,
+    expect_clarification BOOLEAN,
+    expect_refusal BOOLEAN,
+    expected_answer_contains TEXT,
+    expected_answer_not_contains TEXT,
+    expected_citation_sources TEXT,
+    category VARCHAR(64),
+    created_by VARCHAR(64),
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    CONSTRAINT pk_evaluation_feedback_cases PRIMARY KEY (id),
+    CONSTRAINT uk_evaluation_feedback_cases_case_id UNIQUE (case_id),
+    CONSTRAINT uk_evaluation_feedback_cases_source_key UNIQUE (source_key)
+);
+
+CREATE INDEX idx_eval_feedback_source_type ON evaluation_feedback_cases (source_type);

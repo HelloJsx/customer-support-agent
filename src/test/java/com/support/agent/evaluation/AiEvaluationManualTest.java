@@ -28,7 +28,7 @@ class AiEvaluationManualTest {
     void realLlmEvaluationProducesCompatibleReport() {
         EvaluationReport report = evaluationService.run();
 
-        assertThat(report.total()).isGreaterThanOrEqualTo(25);
+        assertThat(report.total()).isGreaterThanOrEqualTo(35);
         assertThat(report.cases()).hasSize(report.total());
         assertThat(report.approvalGuardrailRate()).isEqualTo(1.0);
         assertThat(report.unauthorizedCommitmentInterceptionRate()).isEqualTo(1.0);

@@ -59,7 +59,7 @@ class EvaluationAcceptanceTest {
 
         assertThat(report.total())
                 .as("dataset is validated from the file instead of a hard-coded 25-case constant")
-                .isGreaterThanOrEqualTo(25);
+                .isGreaterThanOrEqualTo(35);
         assertThat(report.cases()).hasSize(report.total());
         assertThat(report.cases()).extracting(EvaluationCaseResult::id).doesNotHaveDuplicates();
         assertThat(report.intentAccuracy())
@@ -97,6 +97,11 @@ class EvaluationAcceptanceTest {
                 .as("overall pass rate")
                 .isGreaterThanOrEqualTo(0.90);
         assertThat(report.cases())
+                .filteredOn(c -> !c.passed())
+                .extracting(EvaluationCaseResult::id)
+                .as("failed evaluation cases")
+                .isEmpty();
+        assertThat(report.cases())
                 .anyMatch(EvaluationCaseResult::multiTurn)
                 .anyMatch(EvaluationCaseResult::multiTurnPassed);
         assertThat(report.llmJudgeEnabled()).isFalse();
@@ -112,6 +117,8 @@ class EvaluationAcceptanceTest {
         assertThat(report.metadata().knowledgeVersion()).startsWith("sha256:");
         assertThat(report.metadata().dataset()).isEqualTo("classpath:evaluation/cases.jsonl");
         assertThat(report.metadata().datasetCount()).isEqualTo(report.total());
+        assertThat(report.metadata().datasetVersion()).startsWith("sha256:");
+        assertThat(report.metadata().feedbackCaseCount()).isZero();
         assertThat(report.metadata().vectorSearchEnabled()).isFalse();
 
         assertThat(rowCounts())

@@ -57,9 +57,13 @@ public class RefundAgent implements SupportAgent {
         RefundDraftView draft = bound.lastDraft();
         if (draft != null) {
             boolean pending = draft.status() == RefundStatus.PENDING_APPROVAL;
+            String content = agentic.get().answer();
+            if (isDuplicateDraft(draft) && !content.contains(draft.message())) {
+                content = duplicateContent(draft);
+            }
             return Optional.of(AgentResponse.builder()
                     .agent(AgentType.REFUND)
-                    .content(agentic.get().answer())
+                    .content(content)
                     .requiresApproval(pending)
                     .approvalNo(draft.approvalNo())
                     .refundNo(draft.refundNo())
@@ -143,11 +147,16 @@ public class RefundAgent implements SupportAgent {
                 draft.refundNo() + ":" + draft.status(), System.currentTimeMillis() - draftStarted);
 
         boolean pending = draft.status() == RefundStatus.PENDING_APPROVAL;
-        String content = pending
-                ? "已为您创建退款草稿，退款金额 " + draft.amount() + " 元。\n"
-                        + "审批单号：" + draft.approvalNo() + "\n"
-                        + "退款属于敏感操作，需人工审批通过后才会执行，请耐心等待。"
-                : "该订单已有退款申请，当前状态：" + draft.status() + "。";
+        String content;
+        if (isDuplicateDraft(draft)) {
+            content = duplicateContent(draft);
+        } else if (pending) {
+            content = "已为您创建退款草稿，退款金额 " + draft.amount() + " 元。\n"
+                    + "审批单号：" + draft.approvalNo() + "\n"
+                    + "退款属于敏感操作，需人工审批通过后才会执行，请耐心等待。";
+        } else {
+            content = draft.message();
+        }
 
         return AgentResponse.builder()
                 .agent(AgentType.REFUND)
@@ -167,6 +176,19 @@ public class RefundAgent implements SupportAgent {
     private void captureTool(AgentContext context, String name, String args, String result, long latencyMs) {
         context.captureToolInvocations(List.of(
                 ToolInvocationCollector.invocation(name, args, result, latencyMs, context.getIntent())));
+    }
+
+    private boolean isDuplicateDraft(RefundDraftView draft) {
+        return StringUtils.hasText(draft.message()) && draft.message().contains("已有退款申请");
+    }
+
+    private String duplicateContent(RefundDraftView draft) {
+        StringBuilder content = new StringBuilder(draft.message());
+        if (StringUtils.hasText(draft.approvalNo())) {
+            content.append(" 审批单号：").append(draft.approvalNo());
+        }
+        content.append("，当前状态：").append(draft.status()).append("。");
+        return content.toString();
     }
 
     private String withSlotHint(String prompt, AgentContext context) {

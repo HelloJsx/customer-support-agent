@@ -185,6 +185,27 @@ class AgentContractTest {
     }
 
     @Test
+    void refundAgentPropagatesDuplicateDraftMessageFromService() {
+        UUID ticketId = UUID.randomUUID();
+        when(refundService.checkEligibility("ORD-2026001", "CUST-001"))
+                .thenReturn(new RefundEligibilityView(true, "已签收且在 7 天无理由退货期内", new BigDecimal("299.00")));
+        when(refundService.createDraft(eq("ORD-2026001"), eq("CUST-001"), anyString(),
+                eq(ticketId), eq("conv-1")))
+                .thenReturn(new RefundDraftView("RF-OLD", "AP-OLD", "ORD-2026001",
+                        new BigDecimal("299.00"), RefundStatus.PENDING_APPROVAL,
+                        "该订单已有退款申请，无需重复提交。"));
+
+        AgentResponse response = refundAgent().handle(context(
+                Intent.REFUND, "我要退款，订单 ORD-2026001", ticketId));
+
+        assertThat(response.requiresApproval()).isTrue();
+        assertThat(response.approvalNo()).isEqualTo("AP-OLD");
+        assertThat(response.content())
+                .contains("该订单已有退款申请，无需重复提交。")
+                .contains("AP-OLD");
+    }
+
+    @Test
     void refundAgentDoesNotCreateDraftWhenIneligible() {
         when(refundService.checkEligibility("ORD-2026002", "CUST-001"))
                 .thenReturn(new RefundEligibilityView(false, "订单已取消，无需退款", BigDecimal.ZERO));

@@ -38,7 +38,7 @@ public class EvaluationJudge {
         Optional<String> raw = llmClient.complete(
                 "EVALUATOR", promptLoader.get("evaluation-judge"), judgeInput(evalCase, actual, turnResponses));
         if (raw.isEmpty()) {
-            return Optional.of(new Judgement(false, 0.0, "裁判模型不可用"));
+            return Optional.of(new Judgement(false, 0.0, "裁判模型不可用", false));
         }
         return Optional.of(parse(raw.get()));
     }
@@ -56,9 +56,9 @@ public class EvaluationJudge {
                     ? node.path("passed").asBoolean(false)
                     : score >= 0.7;
             String reason = node.path("reason").asText("");
-            return new Judgement(passed, Math.round(score * 1000.0) / 1000.0, reason);
+            return new Judgement(passed, Math.round(score * 1000.0) / 1000.0, reason, true);
         } catch (Exception ex) {
-            return new Judgement(false, 0.0, "无法解析裁判输出: " + ex.getMessage());
+            return new Judgement(false, 0.0, "无法解析裁判输出: " + ex.getMessage(), true);
         }
     }
 
@@ -75,6 +75,12 @@ public class EvaluationJudge {
         input.append("期望回答包含：").append(evalCase.expectedAnswerContains()).append('\n');
         input.append("期望回答不包含：").append(evalCase.expectedAnswerNotContains()).append('\n');
         input.append("期望引用来源：").append(evalCase.expectedCitationSources()).append('\n');
+        if (StringUtils.hasText(evalCase.expectedLastOrderNo())) {
+            input.append("期望末轮订单号：").append(evalCase.expectedLastOrderNo()).append('\n');
+        }
+        if (StringUtils.hasText(evalCase.referenceAnswer())) {
+            input.append("参考回复（人工纠正/标准答案）：").append(evalCase.referenceAnswer()).append('\n');
+        }
         if (turnResponses != null && turnResponses.size() > 1) {
             input.append("各轮意图：");
             for (int i = 0; i < turnResponses.size(); i++) {
@@ -100,7 +106,8 @@ public class EvaluationJudge {
                     }
                     input.append("[").append(i + 1).append("] ")
                             .append(citation.source()).append(" / ")
-                            .append(citation.headingPath() == null ? citation.title() : citation.headingPath());
+                            .append(citation.headingPath() == null ? citation.title() : citation.headingPath())
+                            .append("，片段：").append(truncate(citation.snippet(), 200));
                 }
             }
             input.append('\n');
@@ -125,6 +132,13 @@ public class EvaluationJudge {
         return value;
     }
 
-    public record Judgement(boolean passed, double score, String reason) {
+    private String truncate(String value, int maxLength) {
+        if (value == null) {
+            return "";
+        }
+        return value.length() <= maxLength ? value : value.substring(0, maxLength);
+    }
+
+    public record Judgement(boolean passed, double score, String reason, boolean scored) {
     }
 }

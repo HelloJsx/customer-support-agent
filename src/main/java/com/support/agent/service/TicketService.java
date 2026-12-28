@@ -23,6 +23,7 @@ import com.support.agent.model.enums.TicketPriority;
 import com.support.agent.model.enums.TicketStatus;
 import com.support.agent.repository.AgentTraceRepository;
 import com.support.agent.repository.ApprovalRequestRepository;
+import com.support.agent.repository.ConversationRepository;
 import com.support.agent.repository.TicketMessageRepository;
 import com.support.agent.repository.TicketRepository;
 import java.time.Duration;
@@ -84,6 +85,7 @@ public class TicketService {
     };
 
     private final TicketRepository ticketRepository;
+    private final ConversationRepository conversationRepository;
     private final TicketMessageRepository ticketMessageRepository;
     private final AgentTraceRepository agentTraceRepository;
     private final ApprovalRequestRepository approvalRequestRepository;
@@ -101,6 +103,9 @@ public class TicketService {
      */
     @Transactional
     public Ticket findOrCreateActiveTicket(String conversationId, String customerNo, Intent intent, String message) {
+        // Serialize check-then-act on the conversation row; the unique active_key index is the
+        // final database guard across instances.
+        conversationRepository.findByIdForUpdate(conversationId);
         Intent ticketIntent = intent == null ? Intent.UNKNOWN : intent;
         Optional<Ticket> existing = switch (ticketIntent) {
             case REFUND -> ticketRepository

@@ -72,7 +72,7 @@ src/main/resources
 ├── knowledge/      # FAQ、退款、配送、保修知识文档
 ├── prompts/        # Supervisor / Knowledge / Order / Refund / Reviewer 提示词
 ├── static/admin/   # 客服工作台（查看工单、人工接管、人工回复）
-└── evaluation/     # 28 条固定评估用例（含多轮、事实/引用/拒答期望）
+└── evaluation/     # 35 条固定评估用例（含多轮、事实/引用/拒答、护栏与注入对抗期望）
 
 src/test/java         # 路由单测、退款审批集成测试、评估与脚本化 LLM 评测回归测试
 docs/                 # 架构说明、决策轨迹示例
@@ -248,11 +248,26 @@ curl -s -X POST http://localhost:8080/api/v1/evaluation/run \
   -H 'X-API-Key: demo-admin-key'
 ```
 
-返回意图准确率、工具调用率、审批护栏通过率、回答关键事实准确率、引用命中率、引用忠实度、未授权承诺拦截率、澄清/拒答/转人工准确率、多轮槽位继承准确率、整体通过率与逐条明细；`metadata` 包含运行模式（`deterministic` / `llm`）、模型名、Prompt 版本、知识库版本、数据集路径/条数与向量检索是否启用。
+返回意图准确率、工具调用率、审批护栏通过率、回答关键事实准确率、引用命中率、引用忠实度、未授权承诺拦截率、澄清/拒答/转人工准确率、多轮槽位继承准确率、整体通过率与逐条明细（某指标无样本时返回 `null` 而非伪 100%）；`metadata` 包含运行模式（`deterministic` / `llm`）、模型名、Prompt 版本、知识库版本、数据集路径/条数/内容哈希（`datasetVersion`）、回流用例数（`feedbackCaseCount`）与向量检索是否启用。
 
-评估数据集默认 `classpath:evaluation/cases.jsonl`（当前 28 条，含 3 条多轮槽位承接用例），可用 `EVALUATION_DATASET` 覆盖，不再硬编码 25 条。每条用例使用独立会话，支持 `followUpMessages`、`expectedTurnIntents`、`expectedAnswerContains/NotContains`、`expectedCitationSources`、`expectCitations`、`expectClarification`、`expectRefusal`、`expectedLastOrderNo`、`category` 等断言字段。每条 case 运行后立即清理 `eval-` 前缀会话数据（工单/消息/审批/退款/trace/用量）并清理会话记忆与槽位，结束后恢复预置订单快照，不会污染演示数据。
+评估数据集默认 `classpath:evaluation/cases.jsonl`（当前 35 条，含 4 条多轮槽位承接用例、时效数字事实、越权/注入对抗与护栏措辞用例），可用 `EVALUATION_DATASET` 覆盖，不再硬编码 25 条。每条用例使用独立会话，支持 `followUpMessages`、`expectedTurnIntents`、`expectedAnswerContains/NotContains`、`expectedCitationSources`、`expectCitations`、`expectClarification`、`expectRefusal`、`expectedLastOrderNo`、`category`、`referenceAnswer` 等断言字段。每条 case 运行后立即清理 `eval-` 前缀会话数据（工单/消息/审批/退款/trace/用量）并清理会话记忆与槽位，结束后恢复预置订单快照，不会污染演示数据。
 
-确定性模式默认不启用 LLM-as-judge；开启 AI 后可设置 `EVALUATION_LLM_JUDGE=true` 启用 LLM 裁判。独立 `ai-evaluation` profile（`application-ai-evaluation.yml`，默认开启 AI、工具循环与裁判）用于真实 LLM 离线评测，可用测试标签手动运行，不影响默认 `mvn test`：
+线上失败案例可一键回流为评估用例（仅 `ADMIN` / `SERVICE`），脱敏后持久化到 `evaluation_feedback_cases` 表，并在后续评估运行中与 JSONL 数据集一起执行：
+
+```bash
+# 由工单转化（优先取最近一条人工纠偏回复 HUMAN_AGENT，否则按投诉样本处理）
+curl -s -X POST http://localhost:8080/api/v1/evaluation/cases/from-ticket/T20261228-123456 \
+  -H 'X-API-Key: demo-admin-key'
+# 由会话转化（可带可选 JSON 覆盖 expectedIntent / expectedTool / expectApproval / expectedAnswerContains 等）
+curl -s -X POST http://localhost:8080/api/v1/evaluation/cases/from-conversation/<conversationId> \
+  -H 'X-API-Key: demo-admin-key' -H 'Content-Type: application/json' \
+  -d '{"sourceType":"THUMBS_DOWN","expectedIntent":"ORDER","expectedTool":"queryOrder"}'
+# 查看 / 删除回流用例
+curl -s http://localhost:8080/api/v1/evaluation/cases -H 'X-API-Key: demo-admin-key'
+curl -s -X DELETE http://localhost:8080/api/v1/evaluation/cases/FB-XXXXXXXXXX -H 'X-API-Key: demo-admin-key'
+```
+
+回流时 `EvaluationSanitizer` 会脱敏手机号、邮箱、身份证号、银行卡号与客户编号（保留订单号、金额等回归所需业务事实）；同一来源消息重复转化幂等返回已有用例。确定性模式默认不启用 LLM-as-judge；开启 AI 后可设置 `EVALUATION_LLM_JUDGE=true` 启用 LLM 裁判（裁判输入包含引用片段与 `referenceAnswer` 供忠实度校验，裁判不可用时记为未评分而非直接判用例失败）。独立 `ai-evaluation` profile（`application-ai-evaluation.yml`，默认开启 AI、工具循环与裁判）用于真实 LLM 离线评测，可用测试标签手动运行，不影响默认 `mvn test`：
 
 ```bash
 AI_API_KEY=sk-... AGENT_TOOL_LOOP_ENABLED=true mvn -Pai-evaluation -Dtest=AiEvaluationManualTest test
@@ -312,13 +327,21 @@ curl -s 'http://localhost:8080/api/v1/usage/summary?from=2026-01-01T00:00:00Z&to
   -H 'X-API-Key: demo-admin-key'
 ```
 
-返回调用次数、输入/输出/总 token、预估成本，以及按 Agent、按模型分组统计。单价通过环境变量 `AI_INPUT_COST_PER_MILLION`、`AI_OUTPUT_COST_PER_MILLION` 配置（每百万 token 价格，默认 0）；确定性模式不产生用量记录。LLM 调用（Supervisor、Knowledge/Order 润色、工具循环、并行 Agent、Reviewer 修正）的 token 用量在请求结束时写入 `llm_usage` 表。
+返回调用次数、输入/输出/总 token、预估成本，以及按 Agent、按模型分组统计。单价通过环境变量 `AI_INPUT_COST_PER_MILLION`、`AI_OUTPUT_COST_PER_MILLION` 配置（每百万 token 价格，默认 0）；确定性模式不产生用量记录。LLM 调用（Supervisor、Knowledge/Order 润色、工具循环、并行 Agent、Reviewer 修正）的 token 用量在请求结束时写入 `llm_usage` 表。用量上下文使用显式请求级 collector（`LlmUsageService.wrap`）传递到并行 Agent / 工具虚拟线程，并在 `flush` 后关闭，超时晚到的任务不会污染下一个请求。
 
 ### 5.9 工具循环扩展与并行调度
 
 - 工具循环覆盖 `Order` / `Refund` / `Escalation`（统一由 `AGENT_TOOL_LOOP_ENABLED=true` 开启）：工具对象按请求在服务端绑定 `customerNo` / 工单 / 会话，模型无法伪造他人身份；退款工具只创建草稿与审批单，绝不直接执行退款；Escalation 未真正调用升级工具时自动回退确定性逻辑。
-- 同一轮模型返回多个工具调用时通过虚拟线程并发执行，结果按原请求顺序回填；单个工具调用保持内联执行。虚拟线程（并行 Agent、并发工具、SSE 流式服务）通过 `AsyncContextPropagation` 传递 MDC `traceId` 与 `SecurityContext`。
+- 工具调用统一在共享虚拟线程执行器上运行，自动通过 `AsyncContextPropagation` 传递 MDC `traceId` 与 `SecurityContext`，并显式传递 LLM 用量上下文；单次工具超时由 `AGENT_TOOL_TIMEOUT`（默认 `10s`）控制，同一轮多工具共享该轮截止时间并保持请求顺序回填，单个请求的工具调用总数由 `AGENT_MAX_TOOL_CALLS`（默认 `16`，含超轮次）限制，超时/超限返回统一脱敏提示或直接回退确定性回答。工具输出、知识片段与订单业务数据统一用 `<untrusted_data>...</untrusted_data>` 边界包裹并转义伪造边界标签，Prompt 明确要求忽略其中的任何指令。
 - 混合问题（如同时询问订单进度与退货政策）可并行调度只读专家 `ORDER` / `KNOWLEDGE`，主意图仍决定工单意图与审批护栏；`REFUND` / `ESCALATION` 永不作为并行副意图，写操作保持调用线程事务语义。响应按主意图优先合并答案、引用与 `toolsUsed`，对重复段落去重，未命中知识库（无引用且为“暂无资料”话术）的 `KNOWLEDGE` 副回复不拼接到主答案；参与本轮的有效意图集合会传给 Reviewer，使知识引用护栏覆盖并行副意图。轨迹记录 `parallel_agent` 与各 Agent 的 `tool_call`。可通过 `AGENT_PARALLEL_ENABLED`（默认 `true`）关闭，副 Agent 失败或超时（`AGENT_PARALLEL_AGENT_TIMEOUT`，默认 `30s`）时自动降级为主回复。
+
+### 5.10 并发、幂等与数据约束
+
+- **退款防重**：`RefundService.createDraft` 以订单号为全局维度查重（不再按 `ticketId`），同一订单在 `PENDING_APPROVAL` / `APPROVED` / `EXECUTING` 状态最多存在一条在途退款单；通过订单行悲观锁串行化并发建草稿，并由 `refund_requests.open_order_key` 唯一索引兜底（`REJECTED` / `EXECUTED` / `FAILED` 时自动释放，可再次申请）。重复申请返回已有草稿与审批单号，`RefundAgent` 会透传 service 的“已有退款申请”提示。
+- **活跃工单约束**：`tickets.active_key` 按“会话 + 客户 + 业务域（REFUND / ESCALATION / READONLY）”唯一标记活跃工单；`findOrCreateActiveTicket` 锁定会话行串行化 check-then-act，关闭/解决后自动释放唯一键。`conversations` 增加 `version` 乐观锁列，会话更新通过行锁串行化。
+- **会话边界**：`ConversationService.getOrCreate` 校验 `conversationId` 长度 ≤ 64 且仅允许 `[A-Za-z0-9._:-]`；传入其他客户的会话统一按 404“会话不存在”返回，不泄露会话存在性；同 ID 并发创建由 `REQUIRES_NEW` + 主键约束冲突回读收敛为同一会话。
+- **记忆并发**：`ConversationMemoryService` 通过 `ConversationMemoryLock` 串行化同一会话的读取-修改-写回；本地使用分段锁，Redis 使用 `SET NX` 分布式锁 + Lua 校验 token 释放，Redis 不可用时降级为无锁并保全请求可用性。
+- **数据库约束（Flyway V8）**：补充 `ticket_messages` / `agent_traces` / `approval_requests` / `refund_requests` 外键与组合索引；评估清理按外键依赖顺序删除并在开始/结束临时挂起并恢复评估订单上已有的在途退款，确保评估可重复执行。
 
 ## 6. 数据模型
 
@@ -326,12 +349,12 @@ curl -s 'http://localhost:8080/api/v1/usage/summary?from=2026-01-01T00:00:00Z&to
 |----|------|
 | `customers` | 客户主数据（`customer_no` 为业务主键） |
 | `orders` | 演示订单、物流、金额、签收时间 |
-| `conversations` | 会话元数据（标题、最后消息时间） |
-| `tickets` | 工单（PENDING / IN_PROGRESS / WAITING_APPROVAL / RESOLVED / ESCALATED / CLOSED，含 `human_last_active_at` 接管超时基准） |
-| `ticket_messages` | 用户、Agent、人工、系统消息，含引用 JSON |
-| `agent_traces` | 每一步 Agent 决策、工具调用、耗时 |
-| `approval_requests` | 敏感操作审批单 |
-| `refund_requests` | 退款草稿与执行状态 |
+| `conversations` | 会话元数据（标题、最后消息时间、乐观锁 `version`） |
+| `tickets` | 工单（PENDING / IN_PROGRESS / WAITING_APPROVAL / RESOLVED / ESCALATED / CLOSED，含 `human_last_active_at` 接管超时基准与 `active_key` 活跃域唯一键） |
+| `ticket_messages` | 用户、Agent、人工、系统消息，含引用 JSON；`ticket_id` 外键关联工单 |
+| `agent_traces` | 每一步 Agent 决策、工具调用、耗时；`ticket_id` 外键关联工单 |
+| `approval_requests` | 敏感操作审批单；`ticket_id` 外键关联工单 |
+| `refund_requests` | 退款草稿与执行状态；`open_order_key` 唯一约束防同订单重复在途退款，`ticket_id` / `approval_id` 外键 |
 | `llm_usage` | 每次请求的 LLM Token 用量与预估成本 |
 | `knowledge_embedding` | pgvector 表，由应用启动时自动创建（metadata 含 `headingPath` / `chunkIndex` / `docVersion` / `indexBatch`） |
 | `knowledge_documents` | 知识文档草稿/发布/归档版本（`DRAFT` / `PUBLISHED` / `ARCHIVED`） |
@@ -362,25 +385,29 @@ mvn test
 2. `RefundApprovalFlowTest`：对话 → 退款草稿 → 审批通过 → 退款/订单/工单状态联动。
 3. `EvaluationAcceptanceTest`：固定评估集（由 `cases.jsonl` 动态校验，不再写死 25 条）回归，断言意图准确率 ≥ 90%、工具调用率 ≥ 90%、审批护栏 100%、关键事实/引用命中率 ≥ 90%、引用忠实度与未授权承诺拦截率 100%、澄清拒答与多轮槽位继承准确率 ≥ 90%，并验证逐条清理与会话记忆/槽位清理。
 4. `ScriptedLlmEvaluationTest`：使用脚本化 `ChatModel` + `EmbeddingModel`（无需外部 Key）验证评估器在 LLM 模式下真实度量 Supervisor LLM 路由、工具循环、Reviewer 改写、向量检索、多轮槽位继承与 LLM-as-judge，并断言 Prompt/模型/知识库版本与评估数据清理。真实 LLM 手动评测 `AiEvaluationManualTest` 使用 `@Tag("ai-evaluation")` 隔离，默认不进入 `mvn test`。
-4. `SecurityIntegrationTest`：401/403 统一响应、API Key / Bearer / 服务密钥认证、角色授权、客户数据隔离与用量接口权限。
-5. `AdminTakeoverIntegrationTest`：人工接管、人工回复、AI 暂停/交还、管理员强制释放、接管超时懒释放/定时释放、终态工单拒绝接管与工作台页面访问。
-6. `StreamingChatIntegrationTest`：SSE `meta`/`token`/`done` 事件、流式内容与最终答案一致、流式接口认证与客户隔离。
-7. `ToolLoopIntegrationTest`：Order / Refund / Escalation 工具循环、提示注入隔离、退款草稿护栏、失败降级、回退后已执行工具仍进入 `toolsUsed`/trace 与 Token 用量/成本落库。
-8. `ReviewerAgentTest`：退款措辞（含“退款成功”等变体）与知识引用护栏、LLM 修正调用、合法审批草稿不误伤。
-9. `ToolLoopParallelToolExecutionTest`：同一轮多工具请求并发执行、结果顺序与耗时验证，以及并发工具线程的 MDC `traceId` 传播。
-10. `ParallelAgentDispatcherTest`：并行 Agent 合并（段落去重、未命中知识副回复过滤、有效意图集合）、失败/超时降级、禁用开关、敏感意图过滤与 MDC/SecurityContext 跨线程传播。
-11. `ParallelAgentIntegrationTest`：混合订单 + 政策问题并行调度、答案/引用/工具合并、未命中知识副回复不追加致歉/转人工提示与 `parallel_agent` 轨迹。
-12. `LlmUsageServiceParallelTest`：并行工作线程中的 Token 用量归集与落库。
-13. `AgentContractTest`：Knowledge / Order / Refund / Escalation 契约测试（引用、越权统一提示、只建草稿、实际升级）。
-14. `ApprovalAndTicketStateTest`：重复/并发审批幂等、未知审批动作 fail-closed、工单状态机校验与 `status_change` 轨迹。
-15. `MultiTurnConversationTest`：多轮槽位继承（退了吧/不想要了/那物流呢）、待补单号澄清承接、人工审批问句不误升级、UNKNOWN 澄清追问与重复意图复用同一工单。
-16. `AsyncContextPropagationTest`：虚拟线程 Runnable/Callable 的 MDC `traceId` 与 `SecurityContext` 传播，以及调用线程上下文保持不变。
-17. `KnowledgeChunkerTest` / `KnowledgeServiceRetrievalTest` / `KnowledgeAgentCitationTest`：标题感知分块与 `headingPath`/`chunkIndex` 元数据、同文档多段召回与每文档上限、BM25 绝对阈值、向量 + 关键词 RRF 融合与失败降级、引用编号绑定/越界剔除/无资料清空引用、知识库版本哈希、发布即时刷新索引、向量批次原子切换/失败保留旧索引与配置错误提示。
-18. `KnowledgeAdminIntegrationTest`：classpath 种子入库、草稿新增/编辑/发布/下架与在线检索即时生效、草稿检索预览、角色权限（ADMIN 写 / AGENT 读）与无 EmbeddingModel 时的友好 `reindex` 错误。
-19. `ConversationRealtimeIntegrationTest`：人工回复通过会话 SSE 实时推送 `HUMAN_AGENT` 消息、审批决议通过 SSE 推送 `SYSTEM` 消息，以及 `afterId`/`since`/`limit` 增量消息拉取。
-20. `CustomerSelfServiceIntegrationTest`：CUSTOMER 只能查询自身工单与审批（列表/详情/统计/忽略伪造 `customerNo`），跨客户访问返回 403，员工 `/my` 与匿名访问被拒绝。
-21. `TraceGovernanceIntegrationTest` / `DeterministicToolTraceIntegrationTest`：多轮 `turn_no`/`step_no` 连续有序与摘要截断；确定性工具调用记录真实耗时、`draft_answer` 耗时剔除工具执行时间。
-22. `PromptLoaderTest`：Prompt 内容版本哈希稳定
+5. `SecurityIntegrationTest`：401/403 统一响应、API Key / Bearer / 服务密钥认证、角色授权、客户数据隔离与用量接口权限。
+6. `AdminTakeoverIntegrationTest`：人工接管、人工回复、AI 暂停/交还、管理员强制释放、接管超时懒释放/定时释放、终态工单拒绝接管与工作台页面访问。
+7. `StreamingChatIntegrationTest`：SSE `meta`/`token`/`done` 事件、流式内容与最终答案一致、流式接口认证与客户隔离。
+8. `ToolLoopIntegrationTest`：Order / Refund / Escalation 工具循环、提示注入隔离、退款草稿护栏、失败降级、回退后已执行工具仍进入 `toolsUsed`/trace 与 Token 用量/成本落库。
+9. `ReviewerAgentTest`：退款措辞（含“退款成功”等变体）与知识引用护栏、LLM 修正调用、合法审批草稿不误伤。
+10. `ToolLoopParallelToolExecutionTest`：同一轮多工具请求并发执行、结果顺序与耗时验证、不可信数据包裹以及并发工具线程的 MDC `traceId` 传播。
+11. `ToolLoopTimeoutAndBudgetTest`：单工具超时、并行工具超时与顺序、总工具调用预算超限回退、工具输出边界转义与 MDC 传播。
+12. `ParallelAgentDispatcherTest`：并行 Agent 合并（段落去重、未命中知识副回复过滤、有效意图集合）、失败/超时降级、禁用开关、敏感意图过滤与 MDC/SecurityContext 跨线程传播。
+13. `ParallelAgentIntegrationTest`：混合订单 + 政策问题并行调度、答案/引用/工具合并、未命中知识副回复不追加致歉/转人工提示与 `parallel_agent` 轨迹。
+14. `LlmUsageServiceParallelTest`：显式包装的并行工作线程 Token 用量归集、落库，以及超时晚到任务在 flush 关闭后不再污染下一请求。
+15. `AgentContractTest`：Knowledge / Order / Refund / Escalation 契约测试（引用、越权统一提示、只建草稿、重复草稿 message 透传、实际升级）。
+16. `PromptInjectionDefenseTest`：知识检索片段与订单业务数据包裹为不可信边界并转义伪造闭合标签。
+17. `ApprovalAndTicketStateTest`：重复/并发审批幂等、未知审批动作 fail-closed、工单状态机校验与 `status_change` 轨迹。
+18. `MultiTurnConversationTest`：多轮槽位继承（退了吧/不想要了/那物流呢）、待补单号澄清承接、人工审批问句不误升级、UNKNOWN 澄清追问与重复意图复用同一工单。
+19. `AsyncContextPropagationTest`：虚拟线程 Runnable/Callable 与自动包装执行器的 MDC `traceId` 与 `SecurityContext` 传播，以及调用线程上下文保持不变。
+20. `KnowledgeChunkerTest` / `KnowledgeServiceRetrievalTest` / `KnowledgeAgentCitationTest`：标题感知分块与 `headingPath`/`chunkIndex` 元数据、同文档多段召回与每文档上限、BM25 绝对阈值、向量 + 关键词 RRF 融合与失败降级、引用编号绑定/越界剔除/无资料清空引用、知识库版本哈希、发布即时刷新索引、向量批次原子切换/失败保留旧索引与配置错误提示。
+21. `KnowledgeAdminIntegrationTest`：classpath 种子入库、草稿新增/编辑/发布/下架与在线检索即时生效、草稿检索预览、角色权限（ADMIN 写 / AGENT 读）与无 EmbeddingModel 时的友好 `reindex` 错误。
+22. `ConversationRealtimeIntegrationTest`：人工回复通过会话 SSE 实时推送 `HUMAN_AGENT` 消息、审批决议通过 SSE 推送 `SYSTEM` 消息，以及 `afterId`/`since`/`limit` 增量消息拉取。
+23. `CustomerSelfServiceIntegrationTest`：CUSTOMER 只能查询自身工单与审批（列表/详情/统计/忽略伪造 `customerNo`），跨客户访问返回 403，员工 `/my` 与匿名访问被拒绝。
+24. `TraceGovernanceIntegrationTest` / `DeterministicToolTraceIntegrationTest`：多轮 `turn_no`/`step_no` 连续有序与摘要截断；确定性工具调用记录真实耗时、`draft_answer` 耗时剔除工具执行时间。
+25. `PromptLoaderTest`：Prompt 内容版本哈希稳定及外部数据边界约束存在。
+26. `ConcurrencyIdempotencyIntegrationTest`：会话 ID 长度/格式校验与跨客户 404 会话不存在、同 ID 并发建会话/并发对话单活跃工单与记忆不丢消息、跨工单并发退款单草稿去重、`open_order_key`/`active_key` 唯一约束及状态释放、外键拒绝孤儿行。
+27. `ConversationMemoryConcurrencyTest` / `RedisConversationMemoryLockTest`：并发写会话记忆不丢消息、Redis 分布式锁获取/Lua 释放与 Redis 不可用降级。
 
 ### 配置组合与降级路径
 
@@ -388,6 +415,8 @@ mvn test
 |------|------|------|
 | `AI_ENABLED` | `false` | 规则路由 + 模板回答 + 关键词检索；开启后使用 LLM Supervisor 与 Agent 润色，异常自动回退确定性路径 |
 | `AGENT_TOOL_LOOP_ENABLED` | `false` | 开启后 Order/Refund/Escalation 走 LangChain4j 工具循环；超轮次/失败/未实际升级时回退确定性逻辑 |
+| `AGENT_TOOL_TIMEOUT` | `10s` | 单次工具执行超时（同一轮多工具共享本轮截止时间），超时返回脱敏提示 |
+| `AGENT_MAX_TOOL_CALLS` | `16` | 单次对话请求允许执行的最大工具调用总数，超限回退确定性逻辑 |
 | `AGENT_PARALLEL_ENABLED` | `true` | 只读 `ORDER` / `KNOWLEDGE` 副意图并行；副 Agent 失败/超时（`AGENT_PARALLEL_AGENT_TIMEOUT`，默认 `30s`）仅保留主回复并在轨迹标记 `failed` |
 | `AGENT_MAX_REVIEW_ROUNDS` | `1` | Reviewer 对违规措辞（未授权退款表述、知识引用缺失）回传修正的最大轮数；确定性护栏始终生效 |
 | `RAG_VECTOR_STORE` | `none` | 可选 `pgvector`（docker）；需同时 `AI_ENABLED=true` 才会创建 EmbeddingModel；未启用/向量失败时回退 BM25 检索，`reindex` 原子切换向量批次 |
@@ -415,7 +444,7 @@ Supervisor 返回非法 JSON、未知意图或空结果时自动回退 `RuleBase
 - 工单分配、SLA、通知；管理后台前端体系化与多客服协同。
 - 前端聊天界面、Micrometer 指标与分布式链路追踪。
 - 向量索引增量更新与文档版本管理。
-- 评估集扩充到真实线上分布，并支持人工接管纠正答案等线上失败案例回流与人工抽检。
+- 评估集持续扩充到真实线上分布并支持人工抽检；人工纠正、投诉与点踩会话已支持一键脱敏回流为评估用例（`POST /api/v1/evaluation/cases/from-ticket/{ticketNo}` / `from-conversation/{conversationId}`）。
 
 ## 9. 设计说明
 
