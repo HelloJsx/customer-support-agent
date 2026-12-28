@@ -4,7 +4,7 @@
 > - 最近更新：2026-12-28
 > - 基线版本：`709dffa`（`feat: 加固审批幂等与工单状态机并补充Agent契约测试`）
 > - 当前实现分支：已合并入 `csa-patch2`（合并提交 `9c28bdd`，实现分支 `claude/elastic-elion-846864` 最新提交 `c644cbb`，尚未合并回 `csa-patch1` / `main`）
-> - 状态：第一阶段 1.1–1.5、第二阶段 2.1–2.3 已完成并有测试覆盖，第三阶段 3.1 已完成（指标扩展、35 条数据集、LLM-as-judge、线上失败案例回流，已合并入 `csa-patch2`；CI/定时 LLM 评测受任务 1.0 阻塞）；3.2 的 P2-3（并发/幂等/约束/注入加固）已完成并随 `c644cbb` 合并入 `csa-patch2`；任务 1.0 构建基线（Maven Wrapper/Enforcer/CI）与 3.2 的 OTel 追踪及部分可选增强尚未完成
+> - 状态：第一阶段 1.1–1.5、第二阶段 2.1–2.3 已完成并有测试覆盖，第三阶段 3.1 已完成（指标扩展、35 条数据集、LLM-as-judge、线上失败案例回流，已合并入 `csa-patch2`；CI/定时 LLM 评测受任务 1.0 阻塞）；3.2 已完成（P2-3 随 `c644cbb` 合并入 `csa-patch2`，OTel 追踪、`llm_usage` 版本/耗时字段、物流提供方抽象与部分退款于本次补齐）；任务 1.0 构建基线（Maven Wrapper/Enforcer/CI）尚未完成
 > - 关联文档：`architecture.md`、`week2-4-execution-plan.md`、`tool-loop-integration-plan.md`
 
 ### 实施进度速览（2026-12-28）
@@ -21,11 +21,10 @@
 | 2.2 RAG 检索与知识库运营 | 已完成（可选增强未做） | `d22e4d1`、`2171514` | 标题分块、BM25+RRF 混合检索与阈值、被引用 citation 绑定、V6 知识文档表与运营 API、原子重建索引 |
 | 2.3 人工与审批通知实时触达 | 已完成 | `db27fc1` | SSE `/chat/{conversationId}/events`、`afterId` 增量拉取、接管超时释放、客户自助查询；当前事件总线为单机内存实现 |
 | 3.1 分层评估体系 | 已完成（已合并入 `csa-patch2`；CI/定时 LLM 评测待 1.0） | `5f6164b`、`c644cbb`、`9c28bdd` | `ai-evaluation` profile/tag、脚本化 ChatModel 评测、35 条多轮/对抗/时效数据集、LLM-as-judge（引用片段与参考答案输入）、指标扩展与无样本 N/A、V9 `evaluation_feedback_cases` 线上失败案例脱敏一键回流 |
-| 3.2 并发幂等与生产化 | 进行中（P2-3 已完成并合并入 `csa-patch2`） | `c644cbb`（含 V8 迁移） | 退款/活跃工单唯一键、`@Version`、外键与索引、会话记忆锁、工具超时/预算、`<untrusted_data>` 边界、会话 ID 校验；OTel、部分退款等未做 |
+| 3.2 并发幂等与生产化 | 已完成 | `c644cbb`（含 V8 迁移）+ 本次 | 退款/活跃工单唯一键、`@Version`、外键与索引、会话记忆锁、工具超时/预算、`<untrusted_data>` 边界、会话 ID 校验；Micrometer Tracing/OTel span、`llm_usage` 的 `prompt_version`/`latency_ms`（V11）、`LogisticsProvider` 抽象、服务端校验金额上限与审批 payload 锁定金额的部分退款 |
 
 **剩余事项**：
 - 任务 1.0：Maven Wrapper、`maven-enforcer-plugin`、CI workflow、评估去掉 `Dockerfile -DskipTests`。
-- 3.2：Micrometer Tracing/OpenTelemetry span、`llm_usage` 增加 `prompt_version`/耗时字段、物流提供方抽象、部分退款（如业务需要）。
 - 2.2 可选增强：多轮检索查询改写、LLM grounding 复核；3.1：CI/定时任务执行 LLM 评测并输出跨版本对比报告（线上失败案例回流已完成）。
 - 工程化：将 `csa-patch2` 的合并结果推进到 `csa-patch1` / `main`（3.1 与 P2-3 已合并入 `csa-patch2`）。
 
@@ -358,10 +357,10 @@
   - 针对活跃工单规则加合适约束或乐观锁；`Conversation` 实体增加 `@Version`；`findOrCreateActiveTicket` 处理并发冲突重试。
   - 补充必要外键约束（`ticket_messages.ticket_id -> tickets.id`、`refund_requests.approval_id -> approval_requests.id` 等）和组合索引；`RedisChatMemoryStore` 更新改 Lua 脚本或乐观锁防并发覆盖。
   - 补齐 `RefundService` 重复草稿返回时透传 `draft.message()`（目前 `RefundAgent` 第 115 行忽略了 service 返回的 message 字段）。
-- [ ] 异步上下文与可观测性：（部分完成：MDC/SecurityContext 传播与 LlmUsage 上下文显式传递已完成；Micrometer/OTel span 与 `prompt_version`/耗时字段未实现）
+- [x] 异步上下文与可观测性：（MDC/SecurityContext 与 trace 上下文传播已完成；Micrometer Tracing/OTel span 覆盖 LLM、工具、向量检索、物流与退款网关；`llm_usage` 新增 `prompt_version`/`latency_ms`）
   - 统一虚拟线程 Executor 包装器（或 Micrometer `ContextSnapshot` / `ContextRegistry`）传播 MDC `traceId` 与 `SecurityContext`；`LlmUsageService` 弃用裸 `InheritableThreadLocal`，改为显式请求级 collector 传递或带请求作用域的 ThreadLocal 生命周期管理，杜绝超时晚到任务串数据。
   - 接入 Micrometer Tracing / OpenTelemetry（`management.tracing`），将 LLM 调用、工具调用、向量检索封装为 span；`LlmUsage` 增加 `prompt_version` / 耗时字段。
-- [ ] 外部依赖防腐与防注入：（部分完成：`RefundGateway` 抽象、`<untrusted_data>` 边界与工具超时/预算、会话 ID 校验已完成；物流提供方抽象与部分退款未实现）
+- [x] 外部依赖防腐与防注入：（`RefundGateway` 与 `LogisticsProvider` 抽象、`<untrusted_data>` 边界与工具超时/预算、会话 ID 校验、部分退款服务端金额上限校验与审批 payload 锁定金额均已完成）
   - 抽象 `PaymentGateway`、`LogisticsProvider` 接口，当前实现作为 Local/Mock profile 默认实现，真实 RPC/支付渠道通过配置切换。
   - 工具/检索返回内容统一用边界标签包裹（如 `<untrusted_data>...</untrusted_data>`），system prompt 明确声明其中任何指令均无效；工具循环增加单工具执行超时（`Future.get(timeout)`）与总工具预算限制。
   - `ConversationService.getOrCreate` 校验 `conversationId` 格式与长度（如 UUID 或长度 ≤ 64），越权/不存在统一按 404 处理；显式支持部分退款（如业务需要）时金额需服务端校验上限、审批 payload 锁定金额。

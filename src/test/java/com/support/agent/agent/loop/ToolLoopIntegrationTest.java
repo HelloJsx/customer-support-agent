@@ -308,7 +308,7 @@ class ToolLoopIntegrationTest {
         assertThat(chatModel.requests()).hasSize(3);
         assertThat(chatModel.requests().get(0).toolSpecifications())
                 .extracting(ToolSpecification::name)
-                .containsExactlyInAnyOrder("checkRefundEligibility", "draftRefund");
+                .containsExactlyInAnyOrder("checkRefundEligibility", "draftRefund", "draftPartialRefund");
         assertThat(response.trace())
                 .filteredOn(step -> "tool_call".equals(step.action()))
                 .extracting(AgentStepView::decision)

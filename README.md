@@ -327,12 +327,18 @@ curl -s 'http://localhost:8080/api/v1/usage/summary?from=2026-01-01T00:00:00Z&to
   -H 'X-API-Key: demo-admin-key'
 ```
 
-返回调用次数、输入/输出/总 token、预估成本，以及按 Agent、按模型分组统计。单价通过环境变量 `AI_INPUT_COST_PER_MILLION`、`AI_OUTPUT_COST_PER_MILLION` 配置（每百万 token 价格，默认 0）；确定性模式不产生用量记录。LLM 调用（Supervisor、Knowledge/Order 润色、工具循环、并行 Agent、Reviewer 修正）的 token 用量在请求结束时写入 `llm_usage` 表。用量上下文使用显式请求级 collector（`LlmUsageService.wrap`）传递到并行 Agent / 工具虚拟线程，并在 `flush` 后关闭，超时晚到的任务不会污染下一个请求。
+返回调用次数、输入/输出/总 token、预估成本，以及按 Agent、按模型分组统计。单价通过环境变量 `AI_INPUT_COST_PER_MILLION`、`AI_OUTPUT_COST_PER_MILLION` 配置（每百万 token 价格，默认 0）；确定性模式不产生用量记录。LLM 调用（Supervisor、Knowledge/Order 润色、工具循环、并行 Agent、Reviewer 修正）的 token 用量在请求结束时写入 `llm_usage` 表，并记录当时的 Prompt 版本哈希（`prompt_version`）与模型调用耗时（`latency_ms`，Flyway V11）。用量上下文使用显式请求级 collector（`LlmUsageService.wrap`）传递到并行 Agent / 工具虚拟线程，并在 `flush` 后关闭，超时晚到的任务不会污染下一个请求。
+
+### 5.8.1 链路追踪与可观测性
+
+- 接入 Micrometer Tracing + OpenTelemetry（`micrometer-tracing-bridge-otel`），默认采样率 `TRACING_SAMPLING_PROBABILITY=1.0`；span 在进程内记录，设置 `OTEL_TRACING_EXPORT_ENABLED=true` 并提供 `MANAGEMENT_OTLP_TRACING_ENDPOINT` 后通过 OTLP 导出（默认关闭导出，离线测试无外部依赖）。
+- 主要 span：`agent.dispatch`、`llm.complete`、`llm.stream`、`llm.tool_loop`、`tool.execute`、`knowledge.vector_search`、`logistics.query`、`refund.gateway_execute`；标签包含 Agent/模型/Prompt 版本/token 数/工具名/检索结果数/网关状态等，便于在 Jaeger/Tempo 等后端定位延迟与失败。
+- 并行 Agent、工具循环与 SSE 虚拟线程除 MDC `traceId` 与 `SecurityContext` 外，额外通过 `TraceSpans.wrapContext` 传递当前 trace 上下文，跨线程 span 保持父子关系。
 
 ### 5.9 工具循环扩展与并行调度
 
 - 工具循环覆盖 `Order` / `Refund` / `Escalation`（统一由 `AGENT_TOOL_LOOP_ENABLED=true` 开启）：工具对象按请求在服务端绑定 `customerNo` / 工单 / 会话，模型无法伪造他人身份；退款工具只创建草稿与审批单，绝不直接执行退款；Escalation 未真正调用升级工具时自动回退确定性逻辑。
-- 工具调用统一在共享虚拟线程执行器上运行，自动通过 `AsyncContextPropagation` 传递 MDC `traceId` 与 `SecurityContext`，并显式传递 LLM 用量上下文；单次工具超时由 `AGENT_TOOL_TIMEOUT`（默认 `10s`）控制，同一轮多工具共享该轮截止时间并保持请求顺序回填，单个请求的工具调用总数由 `AGENT_MAX_TOOL_CALLS`（默认 `16`，含超轮次）限制，超时/超限返回统一脱敏提示或直接回退确定性回答。工具输出、知识片段与订单业务数据统一用 `<untrusted_data>...</untrusted_data>` 边界包裹并转义伪造边界标签，Prompt 明确要求忽略其中的任何指令。
+- 工具调用统一在共享虚拟线程执行器上运行，自动通过 `AsyncContextPropagation` 传递 MDC `traceId` 与 `SecurityContext`，并显式传递 LLM 用量上下文与 trace 上下文（`TraceSpans.wrapContext`）；单次工具超时由 `AGENT_TOOL_TIMEOUT`（默认 `10s`）控制，同一轮多工具共享该轮截止时间并保持请求顺序回填，单个请求的工具调用总数由 `AGENT_MAX_TOOL_CALLS`（默认 `16`，含超轮次）限制，超时/超限返回统一脱敏提示或直接回退确定性回答。工具输出、知识片段与订单业务数据统一用 `<untrusted_data>...</untrusted_data>` 边界包裹并转义伪造边界标签，Prompt 明确要求忽略其中的任何指令。
 - 混合问题（如同时询问订单进度与退货政策）可并行调度只读专家 `ORDER` / `KNOWLEDGE`，主意图仍决定工单意图与审批护栏；`REFUND` / `ESCALATION` 永不作为并行副意图，写操作保持调用线程事务语义。响应按主意图优先合并答案、引用与 `toolsUsed`，对重复段落去重，未命中知识库（无引用且为“暂无资料”话术）的 `KNOWLEDGE` 副回复不拼接到主答案；参与本轮的有效意图集合会传给 Reviewer，使知识引用护栏覆盖并行副意图。轨迹记录 `parallel_agent` 与各 Agent 的 `tool_call`。可通过 `AGENT_PARALLEL_ENABLED`（默认 `true`）关闭，副 Agent 失败或超时（`AGENT_PARALLEL_AGENT_TIMEOUT`，默认 `30s`）时自动降级为主回复。
 
 ### 5.10 并发、幂等与数据约束
@@ -342,6 +348,8 @@ curl -s 'http://localhost:8080/api/v1/usage/summary?from=2026-01-01T00:00:00Z&to
 - **会话边界**：`ConversationService.getOrCreate` 校验 `conversationId` 长度 ≤ 64 且仅允许 `[A-Za-z0-9._:-]`；传入其他客户的会话统一按 404“会话不存在”返回，不泄露会话存在性；同 ID 并发创建由 `REQUIRES_NEW` + 主键约束冲突回读收敛为同一会话。
 - **记忆并发**：`ConversationMemoryService` 通过 `ConversationMemoryLock` 串行化同一会话的读取-修改-写回；本地使用分段锁，Redis 使用 `SET NX` 分布式锁 + Lua 校验 token 释放，Redis 不可用时降级为无锁并保全请求可用性。
 - **数据库约束（Flyway V8）**：补充 `ticket_messages` / `agent_traces` / `approval_requests` / `refund_requests` 外键与组合索引；评估清理按外键依赖顺序删除并在开始/结束临时挂起并恢复评估订单上已有的在途退款，确保评估可重复执行。
+- **外部依赖防腐**：退款执行通过 `RefundGateway`（默认 `MockRefundGateway`，`REFUND_GATEWAY` 切换），物流查询通过 `LogisticsProvider`（默认 `LocalLogisticsProvider`，`LOGISTICS_PROVIDER` 切换）；提供方异常时物流查询自动降级为本地订单状态推导，退款网关异常交给 Outbox 重试/终态失败处理。
+- **部分退款**：`RefundService.createDraft` 支持传入部分退款金额，服务端校验金额 > 0、最多两位小数且不超过订单剩余可退金额；`draftPartialRefund` 工具与确定性 Agent（“部分退款 100 元”）均可发起。审批 payload 锁定金额/订单/退款单号，`RefundApprovalHandler` 在审批通过前校验锁定金额与退款单一致（不一致 fail-closed 回滚）；执行成功累计已退金额小于订单总额时订单进入 `PARTIALLY_REFUNDED`，退满后进入 `REFUNDED`。
 
 ## 6. 数据模型
 
@@ -355,7 +363,7 @@ curl -s 'http://localhost:8080/api/v1/usage/summary?from=2026-01-01T00:00:00Z&to
 | `agent_traces` | 每一步 Agent 决策、工具调用、耗时；`ticket_id` 外键关联工单 |
 | `approval_requests` | 敏感操作审批单；`ticket_id` 外键关联工单 |
 | `refund_requests` | 退款草稿与执行状态；`open_order_key` 唯一约束防同订单重复在途退款，`ticket_id` / `approval_id` 外键 |
-| `llm_usage` | 每次请求的 LLM Token 用量与预估成本 |
+| `llm_usage` | 每次请求的 LLM Token 用量、预估成本、Prompt 版本（`prompt_version`）与耗时（`latency_ms`） |
 | `knowledge_embedding` | pgvector 表，由应用启动时自动创建（metadata 含 `headingPath` / `chunkIndex` / `docVersion` / `indexBatch`） |
 | `knowledge_documents` | 知识文档草稿/发布/归档版本（`DRAFT` / `PUBLISHED` / `ARCHIVED`） |
 | `knowledge_index_state` | 当前生效的向量索引批次 |
@@ -408,6 +416,10 @@ mvn test
 25. `PromptLoaderTest`：Prompt 内容版本哈希稳定及外部数据边界约束存在。
 26. `ConcurrencyIdempotencyIntegrationTest`：会话 ID 长度/格式校验与跨客户 404 会话不存在、同 ID 并发建会话/并发对话单活跃工单与记忆不丢消息、跨工单并发退款单草稿去重、`open_order_key`/`active_key` 唯一约束及状态释放、外键拒绝孤儿行。
 27. `ConversationMemoryConcurrencyTest` / `RedisConversationMemoryLockTest`：并发写会话记忆不丢消息、Redis 分布式锁获取/Lua 释放与 Redis 不可用降级。
+28. `LlmClientTracingTest` / `ToolLoopTracingTest` / `KnowledgeServiceTracingTest`：LLM 完成/流式、工具循环与工具执行、向量检索的 Micrometer span 名称与标签，Prompt 版本与耗时落库。
+29. `LlmUsageServicePromptVersionTest`：`llm_usage` 显式记录 `prompt_version` 与 `latency_ms`。
+30. `LogisticsProviderTest`：本地物流提供方状态映射、自定义提供方映射与 span、提供方异常降级。
+31. `PartialRefundIntegrationTest`：部分退款金额上限校验、部分/剩余/全额退款状态推进、审批 payload 篡改 fail-closed 与非法金额拒绝。
 
 ### 配置组合与降级路径
 
@@ -423,6 +435,9 @@ mvn test
 | `MEMORY_STORE` | `in-memory` | `docker` 使用 `redis`；Redis 不可用时记忆读写降级为空、会话槽位降级为实例内存，消息仍落库 |
 | `AGENT_TAKEOVER_TIMEOUT` | `30m` | 人工接管空闲超时自动交还 AI（`0` 禁用）；下一条客户消息会触发懒释放 |
 | `AGENT_TAKEOVER_CHECK_INTERVAL_MS` | `300000` | 接管超时定时巡检间隔 |
+| `LOGISTICS_PROVIDER` | `local` | 物流提供方实现；默认 `LocalLogisticsProvider` 根据订单状态输出确定性进度，真实承运商通过 `LogisticsProvider` 适配器接入 |
+| `TRACING_SAMPLING_PROBABILITY` | `1.0` | Micrometer Tracing 采样率 |
+| `OTEL_TRACING_EXPORT_ENABLED` | `false` | 是否启用 OTLP span 导出；开启后配合 `MANAGEMENT_OTLP_TRACING_ENDPOINT` 使用 |
 | `EVALUATION_DATASET` | `classpath:evaluation/cases.jsonl` | 评估集 JSONL 路径，可扩充字段与用例无需修改断言常量 |
 | `EVALUATION_LLM_JUDGE` | `false` | 开启 AI 时是否用 LLM-as-judge 评分；`ai-evaluation` profile 默认开启 |
 
@@ -440,9 +455,9 @@ Supervisor 返回非法 JSON、未知意图或空结果时自动回退 `RuleBase
 仍待扩展：
 
 - 可选的生产化增强：将静态 API Key / 服务密钥升级为可轮换、可吊销的凭证体系（如 API Key 数据库化管理，或接入 OAuth2 / JWT / 统一身份中心），支持租户级角色与审计（当前已接入 Spring Security 无状态认证与角色授权，演示与内部场景已够用）。
-- 审批执行接入真实支付/退款网关，增加幂等键与事务消息/Outbox。
+- 生产化支付/物流渠道适配器（`RefundGateway` / `LogisticsProvider` 已预留扩展点，默认 Mock/Local）。
 - 工单分配、SLA、通知；管理后台前端体系化与多客服协同。
-- 前端聊天界面、Micrometer 指标与分布式链路追踪。
+- 前端聊天界面与分布式链路追踪后端（OTLP 导出）部署。
 - 向量索引增量更新与文档版本管理。
 - 评估集持续扩充到真实线上分布并支持人工抽检；人工纠正、投诉与点踩会话已支持一键脱敏回流为评估用例（`POST /api/v1/evaluation/cases/from-ticket/{ticketNo}` / `from-conversation/{conversationId}`）。
 

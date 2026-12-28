@@ -1,5 +1,6 @@
 package com.support.agent.service;
 
+import com.support.agent.common.observability.TraceSpans;
 import com.support.agent.config.RefundProperties;
 import com.support.agent.model.entity.OutboxEvent;
 import com.support.agent.model.enums.OutboxStatus;
@@ -10,7 +11,9 @@ import com.support.agent.repository.OutboxEventRepository;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.EnumSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
@@ -36,6 +39,7 @@ public class RefundOutboxProcessor {
     private final RefundGateway refundGateway;
     private final RefundProperties properties;
     private final PlatformTransactionManager transactionManager;
+    private final TraceSpans traceSpans;
 
     public int processDueEvents() {
         RefundProperties.Outbox config = properties.getOutbox();
@@ -75,7 +79,7 @@ public class RefundOutboxProcessor {
                 return;
             }
             try {
-                result = refundGateway.execute(request.get());
+                result = executeGateway(request.get());
             } catch (RuntimeException ex) {
                 result = RefundGatewayResult.failure(describe(ex));
             }
@@ -93,6 +97,27 @@ public class RefundOutboxProcessor {
             transactionManager().executeWithoutResult(status ->
                     handleFailureInternal(eventId, refundNo, finalResult.failureReason()));
         }
+    }
+
+    private RefundGatewayResult executeGateway(RefundGatewayRequest request) {
+        Map<String, String> tags = new LinkedHashMap<>();
+        tags.put("refund.no", request.refundNo());
+        tags.put("order.no", request.orderNo());
+        tags.put("refund.gateway", properties.getGateway());
+        return traceSpans.observe("refund.gateway_execute", tags, () -> {
+            try {
+                RefundGatewayResult result = refundGateway.execute(request);
+                if (result == null) {
+                    traceSpans.tagCurrent("refund.gateway.status", "empty");
+                    return RefundGatewayResult.failure("退款网关返回为空");
+                }
+                traceSpans.tagCurrent("refund.gateway.status", result.success() ? "ok" : "failed");
+                return result;
+            } catch (RuntimeException ex) {
+                traceSpans.tagCurrent("refund.gateway.status", "error");
+                throw ex;
+            }
+        });
     }
 
     private void markSentInternal(UUID eventId) {

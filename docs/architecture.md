@@ -63,6 +63,7 @@ flowchart LR
 8. 持久化 Agent 回复、更新工单状态、写入会话记忆，并在短事务提交后保存会话槽位（`lastOrderNo` / `lastIntent` / `pendingClarification` / `activeTicketIdByDomain`）。
 9. 返回 `ChatResponse`（或经 SSE 输出 `meta` / `token` / `done`，按需附带 `progress` / `replace` 事件），包含完整 `trace`。
 10. 并行 Agent、工具循环并发工具与 SSE 流式服务统一使用 `AsyncContextPropagation.newVirtualThreadExecutor()`（自动传播 MDC `traceId` 与 Spring `SecurityContext`），并行 Agent 与工具任务额外用 `LlmUsageService.wrap` 显式携带请求级用量 collector；超时晚到任务在 collector `flush` 关闭后被忽略，不会污染后续请求。
+11. 可观测性：接入 Micrometer Tracing + OpenTelemetry（`micrometer-tracing-bridge-otel`，OTLP 导出由 `OTEL_TRACING_EXPORT_ENABLED` / `MANAGEMENT_OTLP_TRACING_ENDPOINT` 控制，默认仅进程内记录）；`TraceSpans` 为 `agent.dispatch`、`llm.complete`、`llm.stream`、`llm.tool_loop`、`tool.execute`、`knowledge.vector_search`、`logistics.query`、`refund.gateway_execute` 创建 span 并附加 Agent/模型/Prompt 版本/token/工具名/结果数等标签；`llm_usage` 记录 `prompt_version` 与 `latency_ms`（V11）。
 11. 人工/系统消息实时推送：`humanReply`、审批决议系统消息与退款执行结果落库后，在事务提交后通过 `ConversationEventBus`（当前为进程内广播）发布；客户可订阅 `GET /api/v1/chat/{conversationId}/events`（SSE 先发 `connected`，随后推送 `message` 事件），断线重连通过 `GET /api/v1/chat/{conversationId}/messages?afterId=&since=&limit=` 增量补偿。
 
 SSE 流式一致性策略：
@@ -111,7 +112,7 @@ stateDiagram-v2
 
 退款草稿创建会在任何写入前校验工单状态合法性；`createDraft` 不再使用 `noRollbackFor`，工单状态异常会向上抛出并回滚事务，不再产生孤儿退款单/审批单。
 
-退款执行状态机（由 `RefundOutboxScheduler` 轮询 `RefundOutboxProcessor`，经 `RefundGateway` 执行；默认 `MockRefundGateway`，可通过 `app.refund.gateway` 替换）：
+退款执行状态机（由 `RefundOutboxScheduler` 轮询 `RefundOutboxProcessor`，经 `RefundGateway` 执行；默认 `MockRefundGateway`，可通过 `app.refund.gateway` 替换）。部分退款由 `RefundService` 在服务端校验金额（`0 < amount <= 剩余可退金额`，最多两位小数），审批 payload 锁定金额/订单/退款单号并在审批通过时校验一致性（不一致 fail-closed）；执行完成累计已退金额小于订单总额时订单置为 `PARTIALLY_REFUNDED`，退满后置为 `REFUNDED`。物流查询经 `LogisticsProvider`（默认 `LocalLogisticsProvider`）隔离外部承运商，失败降级为本地状态推导：
 
 ```mermaid
 stateDiagram-v2
@@ -209,6 +210,9 @@ stateDiagram-v2
 | `app.rag.rrf-k` | `60` | 向量 + 关键词混合召回的 RRF 融合常数 |
 | `MEMORY_STORE` | `in-memory`（local） | `docker` 使用 `redis`；Redis 不可用时记忆读写降级为空，会话槽位降级为本实例内存 |
 | `REFUND_GATEWAY` | `mock` | 退款执行网关实现；默认 `MockRefundGateway`，真实渠道通过适配器接入 |
+| `LOGISTICS_PROVIDER` | `local` | 物流提供方实现；默认 `LocalLogisticsProvider`，提供方异常时降级为本地状态进度 |
+| `TRACING_SAMPLING_PROBABILITY` | `1.0` | Micrometer Tracing 采样率 |
+| `OTEL_TRACING_EXPORT_ENABLED` | `false` | 是否启用 OTLP span 导出（需配置 `MANAGEMENT_OTLP_TRACING_ENDPOINT`） |
 | `REFUND_OUTBOX_ENABLED` | `true` | 是否启动退款 Outbox 后台轮询；测试可关闭后手动触发处理 |
 | `REFUND_OUTBOX_MAX_RETRIES` / `REFUND_OUTBOX_RETRY_BACKOFF` | `5` / `30s` | 退款执行失败重试上限与退避基数 |
 | `AI_INPUT_COST_PER_MILLION` / `AI_OUTPUT_COST_PER_MILLION` | `0` | 全局默认单价；`app.ai.model-prices.<model>.*` 可按模型覆盖并回退全局值 |
@@ -232,4 +236,4 @@ stateDiagram-v2
 - 将 `ParallelAgentDispatcher` 的分发替换为 LangChain4j `SupervisorAgent` / `sequence` 编排。
 - 审批执行改为事件驱动（Outbox + MQ），支持重试与幂等。
 - Tool 层接入真实订单/支付服务，并通过 AiServices 自动生成工具调用。
-- 补齐独立前端聊天界面与可观测性体系。
+- 补齐独立前端聊天界面与 OTLP 后端接入（当前已支持 Micrometer/OTel span 与可选 OTLP 导出）。

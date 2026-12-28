@@ -5,8 +5,10 @@ import com.support.agent.agent.AgentContext;
 import com.support.agent.agent.loop.ToolInvocationCollector.ToolInvocation;
 import com.support.agent.common.async.AsyncContextPropagation;
 import com.support.agent.common.exception.TicketTransitionException;
+import com.support.agent.common.observability.TraceSpans;
 import com.support.agent.common.util.UntrustedData;
 import com.support.agent.config.AgentProperties;
+import com.support.agent.config.PromptLoader;
 import com.support.agent.service.LlmUsageService;
 import dev.langchain4j.agent.tool.Tool;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
@@ -37,10 +39,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.MDC;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -54,7 +56,6 @@ import org.springframework.util.StringUtils;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class ToolLoopService {
 
     private static final String UNAVAILABLE_MESSAGE = "工具暂时不可用，请稍后再试";
@@ -64,7 +65,28 @@ public class ToolLoopService {
     private final AgentProperties agentProperties;
     private final ObjectMapper objectMapper;
     private final LlmUsageService llmUsageService;
+    private final PromptLoader promptLoader;
+    private final TraceSpans traceSpans;
     private final ExecutorService toolExecutor = AsyncContextPropagation.newVirtualThreadExecutor();
+
+    @Autowired
+    public ToolLoopService(ObjectProvider<ChatModel> chatModelProvider, AgentProperties agentProperties,
+                           ObjectMapper objectMapper, LlmUsageService llmUsageService,
+                           PromptLoader promptLoader, TraceSpans traceSpans) {
+        this.chatModelProvider = chatModelProvider;
+        this.agentProperties = agentProperties;
+        this.objectMapper = objectMapper;
+        this.llmUsageService = llmUsageService;
+        this.promptLoader = promptLoader;
+        this.traceSpans = traceSpans;
+    }
+
+    /** Convenience constructor for tests and direct instantiation (tracing disabled). */
+    public ToolLoopService(ObjectProvider<ChatModel> chatModelProvider, AgentProperties agentProperties,
+                           ObjectMapper objectMapper, LlmUsageService llmUsageService) {
+        this(chatModelProvider, agentProperties, objectMapper, llmUsageService,
+                new PromptLoader(), TraceSpans.noop());
+    }
 
     public boolean isAvailable() {
         return chatModelProvider.getIfAvailable() != null;
@@ -104,11 +126,7 @@ public class ToolLoopService {
                         .messages(messages)
                         .toolSpecifications(specifications)
                         .build();
-                ChatResponse response = chatModel.chat(request);
-                if (response != null) {
-                    String agentLabel = context.getIntent() == null ? "UNKNOWN" : context.getIntent().name();
-                    llmUsageService.record(agentLabel, response.modelName(), response.tokenUsage());
-                }
+                ChatResponse response = chatLlm(chatModel, request, context, round);
                 AiMessage aiMessage = response == null ? null : response.aiMessage();
                 if (aiMessage == null) {
                     return Optional.empty();
@@ -153,6 +171,53 @@ public class ToolLoopService {
         }
     }
 
+    private ChatResponse chatLlm(ChatModel chatModel, ChatRequest request, AgentContext context, int round) {
+        String agent = context.getIntent() == null ? "UNKNOWN" : context.getIntent().name();
+        String promptVersion = promptVersion();
+        Map<String, String> tags = new LinkedHashMap<>();
+        tags.put("llm.agent", agent);
+        tags.put("llm.prompt.version", promptVersion);
+        tags.put("llm.tool.round", Integer.toString(round + 1));
+        long startedNanos = System.nanoTime();
+        return traceSpans.observe("llm.tool_loop", tags, () -> {
+            try {
+                ChatResponse response = chatModel.chat(request);
+                long latencyMs = Math.max(0L,
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos));
+                traceSpans.tagCurrent("llm.latency_ms", latencyMs);
+                if (response != null) {
+                    llmUsageService.record(agent, response.modelName(), response.tokenUsage(),
+                            promptVersion, latencyMs);
+                    traceSpans.tagCurrent("llm.model",
+                            response.modelName() == null ? "unknown" : response.modelName());
+                    if (response.tokenUsage() != null) {
+                        traceSpans.tagCurrent("llm.input_tokens",
+                                response.tokenUsage().inputTokenCount() == null
+                                        ? 0 : response.tokenUsage().inputTokenCount());
+                        traceSpans.tagCurrent("llm.output_tokens",
+                                response.tokenUsage().outputTokenCount() == null
+                                        ? 0 : response.tokenUsage().outputTokenCount());
+                    }
+                    traceSpans.tagCurrent("llm.status", "ok");
+                } else {
+                    traceSpans.tagCurrent("llm.status", "empty");
+                }
+                return response;
+            } catch (RuntimeException ex) {
+                traceSpans.tagCurrent("llm.status", "error");
+                throw ex;
+            }
+        });
+    }
+
+    private String promptVersion() {
+        try {
+            return promptLoader.version();
+        } catch (RuntimeException ex) {
+            return null;
+        }
+    }
+
     /**
      * Runs all tool calls requested in one model turn on the shared virtual-thread executor. Each
      * tool gets the configured timeout (shared deadline across the round) and results are collected
@@ -165,8 +230,8 @@ public class ToolLoopService {
         long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
         List<Future<ToolExecutionOutcome>> futures = new ArrayList<>(requests.size());
         for (ToolExecutionRequest request : requests) {
-            Callable<ToolExecutionOutcome> task = llmUsageService.wrap(
-                    () -> executeTimed(executors, request, memoryId));
+            Callable<ToolExecutionOutcome> task = traceSpans.wrapContext(
+                    llmUsageService.wrap(() -> executeTimed(executors, request, memoryId)));
             futures.add(toolExecutor.submit(task));
         }
         List<ToolExecutionOutcome> outcomes = new ArrayList<>(requests.size());
@@ -177,6 +242,7 @@ public class ToolLoopService {
                 long remaining = deadlineNanos - System.nanoTime();
                 if (remaining <= 0 && !future.isDone()) {
                     future.cancel(true);
+                    recordTimeoutSpan(request, timeoutMillis);
                     outcomes.add(timeoutOutcome(request, timeoutMillis));
                     continue;
                 }
@@ -184,8 +250,10 @@ public class ToolLoopService {
             } catch (TimeoutException ex) {
                 future.cancel(true);
                 log.warn("Tool '{}' timed out after {}ms", request.name(), timeoutMillis);
+                recordTimeoutSpan(request, timeoutMillis);
                 outcomes.add(timeoutOutcome(request, timeoutMillis));
             } catch (CancellationException ex) {
+                recordTimeoutSpan(request, timeoutMillis);
                 outcomes.add(timeoutOutcome(request, timeoutMillis));
             } catch (ExecutionException ex) {
                 Throwable cause = ex.getCause() == null ? ex : ex.getCause();
@@ -204,8 +272,26 @@ public class ToolLoopService {
     private ToolExecutionOutcome executeTimed(Map<String, ToolExecutor> executors,
                                               ToolExecutionRequest request, String memoryId) {
         long started = System.currentTimeMillis();
-        String result = executeTool(executors, request, memoryId);
-        return new ToolExecutionOutcome(request, result, System.currentTimeMillis() - started);
+        Map<String, String> tags = new LinkedHashMap<>();
+        tags.put("tool.name", request.name());
+        String result = traceSpans.observe("tool.execute", tags, () -> {
+            String value = executeTool(executors, request, memoryId);
+            traceSpans.tagCurrent("tool.status",
+                    UNAVAILABLE_MESSAGE.equals(value) ? "unavailable" : "ok");
+            return value;
+        });
+        long latencyMs = System.currentTimeMillis() - started;
+        return new ToolExecutionOutcome(request, result, latencyMs);
+    }
+
+    private void recordTimeoutSpan(ToolExecutionRequest request, long timeoutMillis) {
+        Map<String, String> tags = new LinkedHashMap<>();
+        tags.put("tool.name", request.name());
+        tags.put("tool.status", "timeout");
+        tags.put("tool.latency_ms", Long.toString(timeoutMillis));
+        traceSpans.observe("tool.execute", tags, () -> {
+            // span already tagged above
+        });
     }
 
     private ToolExecutionOutcome timeoutOutcome(ToolExecutionRequest request, long timeoutMillis) {

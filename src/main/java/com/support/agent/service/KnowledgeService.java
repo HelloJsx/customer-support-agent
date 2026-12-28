@@ -2,6 +2,7 @@ package com.support.agent.service;
 
 import com.support.agent.common.exception.BusinessException;
 import com.support.agent.common.exception.ErrorCode;
+import com.support.agent.common.observability.TraceSpans;
 import com.support.agent.config.RagProperties;
 import com.support.agent.model.dto.chat.Citation;
 import com.support.agent.model.dto.knowledge.ReindexResult;
@@ -37,10 +38,11 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
-import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -58,7 +60,6 @@ import org.springframework.util.StringUtils;
  * exposes a half-built or empty index to concurrent searches.</p>
  */
 @Service
-@RequiredArgsConstructor
 public class KnowledgeService {
 
     private static final Logger log = LoggerFactory.getLogger(KnowledgeService.class);
@@ -75,8 +76,28 @@ public class KnowledgeService {
     private final ObjectProvider<EmbeddingModel> embeddingModelProvider;
     private final ObjectProvider<EmbeddingStore<TextSegment>> embeddingStoreProvider;
     private final KnowledgeIndexStateRepository indexStateRepository;
+    private final TraceSpans traceSpans;
     private final AtomicReference<IndexSnapshot> index = new AtomicReference<>(IndexSnapshot.empty());
     private volatile String activeBatch;
+
+    @Autowired
+    public KnowledgeService(RagProperties properties, ObjectProvider<EmbeddingModel> embeddingModelProvider,
+                            ObjectProvider<EmbeddingStore<TextSegment>> embeddingStoreProvider,
+                            KnowledgeIndexStateRepository indexStateRepository, TraceSpans traceSpans) {
+        this.properties = properties;
+        this.embeddingModelProvider = embeddingModelProvider;
+        this.embeddingStoreProvider = embeddingStoreProvider;
+        this.indexStateRepository = indexStateRepository;
+        this.traceSpans = traceSpans;
+    }
+
+    /** Convenience constructor for tests and direct instantiation (tracing disabled). */
+    public KnowledgeService(RagProperties properties, ObjectProvider<EmbeddingModel> embeddingModelProvider,
+                            ObjectProvider<EmbeddingStore<TextSegment>> embeddingStoreProvider,
+                            KnowledgeIndexStateRepository indexStateRepository) {
+        this(properties, embeddingModelProvider, embeddingStoreProvider, indexStateRepository,
+                TraceSpans.noop());
+    }
 
     @PostConstruct
     void loadDocuments() throws IOException {
@@ -365,6 +386,21 @@ public class KnowledgeService {
         if (embeddingModel == null || embeddingStore == null) {
             return List.of();
         }
+        Map<String, String> tags = new LinkedHashMap<>();
+        tags.put("knowledge.vector.top_k", Integer.toString(limit));
+        tags.put("knowledge.vector.min_score", Double.toString(properties.getMinScore()));
+        tags.put("knowledge.vector.filtered_batch", Boolean.toString(StringUtils.hasText(activeBatch)));
+        try {
+            return traceSpans.observe("knowledge.vector_search", tags,
+                    () -> searchVectorStore(query, limit, embeddingModel, embeddingStore));
+        } catch (Exception ex) {
+            log.warn("Vector search failed, falling back to BM25 keyword search: {}", ex.getMessage());
+            return List.of();
+        }
+    }
+
+    private List<Candidate> searchVectorStore(String query, int limit, EmbeddingModel embeddingModel,
+                                              EmbeddingStore<TextSegment> embeddingStore) {
         try {
             Embedding queryEmbedding = embeddingModel.embed(query).content();
             var requestBuilder = EmbeddingSearchRequest.builder()
@@ -402,10 +438,12 @@ public class KnowledgeService {
             candidates.sort(Comparator.comparingDouble(Candidate::score).reversed()
                     .thenComparing(candidate -> candidate.citation().source())
                     .thenComparingInt(candidate -> candidate.citation().chunkIndex()));
+            traceSpans.tagCurrent("knowledge.vector.results", candidates.size());
+            traceSpans.tagCurrent("knowledge.vector.status", "ok");
             return candidates;
-        } catch (Exception ex) {
-            log.warn("Vector search failed, falling back to BM25 keyword search: {}", ex.getMessage());
-            return List.of();
+        } catch (RuntimeException ex) {
+            traceSpans.tagCurrent("knowledge.vector.status", "error");
+            throw ex;
         }
     }
 

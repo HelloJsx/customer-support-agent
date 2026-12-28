@@ -1,6 +1,7 @@
 package com.support.agent.agent;
 
 import com.support.agent.common.async.AsyncContextPropagation;
+import com.support.agent.common.observability.TraceSpans;
 import com.support.agent.config.AgentProperties;
 import com.support.agent.model.dto.chat.Citation;
 import com.support.agent.model.enums.Intent;
@@ -19,8 +20,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
@@ -32,14 +33,27 @@ import org.springframework.util.StringUtils;
  */
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class ParallelAgentDispatcher {
 
     private static final Set<Intent> READ_ONLY_SECONDARIES = EnumSet.of(Intent.ORDER, Intent.KNOWLEDGE);
 
     private final AgentProperties agentProperties;
     private final LlmUsageService llmUsageService;
+    private final TraceSpans traceSpans;
     private final ExecutorService executor = AsyncContextPropagation.newVirtualThreadExecutor();
+
+    @Autowired
+    public ParallelAgentDispatcher(AgentProperties agentProperties, LlmUsageService llmUsageService,
+                                   TraceSpans traceSpans) {
+        this.agentProperties = agentProperties;
+        this.llmUsageService = llmUsageService;
+        this.traceSpans = traceSpans;
+    }
+
+    /** Convenience constructor for tests and direct instantiation (tracing disabled). */
+    public ParallelAgentDispatcher(AgentProperties agentProperties, LlmUsageService llmUsageService) {
+        this(agentProperties, llmUsageService, TraceSpans.noop());
+    }
 
     public DispatchOutcome dispatch(Intent primaryIntent, List<Intent> parallelIntents,
                                     AgentContext context, Map<Intent, SupportAgent> agents) {
@@ -64,9 +78,8 @@ public class ParallelAgentDispatcher {
             runs.add(runPrimary(primaryIntent, primaryAgent, workerContext));
             runs.addAll(collectSecondaries(secondaries, secondaryFutures, deadlineNanos, timeoutNanos));
         } else {
-            Future<AgentRun> primaryFuture = executor.submit(llmUsageService.wrap(() -> {
-                return runPrimary(primaryIntent, primaryAgent, workerContext);
-            }));
+            Future<AgentRun> primaryFuture = executor.submit(traceSpans.wrapContext(
+                    llmUsageService.wrap(() -> runPrimary(primaryIntent, primaryAgent, workerContext))));
             List<Future<AgentRun>> secondaryFutures = submitSecondaries(
                     executor, secondaries, workerContext, agents);
             runs.add(awaitPrimary(primaryFuture));
@@ -110,9 +123,8 @@ public class ParallelAgentDispatcher {
         List<Future<AgentRun>> futures = new ArrayList<>(secondaries.size());
         for (Intent secondary : secondaries) {
             SupportAgent agent = resolve(agents, secondary);
-            futures.add(executor.submit(llmUsageService.wrap(() -> {
-                return runSecondary(secondary, agent, context);
-            })));
+            futures.add(executor.submit(traceSpans.wrapContext(llmUsageService.wrap(
+                    () -> runSecondary(secondary, agent, context)))));
         }
         return futures;
     }

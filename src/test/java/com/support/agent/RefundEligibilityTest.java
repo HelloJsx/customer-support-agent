@@ -47,6 +47,7 @@ class RefundEligibilityTest {
         assertThat(eligible(OrderStatus.SHIPPED, null)).isTrue();
         assertThat(eligible(OrderStatus.CANCELLED, null)).isFalse();
         assertThat(eligible(OrderStatus.REFUNDING, null)).isFalse();
+        assertThat(eligible(OrderStatus.PARTIALLY_REFUNDED, null)).isTrue();
         assertThat(eligible(OrderStatus.REFUNDED, null)).isFalse();
     }
 

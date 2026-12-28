@@ -39,6 +39,11 @@ public class LlmUsageService {
     }
 
     public void record(String agent, String model, TokenUsage usage) {
+        record(agent, model, usage, null, 0L);
+    }
+
+    public void record(String agent, String model, TokenUsage usage, String promptVersion,
+                       long latencyMs) {
         RequestUsage requestUsage = current.get();
         if (requestUsage == null || usage == null) {
             return;
@@ -54,7 +59,9 @@ public class LlmUsageService {
                 model,
                 input,
                 output,
-                total));
+                total,
+                promptVersion,
+                Math.max(0L, latencyMs)));
     }
 
     /**
@@ -77,6 +84,8 @@ public class LlmUsageService {
             entity.setInputTokens(pending.inputTokens());
             entity.setOutputTokens(pending.outputTokens());
             entity.setTotalTokens(pending.totalTokens());
+            entity.setPromptVersion(pending.promptVersion());
+            entity.setLatencyMs(pending.latencyMs());
             entity.setEstimatedCost(estimateCost(
                     pending.model(), pending.inputTokens(), pending.outputTokens()));
             llmUsageRepository.save(entity);
@@ -216,6 +225,7 @@ public class LlmUsageService {
         }
     }
 
-    private record PendingUsage(String agent, String model, int inputTokens, int outputTokens, int totalTokens) {
+    private record PendingUsage(String agent, String model, int inputTokens, int outputTokens,
+                                int totalTokens, String promptVersion, long latencyMs) {
     }
 }

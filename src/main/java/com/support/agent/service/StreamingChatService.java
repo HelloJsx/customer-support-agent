@@ -6,6 +6,7 @@ import com.support.agent.agent.ChatStreamListener;
 import com.support.agent.common.async.AsyncContextPropagation;
 import com.support.agent.common.exception.BusinessException;
 import com.support.agent.common.exception.ErrorCode;
+import com.support.agent.common.observability.TraceSpans;
 import com.support.agent.config.AgentProperties;
 import com.support.agent.model.dto.chat.ChatRequest;
 import com.support.agent.model.dto.chat.ChatResponse;
@@ -31,13 +32,14 @@ public class StreamingChatService {
     private final AgentOrchestrator orchestrator;
     private final ObjectMapper objectMapper;
     private final AgentProperties agentProperties;
+    private final TraceSpans traceSpans;
     private final ExecutorService executor = AsyncContextPropagation.newVirtualThreadExecutor();
 
     public SseEmitter stream(ChatRequest request) {
         SseEmitter emitter = new SseEmitter(agentProperties.getSseTimeout().toMillis());
         emitter.onTimeout(emitter::complete);
         emitter.onError(error -> log.debug("SSE connection error: {}", error.getMessage()));
-        executor.submit(() -> {
+        executor.submit(traceSpans.wrapContext(() -> {
             try {
                 orchestrator.chatStreaming(request, new ChatStreamListener() {
                     @Override
@@ -74,7 +76,7 @@ public class StreamingChatService {
                 sendError(emitter, ErrorCode.INTERNAL_ERROR.code(), ErrorCode.INTERNAL_ERROR.defaultMessage());
                 emitter.complete();
             }
-        });
+        }));
         return emitter;
     }
 

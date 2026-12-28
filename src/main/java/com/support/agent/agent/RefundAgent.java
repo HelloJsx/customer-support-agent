@@ -14,8 +14,11 @@ import com.support.agent.model.enums.AgentType;
 import com.support.agent.model.enums.RefundStatus;
 import com.support.agent.service.RefundService;
 import com.support.agent.tool.RefundTool;
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Optional;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
@@ -27,6 +30,11 @@ import org.springframework.util.StringUtils;
 @Component
 @RequiredArgsConstructor
 public class RefundAgent implements SupportAgent {
+
+    private static final Pattern PARTIAL_AMOUNT_PATTERN = Pattern.compile(
+            "部分[^0-9]{0,6}(\\d+(?:\\.\\d{1,2})?)\\s*(?:元|块)");
+    private static final Pattern REFUND_AMOUNT_PATTERN = Pattern.compile(
+            "(?:退款|退)[^0-9]{0,6}(\\d+(?:\\.\\d{1,2})?)\\s*(?:元|块)");
 
     private final RefundService refundService;
     private final RefundTool refundTool;
@@ -125,13 +133,22 @@ public class RefundAgent implements SupportAgent {
 
         RefundDraftView draft;
         long draftStarted = System.currentTimeMillis();
+        BigDecimal partialAmount = extractPartialAmount(context.getUserMessage());
         try {
-            draft = refundService.createDraft(
-                    number,
-                    context.getCustomerNo(),
-                    "用户申请退款：" + context.getUserMessage(),
-                    context.getTicketId(),
-                    context.getConversationId());
+            draft = partialAmount == null
+                    ? refundService.createDraft(
+                            number,
+                            context.getCustomerNo(),
+                            "用户申请退款：" + context.getUserMessage(),
+                            context.getTicketId(),
+                            context.getConversationId())
+                    : refundService.createDraft(
+                            number,
+                            context.getCustomerNo(),
+                            "用户申请部分退款：" + context.getUserMessage(),
+                            context.getTicketId(),
+                            context.getConversationId(),
+                            partialAmount);
         } catch (BusinessException ex) {
             captureTool(context, "draftRefund", number, ex.getMessage(),
                     System.currentTimeMillis() - draftStarted);
@@ -196,6 +213,28 @@ public class RefundAgent implements SupportAgent {
             return prompt;
         }
         return prompt + "\n\n会话最近订单号：" + context.getLastOrderNo();
+    }
+
+    /**
+     * Extracts an explicit partial refund amount (for example "部分退款 100 元"). Returns null
+     * for regular full-refund requests so the service uses the remaining refundable amount.
+     */
+    private BigDecimal extractPartialAmount(String message) {
+        if (!StringUtils.hasText(message) || !message.contains("部分")) {
+            return null;
+        }
+        Matcher matcher = PARTIAL_AMOUNT_PATTERN.matcher(message);
+        if (!matcher.find()) {
+            matcher = REFUND_AMOUNT_PATTERN.matcher(message);
+            if (!matcher.find()) {
+                return null;
+            }
+        }
+        try {
+            return new BigDecimal(matcher.group(1));
+        } catch (NumberFormatException ex) {
+            return null;
+        }
     }
 
     private boolean isBusinessRejection(BusinessException ex) {

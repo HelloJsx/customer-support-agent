@@ -66,6 +66,8 @@ class P05TransactionAndUsageTest {
         List<LlmUsage> rows = llmUsageRepository.findByConversationIdOrderByCreatedAtAsc(conversationId);
         assertThat(rows).hasSize(1);
         assertThat(rows.stream().mapToInt(LlmUsage::getTotalTokens).sum()).isEqualTo(30);
+        assertThat(rows.get(0).getPromptVersion()).startsWith("sha256:");
+        assertThat(rows.get(0).getLatencyMs()).isNotNegative();
     }
 
     @Test

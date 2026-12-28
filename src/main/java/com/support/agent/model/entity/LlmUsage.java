@@ -28,6 +28,14 @@ public class LlmUsage extends BaseEntity {
     @Column(name = "model", length = 128)
     private String model;
 
+    /** Content hash of the prompt templates active when the call was made. */
+    @Column(name = "prompt_version", length = 64)
+    private String promptVersion;
+
+    /** End-to-end model call latency in milliseconds. */
+    @Column(name = "latency_ms", nullable = false)
+    private long latencyMs;
+
     @Column(name = "input_tokens", nullable = false)
     private int inputTokens;
 

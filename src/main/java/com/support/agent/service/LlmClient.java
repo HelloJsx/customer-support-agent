@@ -1,6 +1,8 @@
 package com.support.agent.service;
 
+import com.support.agent.common.observability.TraceSpans;
 import com.support.agent.config.AiProperties;
+import com.support.agent.config.PromptLoader;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.SystemMessage;
@@ -10,8 +12,11 @@ import dev.langchain4j.model.chat.StreamingChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.chat.response.StreamingChatResponseHandler;
+import dev.langchain4j.model.output.TokenUsage;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -27,7 +32,8 @@ import org.springframework.util.StringUtils;
 
 /**
  * Thin wrapper around LangChain4j that degrades gracefully when no model is configured or the
- * provider is temporarily unavailable.
+ * provider is temporarily unavailable. Every model call is wrapped in a Micrometer tracing span
+ * and its latency, prompt version and token usage are attributed to the current request.
  */
 @Service
 @RequiredArgsConstructor
@@ -41,6 +47,8 @@ public class LlmClient {
     private final ObjectProvider<StreamingChatModel> streamingChatModelProvider;
     private final LlmUsageService llmUsageService;
     private final AiProperties aiProperties;
+    private final PromptLoader promptLoader;
+    private final TraceSpans traceSpans;
 
     public boolean available() {
         return chatModelProvider.getIfAvailable() != null;
@@ -73,18 +81,30 @@ public class LlmClient {
             return Optional.empty();
         }
 
-        try {
-            ChatResponse response = chatModel.chat(payload);
-            AiMessage aiMessage = response.aiMessage();
-            if (aiMessage == null || !StringUtils.hasText(aiMessage.text())) {
+        String promptVersion = promptVersion();
+        Map<String, String> tags = llmTags(agent);
+        tags.put("llm.prompt.version", promptVersion);
+        return traceSpans.observe("llm.complete", tags, () -> {
+            long startedNanos = System.nanoTime();
+            try {
+                ChatResponse response = chatModel.chat(payload);
+                long latencyMs = elapsedMillis(startedNanos);
+                AiMessage aiMessage = response == null ? null : response.aiMessage();
+                if (aiMessage == null || !StringUtils.hasText(aiMessage.text())) {
+                    traceSpans.tagCurrent("llm.status", "empty");
+                    return Optional.empty();
+                }
+                String model = response.modelName();
+                recordUsage(agent, model, response.tokenUsage(), promptVersion, latencyMs);
+                traceSpans.tagCurrent("llm.model", model == null ? aiProperties.getChatModel() : model);
+                traceSpans.tagCurrent("llm.status", "ok");
+                return Optional.of(aiMessage.text().trim());
+            } catch (Exception ex) {
+                traceSpans.tagCurrent("llm.status", "error");
+                log.warn("LLM call failed, falling back to deterministic answer: {}", ex.getMessage());
                 return Optional.empty();
             }
-            llmUsageService.record(agent, modelName(response), response.tokenUsage());
-            return Optional.of(aiMessage.text().trim());
-        } catch (Exception ex) {
-            log.warn("LLM call failed, falling back to deterministic answer: {}", ex.getMessage());
-            return Optional.empty();
-        }
+        });
     }
 
     public Optional<String> completeStreaming(String agent, String systemPrompt, List<ChatMessage> messages,
@@ -104,11 +124,23 @@ public class LlmClient {
             return Optional.empty();
         }
 
+        String promptVersion = promptVersion();
+        Map<String, String> tags = llmTags(agent);
+        tags.put("llm.prompt.version", promptVersion);
+        tags.put("llm.streaming", "true");
+        return traceSpans.observe("llm.stream", tags, () -> doCompleteStreaming(
+                streamingChatModel, agent, payload, onToken, streamDeadlineNanos, promptVersion));
+    }
+
+    private Optional<String> doCompleteStreaming(StreamingChatModel streamingChatModel, String agent,
+                                                 List<ChatMessage> payload, Consumer<String> onToken,
+                                                 Long streamDeadlineNanos, String promptVersion) {
         StringBuilder answer = new StringBuilder();
         AtomicReference<ChatResponse> finalResponse = new AtomicReference<>();
         AtomicReference<Throwable> failure = new AtomicReference<>();
         AtomicBoolean stopped = new AtomicBoolean(false);
         CountDownLatch latch = new CountDownLatch(1);
+        long startedNanos = System.nanoTime();
 
         try {
             ChatRequest request = ChatRequest.builder().messages(payload).build();
@@ -144,24 +176,32 @@ public class LlmClient {
                 long remaining = TimeUnit.NANOSECONDS.toMillis(streamDeadlineNanos - System.nanoTime());
                 if (remaining <= 0) {
                     stopped.set(true);
+                    traceSpans.tagCurrent("llm.status", "deadline_exceeded");
                     log.warn("Streaming LLM call skipped: pipeline deadline exceeded");
                     return partialOrEmpty(answer, onToken);
                 }
                 timeoutMillis = Math.min(timeoutMillis, remaining);
             }
+            long latencyBudgetMillis = timeoutMillis;
             if (!latch.await(timeoutMillis, TimeUnit.MILLISECONDS)) {
                 stopped.set(true);
-                log.warn("Streaming LLM call timed out after {}ms", timeoutMillis);
+                traceSpans.tagCurrent("llm.status", "timeout");
+                log.warn("Streaming LLM call timed out after {}ms", latencyBudgetMillis);
                 return partialOrEmpty(answer, onToken);
             }
             if (failure.get() != null) {
+                traceSpans.tagCurrent("llm.status", "error");
                 log.warn("Streaming LLM call failed: {}", failure.get().getMessage());
                 return partialOrEmpty(answer, onToken);
             }
             ChatResponse response = finalResponse.get();
+            long latencyMs = elapsedMillis(startedNanos);
             if (response != null) {
-                llmUsageService.record(agent, modelName(response), response.tokenUsage());
+                recordUsage(agent, response.modelName(), response.tokenUsage(), promptVersion, latencyMs);
+                traceSpans.tagCurrent("llm.model", response.modelName() == null
+                        ? aiProperties.getChatModel() : response.modelName());
             }
+            traceSpans.tagCurrent("llm.status", "ok");
             String text = answer.toString().trim();
             if (!StringUtils.hasText(text) && response != null && response.aiMessage() != null
                     && StringUtils.hasText(response.aiMessage().text())) {
@@ -170,8 +210,10 @@ public class LlmClient {
             return StringUtils.hasText(text) ? Optional.of(text) : Optional.empty();
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
+            traceSpans.tagCurrent("llm.status", "interrupted");
             return Optional.empty();
         } catch (Exception ex) {
+            traceSpans.tagCurrent("llm.status", "error");
             log.warn("Streaming LLM call failed: {}", ex.getMessage());
             stopped.set(true);
             return partialOrEmpty(answer, onToken);
@@ -211,7 +253,34 @@ public class LlmClient {
         return payload;
     }
 
-    private String modelName(ChatResponse response) {
-        return StringUtils.hasText(response.modelName()) ? response.modelName() : aiProperties.getChatModel();
+    private void recordUsage(String agent, String responseModel, TokenUsage tokenUsage,
+                             String promptVersion, long latencyMs) {
+        String model = StringUtils.hasText(responseModel) ? responseModel : aiProperties.getChatModel();
+        llmUsageService.record(agent, model, tokenUsage, promptVersion, latencyMs);
+        if (tokenUsage != null) {
+            traceSpans.tagCurrent("llm.input_tokens",
+                    tokenUsage.inputTokenCount() == null ? 0 : tokenUsage.inputTokenCount());
+            traceSpans.tagCurrent("llm.output_tokens",
+                    tokenUsage.outputTokenCount() == null ? 0 : tokenUsage.outputTokenCount());
+        }
+    }
+
+    private Map<String, String> llmTags(String agent) {
+        Map<String, String> tags = new LinkedHashMap<>();
+        tags.put("llm.agent", agent == null ? "UNKNOWN" : agent);
+        tags.put("llm.model", aiProperties.getChatModel());
+        return tags;
+    }
+
+    private String promptVersion() {
+        try {
+            return promptLoader.version();
+        } catch (RuntimeException ex) {
+            return null;
+        }
+    }
+
+    private long elapsedMillis(long startedNanos) {
+        return Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos));
     }
 }

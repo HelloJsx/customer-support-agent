@@ -4,6 +4,7 @@ import com.support.agent.agent.ParallelAgentDispatcher.AgentRun;
 import com.support.agent.agent.ParallelAgentDispatcher.DispatchOutcome;
 import com.support.agent.agent.loop.ToolInvocationCollector;
 import com.support.agent.agent.loop.ToolInvocationCollector.ToolInvocation;
+import com.support.agent.common.observability.TraceSpans;
 import com.support.agent.config.AgentProperties;
 import com.support.agent.common.util.OrderNumbers;
 import com.support.agent.model.dto.chat.AgentStepView;
@@ -76,6 +77,7 @@ public class AgentOrchestrator {
     private final LlmUsageService llmUsageService;
     private final ConversationContextStore conversationContextStore;
     private final PlatformTransactionManager transactionManager;
+    private final TraceSpans traceSpans;
 
     /**
      * Non-streaming variant: preparation and persistence run in short transactions while the
@@ -99,7 +101,7 @@ public class AgentOrchestrator {
                 return prepared.humanResponse();
             }
             long agentStarted = System.currentTimeMillis();
-            DispatchOutcome outcome = dispatch(prepared.routing(), prepared.context());
+            DispatchOutcome outcome = dispatchWithSpan(prepared);
             long agentLatency = System.currentTimeMillis() - agentStarted;
             Persisted persisted = tx.execute(status -> persistResponse(prepared, outcome, agentLatency));
             if (persisted == null) {
@@ -154,7 +156,7 @@ public class AgentOrchestrator {
                 listener.onProgress(progressFor(prepared.routing().intent()));
             }
             long agentStarted = System.currentTimeMillis();
-            DispatchOutcome outcome = dispatch(prepared.routing(), prepared.context());
+            DispatchOutcome outcome = dispatchWithSpan(prepared);
             long agentLatency = System.currentTimeMillis() - agentStarted;
             if (!directStreaming && agentProperties.isReviewerEnabled()) {
                 listener.onProgress("正在安全审查回复内容");
@@ -182,6 +184,15 @@ public class AgentOrchestrator {
             flushUsage(usageTicketId, usageConversationId);
             llmUsageService.clear();
         }
+    }
+
+    private DispatchOutcome dispatchWithSpan(Prepared prepared) {
+        Map<String, String> tags = new LinkedHashMap<>();
+        tags.put("agent.intent", prepared.routing().intent().name());
+        tags.put("agent.parallel_intents", String.valueOf(prepared.routing().parallelIntents()));
+        tags.put("agent.conversation_id", prepared.conversationId());
+        return traceSpans.observe("agent.dispatch", tags,
+                () -> dispatch(prepared.routing(), prepared.context()));
     }
 
     private void flushUsage(UUID ticketId, String conversationId) {

@@ -87,6 +87,9 @@ app:
       max-retries: ${REFUND_OUTBOX_MAX_RETRIES:5}
       retry-backoff: ${REFUND_OUTBOX_RETRY_BACKOFF:30s}
       batch-size: 20
+  logistics:
+    # Bundled deterministic provider; plug in a real carrier adapter via this selector.
+    provider: ${LOGISTICS_PROVIDER:local}
   security:
     enabled: ${SECURITY_ENABLED:true}
   evaluation:
@@ -102,6 +105,15 @@ management:
   endpoint:
     health:
       show-details: when_authorized
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLING_PROBABILITY:1.0}
+  otlp:
+    tracing:
+      # Spans are always recorded in-process; set OTEL_TRACING_EXPORT_ENABLED=true and
+      # OTEL_EXPORTER_OTLP_TRACES_ENDPOINT (or MANAGEMENT_OTLP_TRACING_ENDPOINT) to export them.
+      export:
+        enabled: ${OTEL_TRACING_EXPORT_ENABLED:false}
 
 springdoc:
   swagger-ui:

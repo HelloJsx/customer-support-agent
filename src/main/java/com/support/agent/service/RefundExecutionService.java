@@ -63,6 +63,13 @@ public class RefundExecutionService {
         }
         CustomerOrder order = orderRepository.findByOrderNo(refund.getOrderNo())
                 .orElseThrow(() -> BusinessException.notFound("未查询到订单: " + refund.getOrderNo()));
+        if (refund.getAmount() == null || refund.getAmount().compareTo(java.math.BigDecimal.ZERO) <= 0
+                || refund.getAmount().compareTo(order.getTotalAmount()) > 0) {
+            throw BusinessException.invalidState("退款金额超出订单可退范围，拒绝执行: " + refundNo);
+        }
+        if (!order.getCustomerNo().equals(refund.getCustomerNo())) {
+            throw BusinessException.invalidState("退款申请与订单归属不一致，拒绝执行: " + refundNo);
+        }
         String currency = StringUtils.hasText(order.getCurrency()) ? order.getCurrency() : "CNY";
         return Optional.of(new RefundGatewayRequest(
                 refund.getRefundNo(),
@@ -85,10 +92,14 @@ public class RefundExecutionService {
         refund.setExternalRefundNo(result.externalRefundNo());
         refund.setExecutedAt(Instant.now());
         refund.setFailureReason(null);
-        refundRepository.save(refund);
+        refundRepository.saveAndFlush(refund);
 
         orderRepository.findByOrderNo(refund.getOrderNo()).ifPresent(order -> {
-            order.setStatus(OrderStatus.REFUNDED);
+            java.math.BigDecimal executedTotal = refundRepository.sumAmountByOrderNoAndStatus(
+                    refund.getOrderNo(), RefundStatus.EXECUTED);
+            boolean fullyRefunded = executedTotal != null
+                    && executedTotal.compareTo(order.getTotalAmount()) >= 0;
+            order.setStatus(fullyRefunded ? OrderStatus.REFUNDED : OrderStatus.PARTIALLY_REFUNDED);
             orderRepository.save(order);
         });
 
