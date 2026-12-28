@@ -23,7 +23,7 @@ import org.springframework.util.StringUtils;
  */
 @Configuration
 @EnableConfigurationProperties({AiProperties.class, RagProperties.class, MemoryProperties.class,
-        AgentProperties.class, RefundProperties.class, SecurityProperties.class})
+        AgentProperties.class, RefundProperties.class, SecurityProperties.class, EvaluationProperties.class})
 public class AiConfig {
 
     @Bean

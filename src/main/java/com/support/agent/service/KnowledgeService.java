@@ -17,10 +17,14 @@ import dev.langchain4j.store.embedding.EmbeddingStore;
 import dev.langchain4j.store.embedding.filter.MetadataFilterBuilder;
 import jakarta.annotation.PostConstruct;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -32,6 +36,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -176,6 +181,34 @@ public class KnowledgeService {
     public boolean isVectorSearchAvailable() {
         return embeddingModelProvider.getIfAvailable() != null
                 && embeddingStoreProvider.getIfAvailable() != null;
+    }
+
+    /** Stable content hash of the published knowledge snapshot and active vector batch. */
+    public String version() {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            for (KnowledgeSource source : index.get().documents()) {
+                digest.update(source.docKey().getBytes(StandardCharsets.UTF_8));
+                digest.update((byte) 0);
+                digest.update(Integer.toString(source.version()).getBytes(StandardCharsets.UTF_8));
+                digest.update((byte) 0);
+                digest.update(source.contentMd().getBytes(StandardCharsets.UTF_8));
+                digest.update((byte) 0);
+            }
+            String batch = activeBatch;
+            if (StringUtils.hasText(batch)) {
+                digest.update(batch.getBytes(StandardCharsets.UTF_8));
+            }
+            return "sha256:" + HexFormat.of().formatHex(digest.digest()).substring(0, 16);
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 unavailable", ex);
+        }
+    }
+
+    public Set<String> publishedSources() {
+        return index.get().documents().stream()
+                .map(KnowledgeSource::docKey)
+                .collect(Collectors.toUnmodifiableSet());
     }
 
     public ReindexResult reindex() {

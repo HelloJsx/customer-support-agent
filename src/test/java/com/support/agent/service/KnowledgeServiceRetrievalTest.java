@@ -292,6 +292,22 @@ class KnowledgeServiceRetrievalTest {
         assertThat(requestCaptor.getValue().filter()).isNotNull();
     }
 
+    @Test
+    void knowledgeVersionIsStableAndChangesAfterPublishedDocumentsChange() throws Exception {
+        KnowledgeService service = newService(new RagProperties(), null, null);
+        String initial = service.version();
+
+        assertThat(initial).startsWith("sha256:");
+        assertThat(service.publishedSources())
+                .contains("faq.md", "refund-policy.md", "shipping-policy.md", "warranty.md");
+
+        service.refreshDocuments(List.of(new KnowledgeService.KnowledgeSource(
+                "custom.md", "自定义政策", "# 自定义政策\n\n## 专属条款\n\n麒麟量子专属条款编号 QX-8899。", 2)));
+
+        assertThat(service.version()).isNotEqualTo(initial).startsWith("sha256:");
+        assertThat(service.publishedSources()).containsExactly("custom.md");
+    }
+
     private KnowledgeService newService(RagProperties properties, EmbeddingModel embeddingModel,
                                         EmbeddingStore<TextSegment> embeddingStore) throws Exception {
         return newService(properties, embeddingModel, embeddingStore, mock(KnowledgeIndexStateRepository.class));

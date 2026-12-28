@@ -78,7 +78,7 @@ SSE 流式一致性策略：
 - 非流式 `chat()` 与流式 `chatStreaming()` 采用同一短事务结构：会话准备/人工接管检查在短事务内，意图分类 LLM 调用、专家 Agent 调度与工具循环均在事务外，最后用短事务持久化回复、状态与 trace，避免 LLM 调用长时间占用数据库连接。
 - `LlmUsageService.flush()` 使用 `REQUIRES_NEW` 独立事务，并在 `chat()` / `chatStreaming()` 的 `finally` 中兜底调用，业务事务回滚或中途异常也不会丢失已消耗 token 与成本记录。
 - 用量汇总改为数据库 `GROUP BY agent/model` 聚合查询并按时间范围过滤；`app.ai.model-prices.<model>.input-cost-per-million-tokens` / `output-cost-per-million-tokens` 支持按模型覆盖单价，未配置时回退全局默认单价。
-- 评估 `EvaluationService.run()` 取消 25 条大事务回滚方案，每条 case 独立事务运行；结束后按 `eval-` 会话前缀清理工单/消息/审批/退款/trace/用量数据、恢复预置订单快照并主动清理会话记忆。
+- 评估 `EvaluationService.run()` 按可配置 JSONL 数据集（默认 `classpath:evaluation/cases.jsonl`）逐条运行，每条 case 独立会话；支持单轮与 `followUpMessages` 多轮承接、期望意图/工具/审批/关键事实/引用来源/澄清拒答/末轮订单槽位等断言。每条 case 结束后按对应会话清理工单、消息、审批、退款、trace、用量与会话记忆/槽位，全部结束后恢复预置订单快照，不再依赖大事务回滚。报告在原有意图/工具/审批/通过率之外新增 `answerFactAccuracy`、`citationHitRate`、`citationFaithfulnessRate`、`unauthorizedCommitmentInterceptionRate`、`clarificationRefusalAccuracy`、`multiTurnAccuracy`，以及可选 `llmJudgeEnabled` / `llmJudgePassRate`；`metadata` 记录运行模式、模型名、Prompt 内容哈希、知识库版本哈希、数据集路径/条数和向量检索是否启用。确定性模式始终不调用 LLM-as-judge；开启 `EVALUATION_LLM_JUDGE=true` 时由 `EvaluationJudge` 评分。`ScriptedLlmEvaluationTest` 用脚本化 Chat/Embedding 模型在默认测试中覆盖 LLM 路由、工具循环、Reviewer 改写、向量检索与裁判；真实 LLM 评测置于 `ai-evaluation` profile 与 JUnit `ai-evaluation` 标签（默认 surefire 排除，`-Pai-evaluation` 手动触发）。
 
 ## 3. 人工审批状态机
 
@@ -201,6 +201,8 @@ stateDiagram-v2
 | `REFUND_OUTBOX_ENABLED` | `true` | 是否启动退款 Outbox 后台轮询；测试可关闭后手动触发处理 |
 | `REFUND_OUTBOX_MAX_RETRIES` / `REFUND_OUTBOX_RETRY_BACKOFF` | `5` / `30s` | 退款执行失败重试上限与退避基数 |
 | `AI_INPUT_COST_PER_MILLION` / `AI_OUTPUT_COST_PER_MILLION` | `0` | 全局默认单价；`app.ai.model-prices.<model>.*` 可按模型覆盖并回退全局值 |
+| `EVALUATION_DATASET` | `classpath:evaluation/cases.jsonl` | 评估数据集资源路径；数据集可自由扩充，验收测试按文件动态校验规模 |
+| `EVALUATION_LLM_JUDGE` | `false` | 开启 AI 时是否启用 LLM-as-judge；`ai-evaluation` profile 默认 `true` |
 
 ## 6. 安全边界
 

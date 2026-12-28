@@ -1,0 +1,8 @@
+app:
+  ai:
+    enabled: ${AI_ENABLED:true}
+  agent:
+    tool-loop-enabled: ${AGENT_TOOL_LOOP_ENABLED:true}
+  evaluation:
+    llm-judge-enabled: ${EVALUATION_LLM_JUDGE:true}
+    dataset: ${EVALUATION_DATASET:classpath:evaluation/cases.jsonl}

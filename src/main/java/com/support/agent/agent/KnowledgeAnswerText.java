@@ -2,7 +2,7 @@ package com.support.agent.agent;
 
 import java.util.regex.Pattern;
 
-final class KnowledgeAnswerText {
+public final class KnowledgeAnswerText {
 
     private static final Pattern NO_KNOWLEDGE_PATTERN = Pattern.compile(
             "(?:暂无|没有|未找到|未检索到)[^。！？\\n]{0,15}(?:相关.{0,3}(?:资料|说明|信息)|资料|说明)"
@@ -12,7 +12,7 @@ final class KnowledgeAnswerText {
     private KnowledgeAnswerText() {
     }
 
-    static boolean claimsNoKnowledge(String content) {
+    public static boolean claimsNoKnowledge(String content) {
         return content != null && NO_KNOWLEDGE_PATTERN.matcher(content).find();
     }
 }

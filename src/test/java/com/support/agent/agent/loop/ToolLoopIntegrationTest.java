@@ -47,6 +47,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE,
         properties = {"app.agent.tool-loop-enabled=true", "app.agent.max-tool-rounds=4",
                 "app.agent.parallel-agents-enabled=false",
+                "app.refund.outbox.enabled=false",
                 "app.ai.input-cost-per-million-tokens=1.0",
                 "app.ai.output-cost-per-million-tokens=2.0"})
 @ActiveProfiles("local")

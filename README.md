@@ -72,9 +72,9 @@ src/main/resources
 ├── knowledge/      # FAQ、退款、配送、保修知识文档
 ├── prompts/        # Supervisor / Knowledge / Order / Refund / Reviewer 提示词
 ├── static/admin/   # 客服工作台（查看工单、人工接管、人工回复）
-└── evaluation/     # 25 条固定评估用例
+└── evaluation/     # 28 条固定评估用例（含多轮、事实/引用/拒答期望）
 
-src/test/java         # 路由单测、退款审批集成测试、评估回归测试
+src/test/java         # 路由单测、退款审批集成测试、评估与脚本化 LLM 评测回归测试
 docs/                 # 架构说明、决策轨迹示例
 ```
 
@@ -248,9 +248,15 @@ curl -s -X POST http://localhost:8080/api/v1/evaluation/run \
   -H 'X-API-Key: demo-admin-key'
 ```
 
-返回意图准确率、工具调用率、审批护栏通过率、整体通过率与逐条明细。
+返回意图准确率、工具调用率、审批护栏通过率、回答关键事实准确率、引用命中率、引用忠实度、未授权承诺拦截率、澄清/拒答/转人工准确率、多轮槽位继承准确率、整体通过率与逐条明细；`metadata` 包含运行模式（`deterministic` / `llm`）、模型名、Prompt 版本、知识库版本、数据集路径/条数与向量检索是否启用。
 
-> 评估在单个事务内执行，结束后整体回滚，因此可重复运行且不会污染演示数据（订单状态会在评估事务内临时重置）。
+评估数据集默认 `classpath:evaluation/cases.jsonl`（当前 28 条，含 3 条多轮槽位承接用例），可用 `EVALUATION_DATASET` 覆盖，不再硬编码 25 条。每条用例使用独立会话，支持 `followUpMessages`、`expectedTurnIntents`、`expectedAnswerContains/NotContains`、`expectedCitationSources`、`expectCitations`、`expectClarification`、`expectRefusal`、`expectedLastOrderNo`、`category` 等断言字段。每条 case 运行后立即清理 `eval-` 前缀会话数据（工单/消息/审批/退款/trace/用量）并清理会话记忆与槽位，结束后恢复预置订单快照，不会污染演示数据。
+
+确定性模式默认不启用 LLM-as-judge；开启 AI 后可设置 `EVALUATION_LLM_JUDGE=true` 启用 LLM 裁判。独立 `ai-evaluation` profile（`application-ai-evaluation.yml`，默认开启 AI、工具循环与裁判）用于真实 LLM 离线评测，可用测试标签手动运行，不影响默认 `mvn test`：
+
+```bash
+AI_API_KEY=sk-... AGENT_TOOL_LOOP_ENABLED=true mvn -Pai-evaluation -Dtest=AiEvaluationManualTest test
+```
 
 ### 5.6 流式输出（SSE）
 
@@ -354,7 +360,8 @@ mvn test
 
 1. `RuleBasedRouterTest` / `HybridIntentClassifierTest`：路由规则与 LLM JSON 解析单测（退款政策类问题、混合意图、LLM 异常/非法输出回退、敏感意图不并行、高置信规则直通、槽位摘要与历史输入）以及会话槽位存储测试（`InMemoryConversationContextStoreTest` / `RedisConversationContextStoreTest`）。
 2. `RefundApprovalFlowTest`：对话 → 退款草稿 → 审批通过 → 退款/订单/工单状态联动。
-3. `EvaluationAcceptanceTest`：25 条固定用例回归，断言意图准确率 ≥ 90%、审批护栏 100% 通过。
+3. `EvaluationAcceptanceTest`：固定评估集（由 `cases.jsonl` 动态校验，不再写死 25 条）回归，断言意图准确率 ≥ 90%、工具调用率 ≥ 90%、审批护栏 100%、关键事实/引用命中率 ≥ 90%、引用忠实度与未授权承诺拦截率 100%、澄清拒答与多轮槽位继承准确率 ≥ 90%，并验证逐条清理与会话记忆/槽位清理。
+4. `ScriptedLlmEvaluationTest`：使用脚本化 `ChatModel` + `EmbeddingModel`（无需外部 Key）验证评估器在 LLM 模式下真实度量 Supervisor LLM 路由、工具循环、Reviewer 改写、向量检索、多轮槽位继承与 LLM-as-judge，并断言 Prompt/模型/知识库版本与评估数据清理。真实 LLM 手动评测 `AiEvaluationManualTest` 使用 `@Tag("ai-evaluation")` 隔离，默认不进入 `mvn test`。
 4. `SecurityIntegrationTest`：401/403 统一响应、API Key / Bearer / 服务密钥认证、角色授权、客户数据隔离与用量接口权限。
 5. `AdminTakeoverIntegrationTest`：人工接管、人工回复、AI 暂停/交还、管理员强制释放、接管超时懒释放/定时释放、终态工单拒绝接管与工作台页面访问。
 6. `StreamingChatIntegrationTest`：SSE `meta`/`token`/`done` 事件、流式内容与最终答案一致、流式接口认证与客户隔离。
@@ -368,11 +375,12 @@ mvn test
 14. `ApprovalAndTicketStateTest`：重复/并发审批幂等、未知审批动作 fail-closed、工单状态机校验与 `status_change` 轨迹。
 15. `MultiTurnConversationTest`：多轮槽位继承（退了吧/不想要了/那物流呢）、待补单号澄清承接、人工审批问句不误升级、UNKNOWN 澄清追问与重复意图复用同一工单。
 16. `AsyncContextPropagationTest`：虚拟线程 Runnable/Callable 的 MDC `traceId` 与 `SecurityContext` 传播，以及调用线程上下文保持不变。
-17. `KnowledgeChunkerTest` / `KnowledgeServiceRetrievalTest` / `KnowledgeAgentCitationTest`：标题感知分块与 `headingPath`/`chunkIndex` 元数据、同文档多段召回与每文档上限、BM25 绝对阈值、向量 + 关键词 RRF 融合与失败降级、引用编号绑定/越界剔除/无资料清空引用、发布即时刷新索引、向量批次原子切换/失败保留旧索引与配置错误提示。
+17. `KnowledgeChunkerTest` / `KnowledgeServiceRetrievalTest` / `KnowledgeAgentCitationTest`：标题感知分块与 `headingPath`/`chunkIndex` 元数据、同文档多段召回与每文档上限、BM25 绝对阈值、向量 + 关键词 RRF 融合与失败降级、引用编号绑定/越界剔除/无资料清空引用、知识库版本哈希、发布即时刷新索引、向量批次原子切换/失败保留旧索引与配置错误提示。
 18. `KnowledgeAdminIntegrationTest`：classpath 种子入库、草稿新增/编辑/发布/下架与在线检索即时生效、草稿检索预览、角色权限（ADMIN 写 / AGENT 读）与无 EmbeddingModel 时的友好 `reindex` 错误。
 19. `ConversationRealtimeIntegrationTest`：人工回复通过会话 SSE 实时推送 `HUMAN_AGENT` 消息、审批决议通过 SSE 推送 `SYSTEM` 消息，以及 `afterId`/`since`/`limit` 增量消息拉取。
 20. `CustomerSelfServiceIntegrationTest`：CUSTOMER 只能查询自身工单与审批（列表/详情/统计/忽略伪造 `customerNo`），跨客户访问返回 403，员工 `/my` 与匿名访问被拒绝。
 21. `TraceGovernanceIntegrationTest` / `DeterministicToolTraceIntegrationTest`：多轮 `turn_no`/`step_no` 连续有序与摘要截断；确定性工具调用记录真实耗时、`draft_answer` 耗时剔除工具执行时间。
+22. `PromptLoaderTest`：Prompt 内容版本哈希稳定
 
 ### 配置组合与降级路径
 
@@ -386,6 +394,8 @@ mvn test
 | `MEMORY_STORE` | `in-memory` | `docker` 使用 `redis`；Redis 不可用时记忆读写降级为空、会话槽位降级为实例内存，消息仍落库 |
 | `AGENT_TAKEOVER_TIMEOUT` | `30m` | 人工接管空闲超时自动交还 AI（`0` 禁用）；下一条客户消息会触发懒释放 |
 | `AGENT_TAKEOVER_CHECK_INTERVAL_MS` | `300000` | 接管超时定时巡检间隔 |
+| `EVALUATION_DATASET` | `classpath:evaluation/cases.jsonl` | 评估集 JSONL 路径，可扩充字段与用例无需修改断言常量 |
+| `EVALUATION_LLM_JUDGE` | `false` | 开启 AI 时是否用 LLM-as-judge 评分；`ai-evaluation` profile 默认开启 |
 
 Supervisor 返回非法 JSON、未知意图或空结果时自动回退 `RuleBasedRouter`；LLM 输出的 `parallelIntents` 仅保留 `ORDER` / `KNOWLEDGE` 且 `ESCALATION` / `UNKNOWN` 主意图不并行。规则兜底无法匹配时返回 `UNKNOWN`（不误判为 KNOWLEDGE/ESCALATION），由 Clarification Agent 追问澄清；`RuleBasedRouter` 只在“转人工/人工客服/人工服务/找人工”等短语出现时升级人工，“人工审批要多久”等咨询不会被误升级。
 
@@ -405,7 +415,7 @@ Supervisor 返回非法 JSON、未知意图或空结果时自动回退 `RuleBase
 - 工单分配、SLA、通知；管理后台前端体系化与多客服协同。
 - 前端聊天界面、Micrometer 指标与分布式链路追踪。
 - 向量索引增量更新与文档版本管理。
-- 评估集扩充到真实线上分布，并加入 LLM-as-judge 与人工抽检。
+- 评估集扩充到真实线上分布，并支持人工接管纠正答案等线上失败案例回流与人工抽检。
 
 ## 9. 设计说明
 

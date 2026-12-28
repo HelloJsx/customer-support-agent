@@ -87,6 +87,10 @@ app:
       batch-size: 20
   security:
     enabled: ${SECURITY_ENABLED:true}
+  evaluation:
+    dataset: ${EVALUATION_DATASET:classpath:evaluation/cases.jsonl}
+    customer-no: ${EVALUATION_CUSTOMER_NO:CUST-001}
+    llm-judge-enabled: ${EVALUATION_LLM_JUDGE:false}
 
 management:
   endpoints:

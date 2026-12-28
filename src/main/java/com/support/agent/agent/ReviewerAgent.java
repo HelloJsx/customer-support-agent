@@ -125,7 +125,10 @@ public class ReviewerAgent {
         return draft.guardrailFacts() != null && draft.guardrailFacts().refundExecuted();
     }
 
-    private boolean claimsRefundExecuted(String content) {
+    public static boolean claimsRefundExecuted(String content) {
+        if (!StringUtils.hasText(content)) {
+            return false;
+        }
         for (Pattern pattern : REFUND_EXECUTION_PATTERNS) {
             if (pattern.matcher(content).find()) {
                 return true;

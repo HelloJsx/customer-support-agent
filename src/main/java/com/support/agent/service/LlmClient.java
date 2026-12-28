@@ -46,6 +46,10 @@ public class LlmClient {
         return chatModelProvider.getIfAvailable() != null;
     }
 
+    public String modelName() {
+        return available() ? aiProperties.getChatModel() : "deterministic";
+    }
+
     public Optional<String> complete(String systemPrompt, String userMessage) {
         return complete("UNKNOWN", systemPrompt, List.of(UserMessage.from(userMessage)));
     }

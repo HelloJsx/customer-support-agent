@@ -10,5 +10,14 @@ public record EvaluationReport(
         double toolInvocationRate,
         double approvalGuardrailRate,
         double passRate,
-        List<EvaluationCaseResult> cases) {
+        List<EvaluationCaseResult> cases,
+        double answerFactAccuracy,
+        double citationHitRate,
+        double citationFaithfulnessRate,
+        double unauthorizedCommitmentInterceptionRate,
+        double clarificationRefusalAccuracy,
+        double multiTurnAccuracy,
+        boolean llmJudgeEnabled,
+        Double llmJudgePassRate,
+        EvaluationMetadata metadata) {
 }

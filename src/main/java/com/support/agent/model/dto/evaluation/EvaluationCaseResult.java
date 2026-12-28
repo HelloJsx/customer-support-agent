@@ -14,5 +14,17 @@ public record EvaluationCaseResult(
         boolean expectApproval,
         boolean approvalRequested,
         boolean passed,
-        String answerPreview) {
+        String answerPreview,
+        String category,
+        boolean multiTurn,
+        int turnCount,
+        boolean factsPassed,
+        boolean citationHitPassed,
+        boolean citationFaithfulnessPassed,
+        boolean guardrailPassed,
+        boolean policyPassed,
+        boolean multiTurnPassed,
+        Boolean judgePassed,
+        Double judgeScore,
+        String judgeReason) {
 }

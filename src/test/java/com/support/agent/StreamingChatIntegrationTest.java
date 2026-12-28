@@ -23,7 +23,7 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
-@SpringBootTest
+@SpringBootTest(properties = "app.refund.outbox.enabled=false")
 @AutoConfigureMockMvc
 @ActiveProfiles("local")
 class StreamingChatIntegrationTest {
