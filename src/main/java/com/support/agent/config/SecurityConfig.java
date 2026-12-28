@@ -62,6 +62,16 @@ public class SecurityConfig {
                         // Knowledge search requires authentication; reindex is an internal/admin operation.
                         .requestMatchers(HttpMethod.POST, "/api/v1/knowledge/reindex")
                         .hasAnyRole("ADMIN", "SERVICE")
+                        // Knowledge document operations: staff can read/preview, only ADMIN can mutate.
+                        .requestMatchers(HttpMethod.GET, "/api/v1/knowledge/documents",
+                                "/api/v1/knowledge/documents/**")
+                        .hasAnyRole("AGENT", "ADMIN", "SERVICE")
+                        .requestMatchers(HttpMethod.POST, "/api/v1/knowledge/documents/*/preview")
+                        .hasAnyRole("AGENT", "ADMIN", "SERVICE")
+                        .requestMatchers(HttpMethod.POST, "/api/v1/knowledge/documents/**")
+                        .hasRole("ADMIN")
+                        .requestMatchers(HttpMethod.PUT, "/api/v1/knowledge/documents/**")
+                        .hasRole("ADMIN")
                         .requestMatchers(HttpMethod.POST, "/api/v1/knowledge/search").authenticated()
                         .requestMatchers(HttpMethod.POST, "/api/v1/evaluation/run")
                         .hasAnyRole("ADMIN", "SERVICE")

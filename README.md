@@ -214,7 +214,32 @@ curl -s -X POST http://localhost:8080/api/v1/knowledge/search \
   -d '{"query":"退款多久到账？","topK":3}'
 ```
 
-检索按 Markdown 标题层级切 chunk（引用携带 `headingPath` / `chunkIndex`）；关键词检索使用 BM25 + IDF、停用词过滤与绝对最低分阈值；`AI_ENABLED=true` 且启用向量库时同时运行向量召回与 BM25，并用 RRF 融合去重；每篇文档最多返回 `app.rag.max-chunks-per-document` 段。知识回答只保留正文 `[n]` 实际引用的 citation，越界编号会被剔除；模型回答“知识库暂无相关说明”时引用清空。
+检索按 Markdown 标题层级切 chunk（引用携带 `headingPath` / `chunkIndex`）；关键词检索使用 BM25 + IDF、停用词过滤与绝对最低分阈值；`AI_ENABLED=true` 且启用向量库时同时运行向量召回与 BM25，并用 RRF 融合去重；每篇文档最多返回 `app.rag.max-chunks-per-document` 段。运行时检索基于数据库 `knowledge_documents` 中 `PUBLISHED` 文档（启动时从 classpath `knowledge/*.md` 补齐缺失种子）。知识回答只保留正文 `[n]` 实际引用的 citation，越界编号会被剔除；模型回答“知识库暂无相关说明”时引用清空。
+
+知识库运营接口（仅 `ADMIN` 可写，`AGENT` / `ADMIN` / `SERVICE` 可读/预览）：
+
+```bash
+# 新增草稿 / 编辑草稿
+curl -s -X POST http://localhost:8080/api/v1/knowledge/documents \
+  -H 'Content-Type: application/json' -H 'X-API-Key: demo-admin-key' \
+  -d '{"docKey":"vip-policy.md","title":"会员政策","contentMd":"# 会员政策\n\n## 权益\n\n会员可享受专属权益。"}'
+curl -s -X PUT http://localhost:8080/api/v1/knowledge/documents/vip-policy.md \
+  -H 'Content-Type: application/json' -H 'X-API-Key: demo-admin-key' \
+  -d '{"title":"会员政策 V2","contentMd":"# 会员政策\n\n## 权益\n\n会员可享受升级后的专属权益。"}'
+
+# 发布（立即生效，无需重启）/ 下架
+curl -s -X POST http://localhost:8080/api/v1/knowledge/documents/vip-policy.md/publish \
+  -H 'X-API-Key: demo-admin-key'
+curl -s -X POST http://localhost:8080/api/v1/knowledge/documents/vip-policy.md/archive \
+  -H 'X-API-Key: demo-admin-key'
+
+# 预览草稿检索效果（不改变在线索引）
+curl -s -X POST http://localhost:8080/api/v1/knowledge/documents/vip-policy.md/preview \
+  -H 'Content-Type: application/json' -H 'X-API-Key: demo-agent-key' \
+  -d '{"query":"会员专属权益","topK":3}'
+```
+
+`POST /api/v1/knowledge/reindex` 采用原子批次切换：先生成全部新 embedding 并以新 `indexBatch` 写入向量库，成功后切换 `knowledge_index_state.active_batch` 再清理旧批次；任一阶段失败都会保留旧索引。未启用 `AI_ENABLED=true`（docker 默认 `RAG_VECTOR_STORE=pgvector` 时尤其注意）会返回明确的配置错误并提示自动使用 BM25。
 
 ### 5.5 评估
 
@@ -283,7 +308,9 @@ curl -s 'http://localhost:8080/api/v1/usage/summary?from=2026-01-01T00:00:00Z&to
 | `approval_requests` | 敏感操作审批单 |
 | `refund_requests` | 退款草稿与执行状态 |
 | `llm_usage` | 每次请求的 LLM Token 用量与预估成本 |
-| `knowledge_embedding` | pgvector 表，由应用启动时自动创建 |
+| `knowledge_embedding` | pgvector 表，由应用启动时自动创建（metadata 含 `headingPath` / `chunkIndex` / `docVersion` / `indexBatch`） |
+| `knowledge_documents` | 知识文档草稿/发布/归档版本（`DRAFT` / `PUBLISHED` / `ARCHIVED`） |
+| `knowledge_index_state` | 当前生效的向量索引批次 |
 
 工单状态流转（`TicketService.transition` 统一校验，非法流转返回业务错误；`RESOLVED` / `CLOSED` 为终态，`CLOSED` 不可再变更）：
 
@@ -322,7 +349,8 @@ mvn test
 14. `ApprovalAndTicketStateTest`：重复/并发审批幂等、未知审批动作 fail-closed、工单状态机校验与 `status_change` 轨迹。
 15. `MultiTurnConversationTest`：多轮槽位继承（退了吧/不想要了/那物流呢）、待补单号澄清承接、人工审批问句不误升级、UNKNOWN 澄清追问与重复意图复用同一工单。
 16. `AsyncContextPropagationTest`：虚拟线程 Runnable/Callable 的 MDC `traceId` 与 `SecurityContext` 传播，以及调用线程上下文保持不变。
-17. `KnowledgeChunkerTest` / `KnowledgeServiceRetrievalTest` / `KnowledgeAgentCitationTest`：标题感知分块与 `headingPath`/`chunkIndex` 元数据、同文档多段召回与每文档上限、BM25 绝对阈值、向量 + 关键词 RRF 融合与失败降级、引用编号绑定/越界剔除/无资料清空引用。
+17. `KnowledgeChunkerTest` / `KnowledgeServiceRetrievalTest` / `KnowledgeAgentCitationTest`：标题感知分块与 `headingPath`/`chunkIndex` 元数据、同文档多段召回与每文档上限、BM25 绝对阈值、向量 + 关键词 RRF 融合与失败降级、引用编号绑定/越界剔除/无资料清空引用、发布即时刷新索引、向量批次原子切换/失败保留旧索引与配置错误提示。
+18. `KnowledgeAdminIntegrationTest`：classpath 种子入库、草稿新增/编辑/发布/下架与在线检索即时生效、草稿检索预览、角色权限（ADMIN 写 / AGENT 读）与无 EmbeddingModel 时的友好 `reindex` 错误。
 
 ### 配置组合与降级路径
 
@@ -332,7 +360,7 @@ mvn test
 | `AGENT_TOOL_LOOP_ENABLED` | `false` | 开启后 Order/Refund/Escalation 走 LangChain4j 工具循环；超轮次/失败/未实际升级时回退确定性逻辑 |
 | `AGENT_PARALLEL_ENABLED` | `true` | 只读 `ORDER` / `KNOWLEDGE` 副意图并行；副 Agent 失败/超时（`AGENT_PARALLEL_AGENT_TIMEOUT`，默认 `30s`）仅保留主回复并在轨迹标记 `failed` |
 | `AGENT_MAX_REVIEW_ROUNDS` | `1` | Reviewer 对违规措辞（未授权退款表述、知识引用缺失）回传修正的最大轮数；确定性护栏始终生效 |
-| `RAG_VECTOR_STORE` | `none` | 可选 `pgvector`（docker）；未启用/向量失败时回退 BM25 关键词检索（标题分块 + 绝对阈值），无命中不编造并建议转人工 |
+| `RAG_VECTOR_STORE` | `none` | 可选 `pgvector`（docker）；需同时 `AI_ENABLED=true` 才会创建 EmbeddingModel；未启用/向量失败时回退 BM25 检索，`reindex` 原子切换向量批次 |
 | `MEMORY_STORE` | `in-memory` | `docker` 使用 `redis`；Redis 不可用时记忆读写降级为空、会话槽位降级为实例内存，消息仍落库 |
 
 Supervisor 返回非法 JSON、未知意图或空结果时自动回退 `RuleBasedRouter`；LLM 输出的 `parallelIntents` 仅保留 `ORDER` / `KNOWLEDGE` 且 `ESCALATION` / `UNKNOWN` 主意图不并行。规则兜底无法匹配时返回 `UNKNOWN`（不误判为 KNOWLEDGE/ESCALATION），由 Clarification Agent 追问澄清；`RuleBasedRouter` 只在“转人工/人工客服/人工服务/找人工”等短语出现时升级人工，“人工审批要多久”等咨询不会被误升级。

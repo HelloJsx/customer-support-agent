@@ -5,6 +5,8 @@ import com.support.agent.common.exception.ErrorCode;
 import com.support.agent.config.RagProperties;
 import com.support.agent.model.dto.chat.Citation;
 import com.support.agent.model.dto.knowledge.ReindexResult;
+import com.support.agent.model.entity.KnowledgeIndexState;
+import com.support.agent.repository.KnowledgeIndexStateRepository;
 import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.embedding.Embedding;
 import dev.langchain4j.data.segment.TextSegment;
@@ -12,10 +14,9 @@ import dev.langchain4j.model.embedding.EmbeddingModel;
 import dev.langchain4j.store.embedding.EmbeddingMatch;
 import dev.langchain4j.store.embedding.EmbeddingSearchRequest;
 import dev.langchain4j.store.embedding.EmbeddingStore;
+import dev.langchain4j.store.embedding.filter.MetadataFilterBuilder;
 import jakarta.annotation.PostConstruct;
 import java.io.IOException;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -25,15 +26,16 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.core.io.Resource;
-import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -45,6 +47,10 @@ import org.springframework.util.StringUtils;
  * relevance score; when an embedding model and vector store are available both retrievers run and
  * their ranked lists are fused with Reciprocal Rank Fusion (RRF). The final result applies a
  * per-document chunk cap and a global top-K budget.</p>
+ *
+ * <p>The in-memory index is an immutable snapshot swapped atomically via
+ * {@link AtomicReference}, so publishing/archiving a document or rebuilding the vector index never
+ * exposes a half-built or empty index to concurrent searches.</p>
  */
 @Service
 @RequiredArgsConstructor
@@ -57,60 +63,105 @@ public class KnowledgeService {
             "请问", "一下", "这个", "那个", "哪些", "哪个", "多少", "为什么", "时候");
     private static final int MAX_SNIPPET_LENGTH = 1000;
     private static final int MAX_QUERY_TOKENS = 120;
+    private static final String ACTIVE_INDEX_STATE_ID = "active";
+    private static final String INDEX_BATCH_KEY = "indexBatch";
 
     private final RagProperties properties;
     private final ObjectProvider<EmbeddingModel> embeddingModelProvider;
     private final ObjectProvider<EmbeddingStore<TextSegment>> embeddingStoreProvider;
-    private final List<KnowledgeDoc> documents = new ArrayList<>();
-    private final List<KnowledgeChunk> chunks = new ArrayList<>();
-    private final Map<String, Integer> documentFrequency = new HashMap<>();
-    private double averageChunkLength = 0;
+    private final KnowledgeIndexStateRepository indexStateRepository;
+    private final AtomicReference<IndexSnapshot> index = new AtomicReference<>(IndexSnapshot.empty());
+    private volatile String activeBatch;
 
     @PostConstruct
     void loadDocuments() throws IOException {
-        PathMatchingResourcePatternResolver resolver = new PathMatchingResourcePatternResolver();
-        Resource[] resources = resolver.getResources("classpath*:" + properties.getKnowledgePath() + "/*.md");
-        for (Resource resource : resources) {
-            try (InputStream in = resource.getInputStream()) {
-                String content = new String(in.readAllBytes(), StandardCharsets.UTF_8);
-                String filename = resource.getFilename() == null ? "unknown.md" : resource.getFilename();
-                documents.add(new KnowledgeDoc(filename, extractTitle(content, filename), content));
-            }
-        }
-        buildIndex();
-        log.info("Loaded {} knowledge documents ({} heading chunks)", documents.size(), chunks.size());
+        List<KnowledgeSource> sources = ClasspathKnowledgeDocuments.load(properties.getKnowledgePath()).stream()
+                .map(seed -> new KnowledgeSource(seed.docKey(), seed.title(), seed.contentMd(), 1))
+                .toList();
+        refreshDocuments(sources);
+        loadActiveBatch();
+        log.info("Loaded {} seeded knowledge documents ({} heading chunks)",
+                sources.size(), index.get().chunks().size());
     }
 
-    private void buildIndex() {
-        chunks.clear();
-        documentFrequency.clear();
+    /**
+     * Replaces the published document set and atomically swaps the immutable retrieval snapshot.
+     */
+    public void refreshDocuments(List<KnowledgeSource> sources) {
+        index.set(buildSnapshot(sources));
+    }
+
+    private void loadActiveBatch() {
+        try {
+            Optional<KnowledgeIndexState> state = Optional.ofNullable(
+                            indexStateRepository.findById(ACTIVE_INDEX_STATE_ID))
+                    .flatMap(optional -> optional);
+            activeBatch = state.map(KnowledgeIndexState::getActiveBatch).orElse(null);
+        } catch (Exception ex) {
+            log.warn("Failed to load active knowledge vector batch: {}", ex.getMessage());
+            activeBatch = null;
+        }
+    }
+
+    private IndexSnapshot buildSnapshot(List<KnowledgeSource> sources) {
+        if (sources == null || sources.isEmpty()) {
+            return IndexSnapshot.empty();
+        }
+        List<KnowledgeSource> ordered = sources.stream()
+                .filter(source -> source != null && StringUtils.hasText(source.docKey())
+                        && StringUtils.hasText(source.contentMd()))
+                .sorted(Comparator.comparing(KnowledgeSource::docKey))
+                .toList();
+        List<KnowledgeChunk> indexedChunks = new ArrayList<>();
+        Map<String, Integer> documentFrequency = new HashMap<>();
         int totalLength = 0;
-        for (KnowledgeDoc doc : documents) {
-            for (KnowledgeChunker.Chunk chunk : KnowledgeChunker.chunk(doc.source(), doc.title(), doc.content())) {
+        for (KnowledgeSource source : ordered) {
+            String title = StringUtils.hasText(source.title()) ? source.title() : source.docKey();
+            for (KnowledgeChunker.Chunk chunk : KnowledgeChunker.chunk(source.docKey(), title, source.contentMd())) {
                 List<String> tokens = tokenize(chunk.headingPath() + " " + chunk.text());
                 Map<String, Integer> termFrequencies = new LinkedHashMap<>();
                 for (String token : tokens) {
                     termFrequencies.merge(token, 1, Integer::sum);
                 }
-                chunks.add(new KnowledgeChunk(
+                indexedChunks.add(new KnowledgeChunk(
                         chunk.source(), chunk.title(), chunk.headingPath(), chunk.chunkIndex(),
-                        chunk.text(), termFrequencies, tokens.size()));
+                        chunk.text(), Map.copyOf(termFrequencies), tokens.size(), source.version()));
                 for (String token : termFrequencies.keySet()) {
                     documentFrequency.merge(token, 1, Integer::sum);
                 }
                 totalLength += tokens.size();
             }
         }
-        averageChunkLength = chunks.isEmpty() ? 0 : (double) totalLength / chunks.size();
+        double averageLength = indexedChunks.isEmpty() ? 0 : (double) totalLength / indexedChunks.size();
+        return new IndexSnapshot(
+                List.copyOf(ordered),
+                List.copyOf(indexedChunks),
+                Map.copyOf(documentFrequency),
+                averageLength);
     }
 
     public List<Citation> search(String query, Integer topK) {
         if (!StringUtils.hasText(query)) {
             return List.of();
         }
+        return searchSnapshot(index.get(), query, topK, true);
+    }
+
+    /**
+     * Searches an explicit document set without mutating the active index; used for draft preview.
+     */
+    public List<Citation> searchDocuments(List<KnowledgeSource> documents, String query, Integer topK) {
+        if (!StringUtils.hasText(query)) {
+            return List.of();
+        }
+        return searchSnapshot(buildSnapshot(documents), query, topK, false);
+    }
+
+    private List<Citation> searchSnapshot(IndexSnapshot snapshot, String query, Integer topK,
+                                          boolean includeVector) {
         int limit = topK == null ? properties.getTopK() : Math.max(1, topK);
-        List<Candidate> keyword = keywordCandidates(query);
-        List<Candidate> vector = vectorCandidates(query, limit);
+        List<Candidate> keyword = keywordCandidates(query, snapshot);
+        List<Candidate> vector = includeVector ? vectorCandidates(query, limit) : List.of();
         List<Candidate> ranked;
         if (vector.isEmpty()) {
             ranked = keyword;
@@ -122,43 +173,114 @@ public class KnowledgeService {
         return selectWithinBudget(ranked, limit);
     }
 
+    public boolean isVectorSearchAvailable() {
+        return embeddingModelProvider.getIfAvailable() != null
+                && embeddingStoreProvider.getIfAvailable() != null;
+    }
+
     public ReindexResult reindex() {
         EmbeddingModel embeddingModel = embeddingModelProvider.getIfAvailable();
         EmbeddingStore<TextSegment> embeddingStore = embeddingStoreProvider.getIfAvailable();
         if (embeddingModel == null || embeddingStore == null) {
             throw new BusinessException(ErrorCode.INVALID_STATE,
-                    "向量检索未启用，请配置 AI_ENABLED=true 且 RAG_VECTOR_STORE=pgvector");
+                    "向量索引重建不可用：未检测到 EmbeddingModel 或向量库。"
+                            + "若当前为 docker profile（默认 RAG_VECTOR_STORE=pgvector），"
+                            + "请同时设置 AI_ENABLED=true 以启用 EmbeddingModel；"
+                            + "否则请将 RAG_VECTOR_STORE 配置为 pgvector。"
+                            + "未启用向量检索时系统会自动使用 BM25 关键词检索。");
+        }
+        IndexSnapshot snapshot = index.get();
+        if (snapshot.chunks().isEmpty()) {
+            return new ReindexResult(snapshot.documents().size(), 0, Instant.now());
         }
 
-        List<TextSegment> segments = new ArrayList<>();
-        for (KnowledgeChunk chunk : chunks) {
+        String batchId = "kb-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+        List<TextSegment> segments = new ArrayList<>(snapshot.chunks().size());
+        for (KnowledgeChunk chunk : snapshot.chunks()) {
             Metadata metadata = new Metadata()
                     .put("source", chunk.source())
                     .put("title", chunk.title())
                     .put("headingPath", chunk.headingPath())
-                    .put("chunkIndex", chunk.chunkIndex());
+                    .put("chunkIndex", chunk.chunkIndex())
+                    .put("docKey", chunk.source())
+                    .put("docVersion", chunk.docVersion())
+                    .put(INDEX_BATCH_KEY, batchId);
             segments.add(TextSegment.from(chunk.text(), metadata));
         }
-        if (segments.isEmpty()) {
-            return new ReindexResult(documents.size(), 0, Instant.now());
+
+        List<Embedding> embeddings;
+        try {
+            embeddings = embeddingModel.embedAll(segments).content();
+        } catch (Exception ex) {
+            log.warn("Failed to embed knowledge chunks during reindex: {}", ex.getMessage());
+            throw new BusinessException(ErrorCode.AI_UNAVAILABLE,
+                    "向量索引重建失败：Embedding 服务不可用，旧索引保持不变，请稍后重试");
+        }
+        if (embeddings == null || embeddings.size() != segments.size()) {
+            throw new BusinessException(ErrorCode.AI_UNAVAILABLE,
+                    "向量索引重建失败：Embedding 返回数量不匹配，旧索引保持不变");
         }
 
-        List<Embedding> embeddings = embeddingModel.embedAll(segments).content();
-        embeddingStore.removeAll();
-        embeddingStore.addAll(embeddings, segments);
-        log.info("Indexed {} knowledge segments from {} documents", segments.size(), documents.size());
-        return new ReindexResult(documents.size(), segments.size(), Instant.now());
+        String previousBatch = activeBatch;
+        try {
+            // Write the new batch alongside the currently active one; searches keep using the old
+            // batch until the switch completes, so there is no empty-index window.
+            embeddingStore.addAll(embeddings, segments);
+        } catch (Exception ex) {
+            log.warn("Failed to write new knowledge vector batch {}: {}", batchId, ex.getMessage());
+            removeBatch(embeddingStore, batchId);
+            throw new BusinessException(ErrorCode.AI_UNAVAILABLE,
+                    "向量索引重建失败：写入新批次失败，旧索引保持不变");
+        }
+        try {
+            persistActiveBatch(batchId);
+        } catch (Exception ex) {
+            log.warn("Failed to switch active knowledge vector batch {}: {}", batchId, ex.getMessage());
+            removeBatch(embeddingStore, batchId);
+            throw new BusinessException(ErrorCode.INTERNAL_ERROR,
+                    "向量索引重建失败：切换生效批次失败，旧索引保持不变");
+        }
+        activeBatch = batchId;
+        if (StringUtils.hasText(previousBatch) && !previousBatch.equals(batchId)) {
+            removeBatch(embeddingStore, previousBatch);
+        }
+        log.info("Rebuilt knowledge vector index batch {}: {} segments from {} documents",
+                batchId, segments.size(), snapshot.documents().size());
+        return new ReindexResult(snapshot.documents().size(), segments.size(), Instant.now());
     }
 
-    private List<Candidate> keywordCandidates(String query) {
+    private void persistActiveBatch(String batchId) {
+        KnowledgeIndexState state = Optional.ofNullable(indexStateRepository.findById(ACTIVE_INDEX_STATE_ID))
+                .flatMap(optional -> optional)
+                .orElseGet(() -> {
+                    KnowledgeIndexState created = new KnowledgeIndexState();
+                    created.setId(ACTIVE_INDEX_STATE_ID);
+                    return created;
+                });
+        state.setActiveBatch(batchId);
+        indexStateRepository.save(state);
+    }
+
+    private void removeBatch(EmbeddingStore<TextSegment> embeddingStore, String batchId) {
+        if (!StringUtils.hasText(batchId)) {
+            return;
+        }
+        try {
+            embeddingStore.removeAll(MetadataFilterBuilder.metadataKey(INDEX_BATCH_KEY).isEqualTo(batchId));
+        } catch (Exception ex) {
+            log.warn("Failed to remove knowledge vector batch {}: {}", batchId, ex.getMessage());
+        }
+    }
+
+    private List<Candidate> keywordCandidates(String query, IndexSnapshot snapshot) {
         Set<String> queryTokens = new LinkedHashSet<>(tokenize(query));
-        if (queryTokens.isEmpty() || chunks.isEmpty()) {
+        if (queryTokens.isEmpty() || snapshot.chunks().isEmpty()) {
             return List.of();
         }
         double minScore = properties.getKeywordMinScore();
         List<Candidate> candidates = new ArrayList<>();
-        for (KnowledgeChunk chunk : chunks) {
-            double score = bm25(queryTokens, chunk);
+        for (KnowledgeChunk chunk : snapshot.chunks()) {
+            double score = bm25(queryTokens, chunk, snapshot);
             if (score <= 0 || score < minScore) {
                 continue;
             }
@@ -182,21 +304,21 @@ public class KnowledgeService {
                 .toList();
     }
 
-    private double bm25(Set<String> queryTokens, KnowledgeChunk chunk) {
-        if (chunk.tokenCount() == 0 || chunks.isEmpty()) {
+    private double bm25(Set<String> queryTokens, KnowledgeChunk chunk, IndexSnapshot snapshot) {
+        if (chunk.tokenCount() == 0 || snapshot.chunks().isEmpty()) {
             return 0;
         }
         double k1 = 1.2;
         double b = 0.75;
-        double avgLength = Math.max(1.0, averageChunkLength);
-        int corpusSize = chunks.size();
+        double avgLength = Math.max(1.0, snapshot.averageChunkLength());
+        int corpusSize = snapshot.chunks().size();
         double score = 0;
         for (String token : queryTokens) {
             Integer termFrequency = chunk.termFrequencies().get(token);
             if (termFrequency == null || termFrequency <= 0) {
                 continue;
             }
-            int frequency = documentFrequency.getOrDefault(token, 0);
+            int frequency = snapshot.documentFrequency().getOrDefault(token, 0);
             double idf = Math.log(1.0 + (corpusSize - frequency + 0.5) / (frequency + 0.5));
             double denominator = termFrequency + k1 * (1.0 - b + b * chunk.tokenCount() / avgLength);
             score += idf * (termFrequency * (k1 + 1.0)) / denominator;
@@ -212,11 +334,14 @@ public class KnowledgeService {
         }
         try {
             Embedding queryEmbedding = embeddingModel.embed(query).content();
-            EmbeddingSearchRequest request = EmbeddingSearchRequest.builder()
+            var requestBuilder = EmbeddingSearchRequest.builder()
                     .queryEmbedding(queryEmbedding)
                     .maxResults(Math.max(limit * 4, limit))
-                    .minScore(properties.getMinScore())
-                    .build();
+                    .minScore(properties.getMinScore());
+            if (StringUtils.hasText(activeBatch)) {
+                requestBuilder.filter(MetadataFilterBuilder.metadataKey(INDEX_BATCH_KEY).isEqualTo(activeBatch));
+            }
+            EmbeddingSearchRequest request = requestBuilder.build();
             List<Candidate> candidates = new ArrayList<>();
             for (EmbeddingMatch<TextSegment> match : embeddingStore.search(request).matches()) {
                 if (match.score() == null || match.score() < properties.getMinScore()) {
@@ -366,16 +491,6 @@ public class KnowledgeService {
         return value.codePoints().anyMatch(cp -> Character.UnicodeScript.of(cp) == Character.UnicodeScript.HAN);
     }
 
-    private String extractTitle(String content, String filename) {
-        for (String line : content.split("\\R")) {
-            String trimmed = line.trim();
-            if (trimmed.startsWith("# ")) {
-                return trimmed.substring(2).trim();
-            }
-        }
-        return filename.replace(".md", "");
-    }
-
     private String truncate(String text, int maxLength) {
         return text.length() <= maxLength ? text : text.substring(0, maxLength) + "...";
     }
@@ -384,11 +499,20 @@ public class KnowledgeService {
         return Math.round(value * 1000.0) / 1000.0;
     }
 
-    private record KnowledgeDoc(String source, String title, String content) {
+    public record KnowledgeSource(String docKey, String title, String contentMd, int version) {
     }
 
     private record KnowledgeChunk(String source, String title, String headingPath, int chunkIndex,
-                                  String text, Map<String, Integer> termFrequencies, int tokenCount) {
+                                  String text, Map<String, Integer> termFrequencies, int tokenCount,
+                                  int docVersion) {
+    }
+
+    private record IndexSnapshot(List<KnowledgeSource> documents, List<KnowledgeChunk> chunks,
+                                 Map<String, Integer> documentFrequency, double averageChunkLength) {
+
+        private static IndexSnapshot empty() {
+            return new IndexSnapshot(List.of(), List.of(), Map.of(), 0);
+        }
     }
 
     private record Candidate(String key, Citation citation, double score) {

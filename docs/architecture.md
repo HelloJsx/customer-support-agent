@@ -51,7 +51,8 @@ flowchart LR
 4. `TicketService` 按意图/业务域查找可复用工单或创建独立工单（REFUND、ESCALATION、KNOWLEDGE/ORDER/UNKNOWN 各自隔离，不再跨类型复用同一活跃工单）。
 5. 持久化用户消息。
 6. `ParallelAgentDispatcher` 按意图分发到专家 Agent（专家只读即可并行的 `ORDER` / `KNOWLEDGE` 副意图使用虚拟线程并行，`REFUND` / `ESCALATION` 只作为主意图且写操作保持在调用线程事务内）：
-   - `KnowledgeAgent`：知识文档按 Markdown 标题层级切 chunk（携带 `headingPath` / `chunkIndex`），关键词检索使用内存 BM25（IDF + 停用词过滤 + 绝对最低分阈值），向量可用时与向量召回以 RRF 融合去重，最终按“每文档最多 2 段 + 全局 topK”返回；回答只保留正文实际 `[n]` 引用的 citation 并重排编号，越界编号剔除，声称“暂无资料”时清空引用。
+   - `KnowledgeAgent`：知识文档按 Markdown 标题层级切 chunk（携带 `headingPath` / `chunkIndex`），关键词检索使用内存 BM25（IDF + 停用词过滤 + 绝对最低分阈值），向量可用时与向量召回以 RRF 融合去重，最终按“每文档最多 2 段 + 全局 topK”返回；回答只保留正文实际 `[n]` 引用的 citation 并重排编号，越界编号剔除，声称“暂无资料”时清空引用。运行时检索基于 `knowledge_documents` 中 `PUBLISHED` 文档构建的不可变索引快照；启动时从 classpath `*.md` 补齐缺失种子，发布/下架后即时重建快照（无需重启）。
+   - 知识库运营由 `KnowledgeDocumentService` 提供（`/api/v1/knowledge/documents`）：草稿新增/编辑、发布、下架与草稿检索预览；仅 `ADMIN` 可写，`AGENT` / `ADMIN` / `SERVICE` 可读/预览。发布或下架后同步刷新 BM25 快照，向量可用时异步重建批次。全量 `reindex` 先以新 `indexBatch` 写入新向量批次，再切换 `knowledge_index_state.active_batch`，最后清理旧批次，期间旧批次持续可查、无空窗；`EmbeddingModel` 不可用时直接返回含 `AI_ENABLED=true` / docker 配置说明的友好错误，不改动旧索引。
    - `OrderAgent`：解析订单号（当前消息显式单号优先，其次会话槽位 `lastOrderNo`），调用订单/物流服务。
    - `RefundAgent`：校验资格，创建退款草稿和审批单（绝不执行退款）；订单号同样支持槽位继承。
    - `EscalationAgent`：标记工单升级到人工队列。
@@ -159,8 +160,9 @@ stateDiagram-v2
 | 完整对话 | `ticket_messages` | 永久（工单归档） |
 | 工单状态 | `tickets` | 永久 |
 | Agent 决策 | `agent_traces` | 永久 |
-| 知识原文 | classpath `knowledge/*.md` | 随版本发布 |
-| 知识向量 | pgvector `knowledge_embedding` | 手动重建，可持久化 |
+| 知识原文 | `knowledge_documents`（启动时从 classpath `knowledge/*.md` 补齐种子） | 永久；`DRAFT` / `PUBLISHED` / `ARCHIVED` + 乐观锁 version，运行时检索只用已发布版本 |
+| 向量索引状态 | `knowledge_index_state` | 记录当前生效的向量批次，`reindex` 写新批次后原子切换 |
+| 知识向量 | pgvector `knowledge_embedding` | 按 `indexBatch` 分批写入，手动/发布后异步重建，可持久化 |
 
 ## 5. 失败与降级
 
@@ -168,7 +170,7 @@ stateDiagram-v2
 - **LLM 超时/异常/返回空**：`LlmClient` 返回空，Router 与各 Agent 自动回退规则/模板路径。
 - **Supervisor 输出非法 JSON / 未知意图**：`HybridIntentClassifier` 解析失败自动回退 `RuleBasedRouter`；LLM 给出的 `parallelIntents` 仅保留 `ORDER` / `KNOWLEDGE` 且去重，`ESCALATION` / `UNKNOWN` 主意图不并行。
 - **Redis 不可用**：记忆读写降级为空/忽略，会话槽位降级为本实例内存；工单消息仍完整落库。
-- **向量检索失败**：自动回退到 BM25 关键词检索（标题分块 + 绝对最低分阈值），弱相关查询返回空引用并走“暂无资料/转人工”。
+- **向量检索失败 / 索引重建失败**：查询失败自动回退 BM25；`reindex` 在生成 embedding 或写入新批次失败时保留旧生效批次不变，不会先清空旧索引；EmbeddingModel 缺失（如 docker 默认 pgvector 但 `AI_ENABLED=false`）时返回明确配置指引。
 - **知识库无命中**：明确告知无资料并提示转人工，不编造。
 - **工具循环失败 / 超轮次**：回退确定性 Agent；退款工具未成功生成草稿时同样回退确定性草稿流程。工具执行异常对模型统一返回“工具暂时不可用，请稍后再试”，详细异常仅记录服务端日志（含 traceId）；当前用户消息只会在模型输入中出现一次。
 - **并行副 Agent 失败 / 超时**：只保留主回复，轨迹标记该副 Agent `failed`，不阻塞主流程；无引用且为“知识库暂无资料”话术的知识库副回复不会拼接到最终答案，也不纳入 Reviewer 的知识意图维度。

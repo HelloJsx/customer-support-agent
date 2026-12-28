@@ -1,16 +1,23 @@
 package com.support.agent.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.support.agent.common.exception.BusinessException;
 import com.support.agent.config.RagProperties;
 import com.support.agent.model.dto.chat.Citation;
 import com.support.agent.model.dto.knowledge.ReindexResult;
+import com.support.agent.model.entity.KnowledgeIndexState;
+import com.support.agent.repository.KnowledgeIndexStateRepository;
 import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.embedding.Embedding;
 import dev.langchain4j.data.segment.TextSegment;
@@ -20,9 +27,12 @@ import dev.langchain4j.store.embedding.EmbeddingMatch;
 import dev.langchain4j.store.embedding.EmbeddingSearchRequest;
 import dev.langchain4j.store.embedding.EmbeddingSearchResult;
 import dev.langchain4j.store.embedding.EmbeddingStore;
+import dev.langchain4j.store.embedding.filter.Filter;
 import java.util.List;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.springframework.beans.factory.ObjectProvider;
 
 @SuppressWarnings("unchecked")
@@ -169,13 +179,132 @@ class KnowledgeServiceRetrievalTest {
                 .hasSize(5);
     }
 
+    @Test
+    void refreshDocumentsReplacesSearchIndexImmediately() throws Exception {
+        KnowledgeService service = newService(new RagProperties(), null, null);
+        String docKey = "temp-policy.md";
+        String content = "# 临时政策\n\n## 饕餮测试章节\n\n"
+                + "饕餮量子校验编号为 TQ-8899，饕餮量子校验仅限测试文档使用，饕餮量子校验请勿外传。";
+        assertThat(service.search("饕餮量子校验编号", 4)).isEmpty();
+
+        service.refreshDocuments(List.of(
+                new KnowledgeService.KnowledgeSource(docKey, "临时政策", content, 1)));
+
+        List<Citation> citations = service.search("饕餮量子校验编号", 4);
+        assertThat(citations).anyMatch(citation -> docKey.equals(citation.source())
+                && citation.headingPath().contains("饕餮测试章节"));
+
+        service.refreshDocuments(List.of());
+        assertThat(service.search("饕餮量子校验编号", 4)).isEmpty();
+    }
+
+    @Test
+    void reindexFailsFastWithFriendlyMessageWhenEmbeddingModelMissing() throws Exception {
+        RagProperties properties = new RagProperties();
+        properties.setVectorStore("pgvector");
+        EmbeddingStore<TextSegment> embeddingStore = mock(EmbeddingStore.class);
+        KnowledgeService service = newService(properties, null, embeddingStore);
+
+        assertThatThrownBy(service::reindex)
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("AI_ENABLED=true")
+                .hasMessageContaining("docker")
+                .hasMessageContaining("BM25");
+        verify(embeddingStore, never()).removeAll(any(Filter.class));
+        verify(embeddingStore, never()).removeAll();
+    }
+
+    @Test
+    void reindexStagesNewBatchBeforeSwitchingAndCleansOldBatchAfter() throws Exception {
+        RagProperties properties = new RagProperties();
+        properties.setVectorStore("pgvector");
+        EmbeddingModel embeddingModel = mock(EmbeddingModel.class);
+        when(embeddingModel.embedAll(anyList())).thenAnswer(invocation -> {
+            List<TextSegment> segments = invocation.getArgument(0);
+            return Response.from(segments.stream()
+                    .map(segment -> Embedding.from(new float[]{0.1f}))
+                    .toList());
+        });
+        EmbeddingStore<TextSegment> embeddingStore = mock(EmbeddingStore.class);
+        KnowledgeIndexStateRepository stateRepository = mock(KnowledgeIndexStateRepository.class);
+        KnowledgeIndexState existing = new KnowledgeIndexState();
+        existing.setId("active");
+        existing.setActiveBatch("old-batch");
+        when(stateRepository.findById("active")).thenReturn(Optional.of(existing));
+        when(stateRepository.save(any(KnowledgeIndexState.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+        KnowledgeService service = newService(properties, embeddingModel, embeddingStore, stateRepository);
+
+        service.reindex();
+
+        InOrder inOrder = inOrder(embeddingStore, stateRepository);
+        inOrder.verify(embeddingStore).addAll(anyList(), anyList());
+        inOrder.verify(stateRepository).save(any(KnowledgeIndexState.class));
+        inOrder.verify(embeddingStore).removeAll(any(Filter.class));
+        verify(embeddingStore, never()).removeAll();
+        assertThat(existing.getActiveBatch()).isNotBlank().isNotEqualTo("old-batch");
+    }
+
+    @Test
+    void failedEmbeddingLeavesOldIndexUntouched() throws Exception {
+        RagProperties properties = new RagProperties();
+        properties.setVectorStore("pgvector");
+        EmbeddingModel embeddingModel = mock(EmbeddingModel.class);
+        when(embeddingModel.embedAll(anyList())).thenThrow(new RuntimeException("embedding down"));
+        EmbeddingStore<TextSegment> embeddingStore = mock(EmbeddingStore.class);
+        KnowledgeIndexStateRepository stateRepository = mock(KnowledgeIndexStateRepository.class);
+        KnowledgeIndexState existing = new KnowledgeIndexState();
+        existing.setId("active");
+        existing.setActiveBatch("old-batch");
+        when(stateRepository.findById("active")).thenReturn(Optional.of(existing));
+        KnowledgeService service = newService(properties, embeddingModel, embeddingStore, stateRepository);
+
+        assertThatThrownBy(service::reindex)
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("旧索引保持不变");
+        verify(embeddingStore, never()).addAll(anyList(), anyList());
+        verify(embeddingStore, never()).removeAll(any(Filter.class));
+        verify(stateRepository, never()).save(any(KnowledgeIndexState.class));
+        assertThat(existing.getActiveBatch()).isEqualTo("old-batch");
+    }
+
+    @Test
+    void vectorSearchIsScopedToActiveBatchAfterReindex() throws Exception {
+        RagProperties properties = new RagProperties();
+        properties.setVectorStore("pgvector");
+        EmbeddingModel embeddingModel = mock(EmbeddingModel.class);
+        Embedding vector = Embedding.from(new float[]{0.1f, 0.2f});
+        when(embeddingModel.embed(anyString())).thenReturn(Response.from(vector));
+        when(embeddingModel.embedAll(anyList())).thenAnswer(invocation -> {
+            List<TextSegment> segments = invocation.getArgument(0);
+            return Response.from(segments.stream().map(segment -> vector).toList());
+        });
+        EmbeddingStore<TextSegment> embeddingStore = mock(EmbeddingStore.class);
+        when(embeddingStore.search(any(EmbeddingSearchRequest.class)))
+                .thenReturn(new EmbeddingSearchResult<>(List.of()));
+        KnowledgeService service = newService(properties, embeddingModel, embeddingStore);
+
+        service.reindex();
+        service.search("退款多久到账", 4);
+
+        ArgumentCaptor<EmbeddingSearchRequest> requestCaptor = ArgumentCaptor.forClass(EmbeddingSearchRequest.class);
+        verify(embeddingStore, atLeastOnce()).search(requestCaptor.capture());
+        assertThat(requestCaptor.getValue().filter()).isNotNull();
+    }
+
     private KnowledgeService newService(RagProperties properties, EmbeddingModel embeddingModel,
                                         EmbeddingStore<TextSegment> embeddingStore) throws Exception {
+        return newService(properties, embeddingModel, embeddingStore, mock(KnowledgeIndexStateRepository.class));
+    }
+
+    private KnowledgeService newService(RagProperties properties, EmbeddingModel embeddingModel,
+                                        EmbeddingStore<TextSegment> embeddingStore,
+                                        KnowledgeIndexStateRepository stateRepository) throws Exception {
         ObjectProvider<EmbeddingModel> modelProvider = mock(ObjectProvider.class);
         when(modelProvider.getIfAvailable()).thenReturn(embeddingModel);
         ObjectProvider<EmbeddingStore<TextSegment>> storeProvider = mock(ObjectProvider.class);
         when(storeProvider.getIfAvailable()).thenReturn(embeddingStore);
-        KnowledgeService service = new KnowledgeService(properties, modelProvider, storeProvider);
+        KnowledgeService service = new KnowledgeService(properties, modelProvider, storeProvider, stateRepository);
         service.loadDocuments();
         return service;
     }

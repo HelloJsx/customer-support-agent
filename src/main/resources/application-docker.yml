@@ -16,6 +16,8 @@ app:
   memory:
     store: ${MEMORY_STORE:redis}
   rag:
+    # pgvector requires AI_ENABLED=true (EmbeddingModel); otherwise search falls back to BM25
+    # and /knowledge/reindex returns guidance without touching any existing vector batch.
     vector-store: ${RAG_VECTOR_STORE:pgvector}
     dimension: ${RAG_DIMENSION:1536}
   security:
