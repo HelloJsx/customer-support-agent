@@ -5,15 +5,26 @@ import com.support.agent.model.dto.chat.Citation;
 import com.support.agent.model.enums.AgentType;
 import com.support.agent.service.KnowledgeService;
 import com.support.agent.service.LlmClient;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
+@Slf4j
 @Component
 @RequiredArgsConstructor
 public class KnowledgeAgent implements SupportAgent {
+
+    private static final Pattern CITATION_MARKER = Pattern.compile("\\[(\\d{1,3})]");
 
     private final KnowledgeService knowledgeService;
     private final LlmClient llmClient;
@@ -41,10 +52,18 @@ public class KnowledgeAgent implements SupportAgent {
                     .orElse(fallback);
         }
 
+        CitationBinding binding = bindCitations(answer, citations);
+        List<Citation> boundCitations = binding.citations();
+        String content = binding.content();
+        if (KnowledgeAnswerText.claimsNoKnowledge(content)) {
+            boundCitations = List.of();
+            content = stripAllCitationMarkers(content);
+        }
+
         return AgentResponse.builder()
                 .agent(AgentType.KNOWLEDGE)
-                .content(answer)
-                .citations(citations)
+                .content(content)
+                .citations(boundCitations)
                 .toolsUsed(List.of("knowledgeSearch"))
                 .build();
     }
@@ -70,20 +89,76 @@ public class KnowledgeAgent implements SupportAgent {
             if (i > 0) {
                 answer.append("；");
             }
-            answer.append("[").append(i + 1).append("] ").append(citation.title())
+            answer.append("[").append(i + 1).append("] ").append(referenceLabel(citation))
                     .append("（").append(citation.source()).append("）");
         }
         return answer.toString();
+    }
+
+    /**
+     * Keeps only citations referenced by {@code [n]} markers in the answer and renumbers the kept
+     * markers sequentially so they match the filtered citation list. Out-of-range markers are
+     * removed.
+     */
+    private CitationBinding bindCitations(String answer, List<Citation> citations) {
+        Set<Integer> usedIndices = new LinkedHashSet<>();
+        List<Integer> outOfRange = new ArrayList<>();
+        Matcher matcher = CITATION_MARKER.matcher(answer);
+        while (matcher.find()) {
+            int index = Integer.parseInt(matcher.group(1));
+            if (index >= 1 && index <= citations.size()) {
+                usedIndices.add(index);
+            } else {
+                outOfRange.add(index);
+            }
+        }
+        if (!outOfRange.isEmpty()) {
+            log.warn("Dropped out-of-range knowledge citation markers: {}", outOfRange);
+        }
+
+        List<Integer> sortedUsed = usedIndices.stream().sorted().toList();
+        Map<Integer, Integer> remap = new LinkedHashMap<>();
+        for (int i = 0; i < sortedUsed.size(); i++) {
+            remap.put(sortedUsed.get(i), i + 1);
+        }
+        List<Citation> bound = sortedUsed.stream()
+                .map(index -> citations.get(index - 1))
+                .toList();
+
+        StringBuffer content = new StringBuffer();
+        matcher.reset();
+        while (matcher.find()) {
+            int index = Integer.parseInt(matcher.group(1));
+            Integer newIndex = remap.get(index);
+            matcher.appendReplacement(content,
+                    newIndex == null ? "" : Matcher.quoteReplacement("[" + newIndex + "]"));
+        }
+        matcher.appendTail(content);
+        return new CitationBinding(content.toString().trim(), bound);
+    }
+
+    private String stripAllCitationMarkers(String content) {
+        return CITATION_MARKER.matcher(content).replaceAll("").trim();
     }
 
     private String formatContext(List<Citation> citations) {
         StringBuilder context = new StringBuilder();
         for (int i = 0; i < citations.size(); i++) {
             Citation citation = citations.get(i);
-            context.append("[").append(i + 1).append("] 标题：").append(citation.title())
-                    .append("，来源：").append(citation.source()).append("\n")
+            context.append("[").append(i + 1).append("] 标题：").append(citation.title());
+            if (StringUtils.hasText(citation.headingPath())) {
+                context.append("，章节：").append(citation.headingPath());
+            }
+            context.append("，来源：").append(citation.source()).append("\n")
                     .append(citation.snippet()).append("\n\n");
         }
         return context.toString();
+    }
+
+    private String referenceLabel(Citation citation) {
+        return StringUtils.hasText(citation.headingPath()) ? citation.headingPath() : citation.title();
+    }
+
+    private record CitationBinding(String content, List<Citation> citations) {
     }
 }

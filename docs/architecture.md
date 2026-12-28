@@ -51,7 +51,7 @@ flowchart LR
 4. `TicketService` 按意图/业务域查找可复用工单或创建独立工单（REFUND、ESCALATION、KNOWLEDGE/ORDER/UNKNOWN 各自隔离，不再跨类型复用同一活跃工单）。
 5. 持久化用户消息。
 6. `ParallelAgentDispatcher` 按意图分发到专家 Agent（专家只读即可并行的 `ORDER` / `KNOWLEDGE` 副意图使用虚拟线程并行，`REFUND` / `ESCALATION` 只作为主意图且写操作保持在调用线程事务内）：
-   - `KnowledgeAgent`：向量检索或本地关键词检索，生成带引用的回答。
+   - `KnowledgeAgent`：知识文档按 Markdown 标题层级切 chunk（携带 `headingPath` / `chunkIndex`），关键词检索使用内存 BM25（IDF + 停用词过滤 + 绝对最低分阈值），向量可用时与向量召回以 RRF 融合去重，最终按“每文档最多 2 段 + 全局 topK”返回；回答只保留正文实际 `[n]` 引用的 citation 并重排编号，越界编号剔除，声称“暂无资料”时清空引用。
    - `OrderAgent`：解析订单号（当前消息显式单号优先，其次会话槽位 `lastOrderNo`），调用订单/物流服务。
    - `RefundAgent`：校验资格，创建退款草稿和审批单（绝不执行退款）；订单号同样支持槽位继承。
    - `EscalationAgent`：标记工单升级到人工队列。
@@ -168,7 +168,7 @@ stateDiagram-v2
 - **LLM 超时/异常/返回空**：`LlmClient` 返回空，Router 与各 Agent 自动回退规则/模板路径。
 - **Supervisor 输出非法 JSON / 未知意图**：`HybridIntentClassifier` 解析失败自动回退 `RuleBasedRouter`；LLM 给出的 `parallelIntents` 仅保留 `ORDER` / `KNOWLEDGE` 且去重，`ESCALATION` / `UNKNOWN` 主意图不并行。
 - **Redis 不可用**：记忆读写降级为空/忽略，会话槽位降级为本实例内存；工单消息仍完整落库。
-- **向量检索失败**：自动回退到关键词/bigram 检索。
+- **向量检索失败**：自动回退到 BM25 关键词检索（标题分块 + 绝对最低分阈值），弱相关查询返回空引用并走“暂无资料/转人工”。
 - **知识库无命中**：明确告知无资料并提示转人工，不编造。
 - **工具循环失败 / 超轮次**：回退确定性 Agent；退款工具未成功生成草稿时同样回退确定性草稿流程。工具执行异常对模型统一返回“工具暂时不可用，请稍后再试”，详细异常仅记录服务端日志（含 traceId）；当前用户消息只会在模型输入中出现一次。
 - **并行副 Agent 失败 / 超时**：只保留主回复，轨迹标记该副 Agent `failed`，不阻塞主流程；无引用且为“知识库暂无资料”话术的知识库副回复不会拼接到最终答案，也不纳入 Reviewer 的知识意图维度。
@@ -185,7 +185,10 @@ stateDiagram-v2
 | `AGENT_STREAM_TIMEOUT` | `110s` | 流式请求整链路超时预算，约束单次流式 LLM 等待时间 |
 | `AGENT_SSE_TIMEOUT` | `120s` | SseEmitter 超时，应大于 `AGENT_STREAM_TIMEOUT` |
 | `AGENT_REVIEWER_ENABLED` | `true` | 确定性 Reviewer 护栏；LLM 修正额外受 `AGENT_MAX_REVIEW_ROUNDS` 约束 |
-| `RAG_VECTOR_STORE` | `none` | 可选 `pgvector`（docker）；未启用或向量不可用时自动回退关键词/bigram 检索 |
+| `RAG_VECTOR_STORE` | `none` | 可选 `pgvector`（docker）；未启用或向量不可用时回退 BM25 检索 |
+| `app.rag.max-chunks-per-document` | `2` | 每篇文档最多返回的 chunk 数，受全局 topK 预算约束 |
+| `app.rag.keyword-min-score` | `1.5` | BM25 绝对最低相关分阈值，低于该值不返回引用 |
+| `app.rag.rrf-k` | `60` | 向量 + 关键词混合召回的 RRF 融合常数 |
 | `MEMORY_STORE` | `in-memory`（local） | `docker` 使用 `redis`；Redis 不可用时记忆读写降级为空，会话槽位降级为本实例内存 |
 | `REFUND_GATEWAY` | `mock` | 退款执行网关实现；默认 `MockRefundGateway`，真实渠道通过适配器接入 |
 | `REFUND_OUTBOX_ENABLED` | `true` | 是否启动退款 Outbox 后台轮询；测试可关闭后手动触发处理 |

@@ -54,6 +54,9 @@ app:
     dimension: ${RAG_DIMENSION:1536}
     top-k: 4
     min-score: 0.5
+    max-chunks-per-document: 2
+    keyword-min-score: 1.5
+    rrf-k: 60
     knowledge-path: knowledge
   agent:
     reviewer-enabled: true
