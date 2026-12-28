@@ -5,6 +5,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.support.agent.common.exception.BusinessException;
 import com.support.agent.common.exception.TicketTransitionException;
+import com.support.agent.config.AgentProperties;
 import com.support.agent.model.dto.approval.ApprovalView;
 import com.support.agent.model.dto.chat.AgentStepView;
 import com.support.agent.model.dto.chat.Citation;
@@ -24,9 +25,11 @@ import com.support.agent.repository.AgentTraceRepository;
 import com.support.agent.repository.ApprovalRequestRepository;
 import com.support.agent.repository.TicketMessageRepository;
 import com.support.agent.repository.TicketRepository;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -42,6 +45,8 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.util.StringUtils;
 
 @Service
@@ -86,6 +91,8 @@ public class TicketService {
     private final AgentTraceService agentTraceService;
     private final ConversationService conversationService;
     private final ConversationMemoryService conversationMemoryService;
+    private final ConversationEventBus conversationEventBus;
+    private final AgentProperties agentProperties;
 
     /**
      * Finds or creates a ticket for the current intent instead of reusing any active ticket in the
@@ -150,7 +157,27 @@ public class TicketService {
         message.setContent(content);
         message.setAgentName(agentName);
         message.setCitations(writeCitations(citations));
-        return ticketMessageRepository.save(message);
+        TicketMessage saved = ticketMessageRepository.saveAndFlush(message);
+        publishConversationEvent(saved);
+        return saved;
+    }
+
+    private void publishConversationEvent(TicketMessage message) {
+        if (message.getRole() != MessageRole.HUMAN_AGENT && message.getRole() != MessageRole.SYSTEM) {
+            return;
+        }
+        MessageView view = toMessageView(message);
+        Runnable publish = () -> conversationEventBus.publish(message.getConversationId(), view);
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    publish.run();
+                }
+            });
+        } else {
+            publish.run();
+        }
     }
 
     @Transactional(readOnly = true)
@@ -159,10 +186,16 @@ public class TicketService {
                 conversationId, ACTIVE_STATUSES);
     }
 
-    @Transactional(readOnly = true)
+    @Transactional
     public Optional<Ticket> findHumanHandledActiveTicket(String conversationId) {
-        return ticketRepository.findTopByConversationIdAndHumanHandledTrueAndStatusInOrderByCreatedAtDesc(
-                conversationId, ACTIVE_STATUSES);
+        Optional<Ticket> humanTicket = ticketRepository
+                .findTopByConversationIdAndHumanHandledTrueAndStatusInOrderByCreatedAtDesc(
+                        conversationId, ACTIVE_STATUSES);
+        if (humanTicket.isPresent() && isTakeoverExpired(humanTicket.get(), Instant.now())) {
+            autoReleaseExpired(humanTicket.get());
+            return Optional.empty();
+        }
+        return humanTicket;
     }
 
     @Transactional
@@ -174,6 +207,7 @@ public class TicketService {
         ticket.setHumanHandled(true);
         ticket.setHandledBy(operator);
         ticket.setAssignee(operator);
+        ticket.setHumanLastActivityAt(Instant.now());
         if (ticket.getStatus() == TicketStatus.PENDING || ticket.getStatus() == TicketStatus.ESCALATED) {
             ticket = transition(ticket, TicketStatus.IN_PROGRESS);
         } else {
@@ -188,6 +222,8 @@ public class TicketService {
     public MessageView humanReply(String ticketNo, String operator, String content) {
         Ticket ticket = getByTicketNo(ticketNo);
         requireTakeover(ticket, operator);
+        ticket.setHumanLastActivityAt(Instant.now());
+        ticketRepository.save(ticket);
         TicketMessage message = appendMessage(ticket.getId(), ticket.getConversationId(),
                 MessageRole.HUMAN_AGENT, content, List.of(), operator);
         conversationMemoryService.addAssistantMessage(ticket.getConversationId(), content);
@@ -206,13 +242,67 @@ public class TicketService {
         if (StringUtils.hasText(ticket.getHandledBy()) && !ticket.getHandledBy().equals(operator)) {
             throw BusinessException.invalidState("工单已由 " + ticket.getHandledBy() + " 接管");
         }
+        return releaseInternal(ticket, operator, "released");
+    }
+
+    @Transactional
+    public Ticket forceRelease(String ticketNo, String operator) {
+        Ticket ticket = getByTicketNo(ticketNo);
+        if (!ticket.isHumanHandled()) {
+            throw BusinessException.invalidState("工单当前未由人工接管: " + ticketNo);
+        }
+        return releaseInternal(ticket, operator, "force_released");
+    }
+
+    private Ticket releaseInternal(Ticket ticket, String operator, String decision) {
         ticket.setHumanHandled(false);
         ticket.setHandledBy(null);
         ticket.setAssignee(null);
-        ticket = ticketRepository.save(ticket);
-        agentTraceService.recordNext(ticket.getId(), ticket.getConversationId(), AgentType.HUMAN,
-                "human_release", operator, ticketNo, "released", 0);
-        return ticket;
+        ticket.setHumanLastActivityAt(null);
+        Ticket saved = ticketRepository.save(ticket);
+        agentTraceService.recordNext(saved.getId(), saved.getConversationId(), AgentType.HUMAN,
+                "human_release", operator, saved.getTicketNo(), decision, 0);
+        return saved;
+    }
+
+    /**
+     * Releases human takeovers that have been idle longer than {@code app.agent.takeover-timeout}.
+     * Returns the number of tickets released.
+     */
+    @Transactional
+    public int releaseExpiredTakeovers() {
+        Instant now = Instant.now();
+        int released = 0;
+        for (Ticket ticket : ticketRepository.findByHumanHandledTrueAndStatusIn(ACTIVE_STATUSES)) {
+            if (isTakeoverExpired(ticket, now)) {
+                autoReleaseExpired(ticket);
+                released++;
+            }
+        }
+        return released;
+    }
+
+    private boolean isTakeoverExpired(Ticket ticket, Instant now) {
+        Duration timeout = agentProperties.getTakeoverTimeout();
+        if (timeout == null || timeout.isZero() || timeout.isNegative() || !ticket.isHumanHandled()) {
+            return false;
+        }
+        Instant lastActive = ticket.getHumanLastActivityAt() != null
+                ? ticket.getHumanLastActivityAt()
+                : (ticket.getUpdatedAt() != null ? ticket.getUpdatedAt() : ticket.getCreatedAt());
+        return lastActive != null && lastActive.plus(timeout).isBefore(now);
+    }
+
+    private void autoReleaseExpired(Ticket ticket) {
+        ticket.setHumanHandled(false);
+        ticket.setHandledBy(null);
+        ticket.setAssignee(null);
+        ticket.setHumanLastActivityAt(null);
+        Ticket saved = ticketRepository.save(ticket);
+        appendMessage(saved.getId(), saved.getConversationId(), MessageRole.SYSTEM,
+                "人工客服接管已超时，已自动交还 AI 客服继续为您服务。", List.of(), "system");
+        agentTraceService.recordNext(saved.getId(), saved.getConversationId(), AgentType.HUMAN,
+                "human_release", "system-timeout", saved.getTicketNo(), "auto_released_timeout", 0);
     }
 
     private void requireTakeover(Ticket ticket, String operator) {
@@ -316,7 +406,9 @@ public class TicketService {
     @Transactional(readOnly = true)
     public Page<TicketResponse> list(TicketStatus status, String customerNo, Pageable pageable) {
         Page<Ticket> page;
-        if (status != null) {
+        if (status != null && StringUtils.hasText(customerNo)) {
+            page = ticketRepository.findByCustomerNoAndStatus(customerNo, status, pageable);
+        } else if (status != null) {
             page = ticketRepository.findByStatus(status, pageable);
         } else if (StringUtils.hasText(customerNo)) {
             page = ticketRepository.findByCustomerNo(customerNo, pageable);
@@ -338,9 +430,41 @@ public class TicketService {
 
     @Transactional(readOnly = true)
     public List<MessageView> messages(String conversationId) {
-        return ticketMessageRepository.findByConversationIdOrderByCreatedAtAsc(conversationId).stream()
-                .map(this::toMessageView)
-                .toList();
+        return messages(conversationId, null, null, null);
+    }
+
+    /**
+     * Returns conversation messages ordered by creation time. {@code afterId} resumes after a known
+     * message id (reconnect cursor), {@code since} filters by creation time, and {@code limit} caps
+     * the number of messages returned.
+     */
+    @Transactional(readOnly = true)
+    public List<MessageView> messages(String conversationId, UUID afterId, Instant since, Integer limit) {
+        List<TicketMessage> all = ticketMessageRepository.findByConversationIdOrderByCreatedAtAsc(conversationId);
+        int startIndex = 0;
+        if (afterId != null) {
+            int foundIndex = -1;
+            for (int i = 0; i < all.size(); i++) {
+                if (afterId.equals(all.get(i).getId())) {
+                    foundIndex = i;
+                    break;
+                }
+            }
+            if (foundIndex < 0) {
+                throw BusinessException.notFound("消息不存在: " + afterId);
+            }
+            startIndex = foundIndex + 1;
+        }
+        int max = limit == null || limit <= 0 ? Integer.MAX_VALUE : limit;
+        List<MessageView> result = new ArrayList<>();
+        for (int i = startIndex; i < all.size() && result.size() < max; i++) {
+            TicketMessage message = all.get(i);
+            if (since != null && message.getCreatedAt() != null && !message.getCreatedAt().isAfter(since)) {
+                continue;
+            }
+            result.add(toMessageView(message));
+        }
+        return result;
     }
 
     @Transactional(readOnly = true)

@@ -75,6 +75,12 @@ class SecurityIntegrationTest {
 
         mockMvc.perform(get("/api/v1/tickets")
                         .header("X-API-Key", "demo-customer-key"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data.items").isArray());
+
+        mockMvc.perform(get("/api/v1/tickets/stats")
+                        .header("X-API-Key", "demo-customer-key"))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value(40300));
     }

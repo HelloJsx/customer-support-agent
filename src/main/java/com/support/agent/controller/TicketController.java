@@ -9,6 +9,7 @@ import com.support.agent.model.dto.ticket.HumanReplyRequest;
 import com.support.agent.model.dto.ticket.TicketDetailResponse;
 import com.support.agent.model.dto.ticket.TicketResponse;
 import com.support.agent.model.dto.ticket.UpdateTicketStatusRequest;
+import com.support.agent.model.entity.Ticket;
 import com.support.agent.model.enums.TicketStatus;
 import com.support.agent.security.AuthPrincipal;
 import com.support.agent.service.AgentTraceService;
@@ -22,9 +23,11 @@ import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.util.StringUtils;
 import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
@@ -51,8 +54,29 @@ public class TicketController {
             @RequestParam(required = false) String customerNo,
             @RequestParam(defaultValue = "0") @Min(0) int page,
             @RequestParam(defaultValue = "20") @Min(1) @Max(100) int size) {
+        AuthPrincipal principal = currentPrincipal();
+        String effectiveCustomerNo = customerNo;
+        if (principal != null && principal.hasRole("CUSTOMER")) {
+            // Never trust client-supplied customerNo for customer credentials.
+            effectiveCustomerNo = requireCustomerNo(principal);
+        }
         var pageable = PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "createdAt"));
-        return ApiResponse.ok(PageResult.from(ticketService.list(status, customerNo, pageable)));
+        return ApiResponse.ok(PageResult.from(ticketService.list(status, effectiveCustomerNo, pageable)));
+    }
+
+    @PreAuthorize("hasRole('CUSTOMER')")
+    @GetMapping("/my")
+    public ApiResponse<PageResult<TicketResponse>> myTickets(
+            @RequestParam(required = false) TicketStatus status,
+            @RequestParam(defaultValue = "0") @Min(0) int page,
+            @RequestParam(defaultValue = "20") @Min(1) @Max(100) int size) {
+        AuthPrincipal principal = currentPrincipal();
+        if (principal == null) {
+            throw new AccessDeniedException("未认证");
+        }
+        var pageable = PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "createdAt"));
+        return ApiResponse.ok(PageResult.from(
+                ticketService.list(status, requireCustomerNo(principal), pageable)));
     }
 
     @GetMapping("/stats")
@@ -62,6 +86,16 @@ public class TicketController {
 
     @GetMapping("/{ticketNo}")
     public ApiResponse<TicketDetailResponse> detail(@PathVariable String ticketNo) {
+        Ticket ticket = ticketService.getByTicketNo(ticketNo);
+        requireTicketAccess(ticket);
+        return ApiResponse.ok(ticketService.detail(ticketNo));
+    }
+
+    @PreAuthorize("hasRole('CUSTOMER')")
+    @GetMapping("/my/{ticketNo}")
+    public ApiResponse<TicketDetailResponse> myTicketDetail(@PathVariable String ticketNo) {
+        Ticket ticket = ticketService.getByTicketNo(ticketNo);
+        requireTicketAccess(ticket);
         return ApiResponse.ok(ticketService.detail(ticketNo));
     }
 
@@ -79,7 +113,9 @@ public class TicketController {
 
     @GetMapping("/{ticketNo}/traces")
     public ApiResponse<List<AgentStepView>> traces(@PathVariable String ticketNo) {
-        return ApiResponse.ok(agentTraceService.byTicket(ticketService.getByTicketNo(ticketNo).getId()));
+        Ticket ticket = ticketService.getByTicketNo(ticketNo);
+        requireTicketAccess(ticket);
+        return ApiResponse.ok(agentTraceService.byTicket(ticket.getId()));
     }
 
     @PreAuthorize("hasAnyRole('AGENT', 'ADMIN')")
@@ -99,14 +135,44 @@ public class TicketController {
     @PreAuthorize("hasAnyRole('AGENT', 'ADMIN')")
     @PostMapping("/{ticketNo}/release")
     public ApiResponse<TicketResponse> release(@PathVariable String ticketNo) {
+        AuthPrincipal principal = currentPrincipal();
+        if (principal != null && principal.hasRole("ADMIN")) {
+            return ApiResponse.ok(TicketResponse.from(ticketService.forceRelease(ticketNo, currentOperator())));
+        }
         return ApiResponse.ok(TicketResponse.from(ticketService.release(ticketNo, currentOperator())));
     }
 
-    private String currentOperator() {
+    @PreAuthorize("hasRole('ADMIN')")
+    @PostMapping("/{ticketNo}/force-release")
+    public ApiResponse<TicketResponse> forceRelease(@PathVariable String ticketNo) {
+        return ApiResponse.ok(TicketResponse.from(ticketService.forceRelease(ticketNo, currentOperator())));
+    }
+
+    private AuthPrincipal currentPrincipal() {
         Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
         if (authentication != null && authentication.getPrincipal() instanceof AuthPrincipal principal) {
-            return principal.name();
+            return principal;
         }
-        return "human-agent";
+        return null;
+    }
+
+    private String currentOperator() {
+        AuthPrincipal principal = currentPrincipal();
+        return principal != null ? principal.name() : "human-agent";
+    }
+
+    private String requireCustomerNo(AuthPrincipal principal) {
+        if (!StringUtils.hasText(principal.customerNo())) {
+            throw new AccessDeniedException("当前客户凭证未绑定 customerNo");
+        }
+        return principal.customerNo();
+    }
+
+    private void requireTicketAccess(Ticket ticket) {
+        AuthPrincipal principal = currentPrincipal();
+        if (principal != null && principal.hasRole("CUSTOMER")
+                && !requireCustomerNo(principal).equals(ticket.getCustomerNo())) {
+            throw new AccessDeniedException("无权访问其他客户数据");
+        }
     }
 }

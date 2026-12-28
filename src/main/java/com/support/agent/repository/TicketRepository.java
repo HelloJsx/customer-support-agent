@@ -4,6 +4,7 @@ import com.support.agent.model.entity.Ticket;
 import com.support.agent.model.enums.Intent;
 import com.support.agent.model.enums.TicketStatus;
 import java.util.Collection;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.data.domain.Page;
@@ -22,6 +23,8 @@ public interface TicketRepository extends JpaRepository<Ticket, UUID> {
     Optional<Ticket> findTopByConversationIdAndHumanHandledTrueAndStatusInOrderByCreatedAtDesc(
             String conversationId, Collection<TicketStatus> statuses);
 
+    List<Ticket> findByHumanHandledTrueAndStatusIn(Collection<TicketStatus> statuses);
+
     Optional<Ticket> findTopByConversationIdAndCustomerNoAndIntentAndStatusInOrderByCreatedAtDesc(
             String conversationId, String customerNo, Intent intent, Collection<TicketStatus> statuses);
 
@@ -31,6 +34,8 @@ public interface TicketRepository extends JpaRepository<Ticket, UUID> {
     Page<Ticket> findByStatus(TicketStatus status, Pageable pageable);
 
     Page<Ticket> findByCustomerNo(String customerNo, Pageable pageable);
+
+    Page<Ticket> findByCustomerNoAndStatus(String customerNo, TicketStatus status, Pageable pageable);
 
     long countByStatus(TicketStatus status);
 }

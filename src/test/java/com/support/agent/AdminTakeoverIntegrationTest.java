@@ -1,5 +1,6 @@
 package com.support.agent;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -7,6 +8,11 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.jayway.jsonpath.JsonPath;
+import com.support.agent.model.entity.Ticket;
+import com.support.agent.repository.TicketRepository;
+import com.support.agent.service.TicketService;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -23,6 +29,10 @@ class AdminTakeoverIntegrationTest {
 
     @Autowired
     private MockMvc mockMvc;
+    @Autowired
+    private TicketRepository ticketRepository;
+    @Autowired
+    private TicketService ticketService;
 
     @Test
     void humanTakeoverPausesAiAndHumanReplyIsVisibleToCustomer() throws Exception {
@@ -135,6 +145,111 @@ class AdminTakeoverIntegrationTest {
                         .header("X-API-Key", "demo-agent-key"))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value(40900));
+    }
+
+    @Test
+    void adminCanForceReleaseAnotherAgentsTakeover() throws Exception {
+        String chatBody = mockMvc.perform(post("/api/v1/chat")
+                        .header("X-API-Key", "demo-customer-key")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"customerNo":"CUST-001","message":"我的订单 ORD-2026001 到哪了？"}
+                                """))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        String ticketNo = JsonPath.read(chatBody, "$.data.ticketNo");
+
+        mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/takeover")
+                        .header("X-API-Key", "demo-agent-key"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.handledBy").value("local-agent"));
+
+        mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/release")
+                        .header("X-API-Key", "demo-admin-key"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.humanHandled").value(false));
+
+        mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/takeover")
+                        .header("X-API-Key", "demo-agent-key"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.handledBy").value("local-agent"));
+
+        mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/force-release")
+                        .header("X-API-Key", "demo-admin-key"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.humanHandled").value(false));
+
+        mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/force-release")
+                        .header("X-API-Key", "demo-agent-key"))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void expiredTakeoverAutoReleasesAndAiResumesOnNextCustomerMessage() throws Exception {
+        String chatBody = mockMvc.perform(post("/api/v1/chat")
+                        .header("X-API-Key", "demo-customer-key")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"customerNo":"CUST-001","message":"我的订单 ORD-2026002 到哪了？"}
+                                """))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        String conversationId = JsonPath.read(chatBody, "$.data.conversationId");
+        String ticketNo = JsonPath.read(chatBody, "$.data.ticketNo");
+
+        mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/takeover")
+                        .header("X-API-Key", "demo-agent-key"))
+                .andExpect(status().isOk());
+        expireTakeover(ticketNo);
+
+        mockMvc.perform(post("/api/v1/chat")
+                        .header("X-API-Key", "demo-customer-key")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"customerNo":"CUST-001","conversationId":"%s","message":"订单 ORD-2026002 到哪了？"}
+                                """.formatted(conversationId)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.handledByHuman").value(false))
+                .andExpect(jsonPath("$.data.answer").value(
+                        org.hamcrest.Matchers.containsString("订单 ORD-2026002")));
+
+        Ticket ticket = ticketRepository.findByTicketNo(ticketNo).orElseThrow();
+        assertThat(ticket.isHumanHandled()).isFalse();
+
+        mockMvc.perform(get("/api/v1/chat/" + conversationId + "/messages")
+                        .header("X-API-Key", "demo-customer-key"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[*].content").value(
+                        org.hamcrest.Matchers.hasItem(org.hamcrest.Matchers.containsString("接管已超时"))));
+    }
+
+    @Test
+    void releaseExpiredTakeoversReleasesIdleHumanTickets() throws Exception {
+        String chatBody = mockMvc.perform(post("/api/v1/chat")
+                        .header("X-API-Key", "demo-customer-key")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"customerNo":"CUST-001","message":"订单 ORD-2026003 到哪了？"}
+                                """))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        String ticketNo = JsonPath.read(chatBody, "$.data.ticketNo");
+
+        mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/takeover")
+                        .header("X-API-Key", "demo-agent-key"))
+                .andExpect(status().isOk());
+        expireTakeover(ticketNo);
+
+        ticketService.releaseExpiredTakeovers();
+
+        Ticket ticket = ticketRepository.findByTicketNo(ticketNo).orElseThrow();
+        assertThat(ticket.isHumanHandled()).isFalse();
+    }
+
+    private void expireTakeover(String ticketNo) {
+        Ticket ticket = ticketRepository.findByTicketNo(ticketNo).orElseThrow();
+        ticket.setHumanLastActivityAt(Instant.now().minus(Duration.ofMinutes(31)));
+        ticketRepository.saveAndFlush(ticket);
     }
 
     @Test

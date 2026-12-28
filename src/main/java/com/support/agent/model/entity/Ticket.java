@@ -56,6 +56,9 @@ public class Ticket extends BaseEntity {
     @Column(name = "handled_by", length = 64)
     private String handledBy;
 
+    @Column(name = "human_last_active_at")
+    private Instant humanLastActivityAt;
+
     @Column(name = "closed_at")
     private Instant closedAt;
 }

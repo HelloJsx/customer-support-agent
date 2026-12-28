@@ -153,7 +153,7 @@ curl -X POST http://localhost:8080/api/v1/knowledge/reindex \
 
 | 角色 | 权限 |
 |------|------|
-| `CUSTOMER` | 对话、会话消息/记忆（仅限绑定 `customerNo`）、查询本客户订单 |
+| `CUSTOMER` | 对话、会话消息/记忆（仅限绑定 `customerNo`）、查询本客户订单、只读查询自有工单与审批（`/tickets/my`、`/approvals/my` 及受归属校验的列表/详情） |
 | `AGENT` | 客户侧能力 + 工单列表/详情/创建/状态流转、审批单查询、知识检索 |
 | `ADMIN` | 全部管理能力，包括审批决策、知识重建索引、评估回归 |
 | `SERVICE` | 服务间调用：对话、订单、工单、知识检索/重建索引、评估；不能做审批决策 |
@@ -277,7 +277,26 @@ curl -X POST http://localhost:8080/api/v1/tickets/{ticketNo}/messages \
 curl -X POST http://localhost:8080/api/v1/tickets/{ticketNo}/release -H 'X-API-Key: demo-agent-key'
 ```
 
-接管后工单 `humanHandled=true`、`assignee/handledBy` 记录当前客服，客户继续发消息时 AI 暂停自动回复（仅落库并提示等待人工），人工回复以 `HUMAN_AGENT` 角色写入会话并同步记忆。点击“交还 AI”后恢复自动处理。
+接管后工单 `humanHandled=true`、`assignee/handledBy` 记录当前客服，客户继续发消息时 AI 暂停自动回复（仅落库并提示等待人工），人工回复以 `HUMAN_AGENT` 角色写入会话并同步记忆。点击“交还 AI”后恢复自动处理；管理员可调用 `POST /api/v1/tickets/{ticketNo}/force-release`（或直接调用 `release`）强制释放他人接管的工单。接管空闲超过 `AGENT_TAKEOVER_TIMEOUT`（默认 `30m`，`0` 禁用）会在定时巡检或下一条客户消息时自动交还 AI 并写入系统消息。
+
+客户侧无需再发消息即可实时收到人工回复、审批结果与退款执行系统消息：
+
+```bash
+# SSE 订阅（先收到 connected 事件，后续推 message 事件，data 为 MessageView JSON）
+curl -N http://localhost:8080/api/v1/chat/{conversationId}/events -H 'X-API-Key: demo-customer-key'
+
+# 断线重连补偿：按消息游标或时间增量拉取
+curl -s 'http://localhost:8080/api/v1/chat/{conversationId}/messages?afterId={messageId}&limit=100' \
+  -H 'X-API-Key: demo-customer-key'
+curl -s 'http://localhost:8080/api/v1/chat/{conversationId}/messages?since=2026-01-01T00:00:00Z' \
+  -H 'X-API-Key: demo-customer-key'
+
+# 客户查询自身工单与审批进度
+curl -s 'http://localhost:8080/api/v1/tickets/my?size=20' -H 'X-API-Key: demo-customer-key'
+curl -s http://localhost:8080/api/v1/tickets/my/{ticketNo} -H 'X-API-Key: demo-customer-key'
+curl -s 'http://localhost:8080/api/v1/approvals/my?size=20' -H 'X-API-Key: demo-customer-key'
+curl -s http://localhost:8080/api/v1/approvals/my/{approvalNo} -H 'X-API-Key: demo-customer-key'
+```
 
 ### 5.8 Token 与成本统计
 
@@ -302,7 +321,7 @@ curl -s 'http://localhost:8080/api/v1/usage/summary?from=2026-01-01T00:00:00Z&to
 | `customers` | 客户主数据（`customer_no` 为业务主键） |
 | `orders` | 演示订单、物流、金额、签收时间 |
 | `conversations` | 会话元数据（标题、最后消息时间） |
-| `tickets` | 工单（PENDING / IN_PROGRESS / WAITING_APPROVAL / RESOLVED / ESCALATED / CLOSED） |
+| `tickets` | 工单（PENDING / IN_PROGRESS / WAITING_APPROVAL / RESOLVED / ESCALATED / CLOSED，含 `human_last_active_at` 接管超时基准） |
 | `ticket_messages` | 用户、Agent、人工、系统消息，含引用 JSON |
 | `agent_traces` | 每一步 Agent 决策、工具调用、耗时 |
 | `approval_requests` | 敏感操作审批单 |
@@ -337,7 +356,7 @@ mvn test
 2. `RefundApprovalFlowTest`：对话 → 退款草稿 → 审批通过 → 退款/订单/工单状态联动。
 3. `EvaluationAcceptanceTest`：25 条固定用例回归，断言意图准确率 ≥ 90%、审批护栏 100% 通过。
 4. `SecurityIntegrationTest`：401/403 统一响应、API Key / Bearer / 服务密钥认证、角色授权、客户数据隔离与用量接口权限。
-5. `AdminTakeoverIntegrationTest`：人工接管、人工回复、AI 暂停/交还、终态工单拒绝接管与工作台页面访问。
+5. `AdminTakeoverIntegrationTest`：人工接管、人工回复、AI 暂停/交还、管理员强制释放、接管超时懒释放/定时释放、终态工单拒绝接管与工作台页面访问。
 6. `StreamingChatIntegrationTest`：SSE `meta`/`token`/`done` 事件、流式内容与最终答案一致、流式接口认证与客户隔离。
 7. `ToolLoopIntegrationTest`：Order / Refund / Escalation 工具循环、提示注入隔离、退款草稿护栏、失败降级与 Token 用量/成本落库。
 8. `ReviewerAgentTest`：退款措辞（含“退款成功”等变体）与知识引用护栏、LLM 修正调用、合法审批草稿不误伤。
@@ -351,6 +370,8 @@ mvn test
 16. `AsyncContextPropagationTest`：虚拟线程 Runnable/Callable 的 MDC `traceId` 与 `SecurityContext` 传播，以及调用线程上下文保持不变。
 17. `KnowledgeChunkerTest` / `KnowledgeServiceRetrievalTest` / `KnowledgeAgentCitationTest`：标题感知分块与 `headingPath`/`chunkIndex` 元数据、同文档多段召回与每文档上限、BM25 绝对阈值、向量 + 关键词 RRF 融合与失败降级、引用编号绑定/越界剔除/无资料清空引用、发布即时刷新索引、向量批次原子切换/失败保留旧索引与配置错误提示。
 18. `KnowledgeAdminIntegrationTest`：classpath 种子入库、草稿新增/编辑/发布/下架与在线检索即时生效、草稿检索预览、角色权限（ADMIN 写 / AGENT 读）与无 EmbeddingModel 时的友好 `reindex` 错误。
+19. `ConversationRealtimeIntegrationTest`：人工回复通过会话 SSE 实时推送 `HUMAN_AGENT` 消息、审批决议通过 SSE 推送 `SYSTEM` 消息，以及 `afterId`/`since`/`limit` 增量消息拉取。
+20. `CustomerSelfServiceIntegrationTest`：CUSTOMER 只能查询自身工单与审批（列表/详情/统计/忽略伪造 `customerNo`），跨客户访问返回 403，员工 `/my` 与匿名访问被拒绝。
 
 ### 配置组合与降级路径
 
@@ -362,6 +383,8 @@ mvn test
 | `AGENT_MAX_REVIEW_ROUNDS` | `1` | Reviewer 对违规措辞（未授权退款表述、知识引用缺失）回传修正的最大轮数；确定性护栏始终生效 |
 | `RAG_VECTOR_STORE` | `none` | 可选 `pgvector`（docker）；需同时 `AI_ENABLED=true` 才会创建 EmbeddingModel；未启用/向量失败时回退 BM25 检索，`reindex` 原子切换向量批次 |
 | `MEMORY_STORE` | `in-memory` | `docker` 使用 `redis`；Redis 不可用时记忆读写降级为空、会话槽位降级为实例内存，消息仍落库 |
+| `AGENT_TAKEOVER_TIMEOUT` | `30m` | 人工接管空闲超时自动交还 AI（`0` 禁用）；下一条客户消息会触发懒释放 |
+| `AGENT_TAKEOVER_CHECK_INTERVAL_MS` | `300000` | 接管超时定时巡检间隔 |
 
 Supervisor 返回非法 JSON、未知意图或空结果时自动回退 `RuleBasedRouter`；LLM 输出的 `parallelIntents` 仅保留 `ORDER` / `KNOWLEDGE` 且 `ESCALATION` / `UNKNOWN` 主意图不并行。规则兜底无法匹配时返回 `UNKNOWN`（不误判为 KNOWLEDGE/ESCALATION），由 Clarification Agent 追问澄清；`RuleBasedRouter` 只在“转人工/人工客服/人工服务/找人工”等短语出现时升级人工，“人工审批要多久”等咨询不会被误升级。
 

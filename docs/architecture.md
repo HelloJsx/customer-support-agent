@@ -63,6 +63,7 @@ flowchart LR
 8. 持久化 Agent 回复、更新工单状态、写入会话记忆，并在短事务提交后保存会话槽位（`lastOrderNo` / `lastIntent` / `pendingClarification` / `activeTicketIdByDomain`）。
 9. 返回 `ChatResponse`（或经 SSE 输出 `meta` / `token` / `done`，按需附带 `progress` / `replace` 事件），包含完整 `trace`。
 10. 并行 Agent、工具循环并发工具与 SSE 流式服务等虚拟线程任务统一通过 `AsyncContextPropagation` 传播 MDC `traceId` 与 Spring `SecurityContext`，任务结束后恢复/清理线程上下文。
+11. 人工/系统消息实时推送：`humanReply`、审批决议系统消息与退款执行结果落库后，在事务提交后通过 `ConversationEventBus`（当前为进程内广播）发布；客户可订阅 `GET /api/v1/chat/{conversationId}/events`（SSE 先发 `connected`，随后推送 `message` 事件），断线重连通过 `GET /api/v1/chat/{conversationId}/messages?afterId=&since=&limit=` 增量补偿。
 
 SSE 流式一致性策略：
 
@@ -151,6 +152,8 @@ stateDiagram-v2
 
 非法流转抛 `BusinessException.invalidState`；人工通过 `PATCH /api/v1/tickets/{ticketNo}/status` 变更状态时额外记录 `status_change` trace 步骤。`RESOLVED` / `CLOSED` 记录 `closedAt`，`CLOSED` 为终态。保留 `PENDING -> RESOLVED` 以兼容管理后台直接关闭新建工单的既有行为。
 
+人工接管生命周期：`tickets.human_last_active_at` 记录接管与最近一次人工回复时间；超过 `app.agent.takeover-timeout`（默认 30m，`0` 禁用）后，定时巡检（`app.agent.takeover-check-interval-ms`）或下一条客户消息触发的懒释放会自动交还 AI，写入系统消息并发布事件。管理员可通过 `POST /api/v1/tickets/{ticketNo}/release` 或 `POST /api/v1/tickets/{ticketNo}/force-release` 强制释放他人接管的工单。`CUSTOMER` 可只读查询自身工单与审批：`GET /api/v1/tickets/my`、`GET /api/v1/tickets/my/{ticketNo}`、`GET /api/v1/approvals/my`、`GET /api/v1/approvals/my/{approvalNo}`（同时现有列表/详情接口对 `CUSTOMER` 强制按绑定 `customerNo` 过滤并校验归属，忽略伪造的 `customerNo` 参数）。
+
 ## 4. 记忆与持久化
 
 | 数据 | 存储 | 生命周期 |
@@ -158,7 +161,7 @@ stateDiagram-v2
 | 多轮上下文 | Redis / 内存 `ChatMemoryStore` | 24h 滑动窗口，默认 20 条 |
 | 会话槽位 | Redis Hash `chat:context:{conversationId}` / 内存 `ConversationContextStore` | 与记忆相同的 TTL；Redis 异常时降级为本实例内存 |
 | 完整对话 | `ticket_messages` | 永久（工单归档） |
-| 工单状态 | `tickets` | 永久 |
+| 工单状态 | `tickets`（含 `human_last_active_at` 接管超时基准） | 永久 |
 | Agent 决策 | `agent_traces` | 永久 |
 | 知识原文 | `knowledge_documents`（启动时从 classpath `knowledge/*.md` 补齐种子） | 永久；`DRAFT` / `PUBLISHED` / `ARCHIVED` + 乐观锁 version，运行时检索只用已发布版本 |
 | 向量索引状态 | `knowledge_index_state` | 记录当前生效的向量批次，`reindex` 写新批次后原子切换 |
@@ -186,6 +189,8 @@ stateDiagram-v2
 | `AGENT_PARALLEL_AGENT_TIMEOUT` | `30s` | 副 Agent 超时后丢弃其答案并记录 `failed` |
 | `AGENT_STREAM_TIMEOUT` | `110s` | 流式请求整链路超时预算，约束单次流式 LLM 等待时间 |
 | `AGENT_SSE_TIMEOUT` | `120s` | SseEmitter 超时，应大于 `AGENT_STREAM_TIMEOUT` |
+| `AGENT_TAKEOVER_TIMEOUT` | `30m` | 人工接管空闲超时后自动交还 AI（`0` 禁用）；下一条客户消息也会触发懒释放 |
+| `AGENT_TAKEOVER_CHECK_INTERVAL_MS` | `300000` | 接管超时定时巡检间隔（毫秒） |
 | `AGENT_REVIEWER_ENABLED` | `true` | 确定性 Reviewer 护栏；LLM 修正额外受 `AGENT_MAX_REVIEW_ROUNDS` 约束 |
 | `RAG_VECTOR_STORE` | `none` | 可选 `pgvector`（docker）；未启用或向量不可用时回退 BM25 检索 |
 | `app.rag.max-chunks-per-document` | `2` | 每篇文档最多返回的 chunk 数，受全局 topK 预算约束 |
@@ -201,7 +206,7 @@ stateDiagram-v2
 
 - Spring Security 无状态过滤链：外部 API 使用 `X-API-Key` / `Authorization: Bearer`，服务间调用使用 `X-Service-Key`；未认证 401 / 无权限 403 均返回统一 `ApiResponse`。
 - 角色授权：`CUSTOMER` / `AGENT` / `ADMIN` / `SERVICE`；审批决策仅 `ADMIN`，重建索引与评估允许 `ADMIN` / `SERVICE`。
-- `CUSTOMER` 凭证绑定 `customerNo`，对话、会话记录与订单查询会校验归属，越权返回 403。
+- `CUSTOMER` 凭证绑定 `customerNo`，对话、会话记录、订单查询、自有工单与审批查询均校验归属，越权返回 403；客户侧列表忽略客户端传入的 `customerNo` 参数；工单统计与写操作仅限员工角色。
 - 所有订单查询校验 `customerNo`，越权查询统一返回“订单不存在”。
 - 退款只能生成草稿，审批通过后进入 Outbox 由服务端异步执行（当前默认 Mock 网关），执行成功后才推进订单与工单终态。
 - `AgentResponse` 携带服务端确认的 `GuardrailFacts`（退款草稿号、审批单号、金额、`refundExecuted=false` 等）；Reviewer 基于事实对**所有意图**输出拦截“已退款/退款成功/款项已原路退回/已经帮您退了/已到账”等完成态断言，同时放行“退款成功后一般 1-3 个工作日到账”等条件/政策说明。

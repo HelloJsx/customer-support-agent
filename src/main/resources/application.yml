@@ -70,6 +70,9 @@ app:
     parallel-agent-timeout: ${AGENT_PARALLEL_AGENT_TIMEOUT:30s}
     stream-timeout: ${AGENT_STREAM_TIMEOUT:110s}
     sse-timeout: ${AGENT_SSE_TIMEOUT:120s}
+    # Auto-release human takeover after this idle duration; 0s disables automatic timeout.
+    takeover-timeout: ${AGENT_TAKEOVER_TIMEOUT:30m}
+    takeover-check-interval-ms: ${AGENT_TAKEOVER_CHECK_INTERVAL_MS:300000}
   memory:
     store: ${MEMORY_STORE:in-memory}
     max-messages: 20

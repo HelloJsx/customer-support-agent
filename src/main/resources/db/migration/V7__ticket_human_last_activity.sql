@@ -1,0 +1,1 @@
+ALTER TABLE tickets ADD COLUMN human_last_active_at TIMESTAMP WITH TIME ZONE;

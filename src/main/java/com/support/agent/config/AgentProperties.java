@@ -31,4 +31,7 @@ public class AgentProperties {
 
     /** SSE emitter timeout; should be larger than streamTimeout so the inner pipeline finishes first. */
     private Duration sseTimeout = Duration.ofSeconds(120);
+
+    /** Auto-release human takeover after this idle duration; zero or negative disables timeout. */
+    private Duration takeoverTimeout = Duration.ofMinutes(30);
 }
