@@ -91,6 +91,13 @@ class StreamingConsistencyTest {
                 .doesNotContain("已退款成功");
         assertThat(listener.done).isSameAs(response);
         assertThat(lastAssistantMessage(conversationId)).isEqualTo(response.answer());
+        assertThat(response.trace())
+                .filteredOn(step -> "review_answer".equals(step.action()))
+                .hasSize(1)
+                .allSatisfy(step -> {
+                    assertThat(step.inputSummary()).isEqualTo(response.answer());
+                    assertThat(step.outputSummary()).isEqualTo(response.answer());
+                });
     }
 
     @Test

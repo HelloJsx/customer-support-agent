@@ -15,6 +15,7 @@ import dev.langchain4j.agent.tool.Tool;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ToolExecutionResultMessage;
+import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.chat.ChatModel;
 import java.util.List;
 import java.util.Optional;
@@ -57,6 +58,25 @@ class ToolLoopParallelToolExecutionTest {
         assertThat(toolResults).hasSize(2);
         assertThat(toolResults.get(0).text()).isEqualTo("first:a");
         assertThat(toolResults.get(1).text()).isEqualTo("second:b");
+    }
+
+    @Test
+    void historyAlreadyContainingCurrentUserMessageIsNotDuplicatedInPrompt() {
+        ScriptedToolLoopChatModel chatModel = new ScriptedToolLoopChatModel();
+        chatModel.enqueue(AiMessage.from("done"));
+        ToolLoopService service = newService(chatModel);
+        AgentContext context = AgentContext.builder()
+                .userMessage("check both")
+                .intent(Intent.ORDER)
+                .history(List.of(UserMessage.from("check both")))
+                .build();
+
+        Optional<ToolLoopResult> result = service.run("system", context, new BlockingTools(new CyclicBarrier(1)));
+
+        assertThat(result).isPresent();
+        assertThat(chatModel.requests().get(0).messages())
+                .filteredOn(UserMessage.class::isInstance)
+                .hasSize(1);
     }
 
     @SuppressWarnings("unchecked")

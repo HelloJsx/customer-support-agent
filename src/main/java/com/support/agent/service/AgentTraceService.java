@@ -14,48 +14,66 @@ import org.springframework.transaction.annotation.Transactional;
 @RequiredArgsConstructor
 public class AgentTraceService {
 
+    private static final int SUMMARY_LIMIT = 1000;
+
     private final AgentTraceRepository agentTraceRepository;
 
     @Transactional
     public AgentStepView record(UUID ticketId, String conversationId, int stepNo, AgentType agent,
                                 String action, String inputSummary, String outputSummary,
                                 String decision, long latencyMs) {
+        return record(ticketId, conversationId, 1, stepNo, agent, action,
+                inputSummary, outputSummary, decision, latencyMs);
+    }
+
+    @Transactional
+    public AgentStepView record(UUID ticketId, String conversationId, int turnNo, int stepNo, AgentType agent,
+                                String action, String inputSummary, String outputSummary,
+                                String decision, long latencyMs) {
         AgentTrace trace = new AgentTrace();
         trace.setTicketId(ticketId);
         trace.setConversationId(conversationId);
+        trace.setTurnNo(Math.max(1, turnNo));
         trace.setStepNo(stepNo);
         trace.setAgent(agent);
         trace.setAction(action);
-        trace.setInputSummary(inputSummary);
-        trace.setOutputSummary(outputSummary);
+        trace.setInputSummary(truncate(inputSummary));
+        trace.setOutputSummary(truncate(outputSummary));
         trace.setDecision(decision);
         trace.setLatencyMs(latencyMs);
         agentTraceRepository.save(trace);
-        return new AgentStepView(agent, action, decision, latencyMs);
+        return AgentStepView.from(trace);
     }
 
     @Transactional(readOnly = true)
     public int nextStepNo(UUID ticketId) {
-        return agentTraceRepository.findByTicketIdOrderByStepNoAsc(ticketId).stream()
-                .mapToInt(AgentTrace::getStepNo)
-                .max()
-                .orElse(0) + 1;
+        return agentTraceRepository.maxStepNo(ticketId) + 1;
+    }
+
+    @Transactional(readOnly = true)
+    public int nextTurnNo(UUID ticketId) {
+        return agentTraceRepository.maxTurnNo(ticketId) + 1;
     }
 
     @Transactional
     public AgentStepView recordNext(UUID ticketId, String conversationId, AgentType agent,
                                     String action, String inputSummary, String outputSummary,
                                     String decision, long latencyMs) {
-        return record(ticketId, conversationId, nextStepNo(ticketId), agent, action,
-                inputSummary, outputSummary, decision, latencyMs);
+        return record(ticketId, conversationId, nextTurnNo(ticketId), nextStepNo(ticketId),
+                agent, action, inputSummary, outputSummary, decision, latencyMs);
     }
 
     @Transactional(readOnly = true)
     public List<AgentStepView> byTicket(UUID ticketId) {
-        return agentTraceRepository.findByTicketIdOrderByStepNoAsc(ticketId).stream()
-                .map(trace -> new AgentStepView(
-                        trace.getAgent(), trace.getAction(), trace.getDecision(),
-                        trace.getLatencyMs() == null ? 0L : trace.getLatencyMs()))
+        return agentTraceRepository.findByTicketIdOrderByTurnNoAscStepNoAsc(ticketId).stream()
+                .map(AgentStepView::from)
                 .toList();
+    }
+
+    private String truncate(String text) {
+        if (text == null || text.length() <= SUMMARY_LIMIT) {
+            return text;
+        }
+        return text.substring(0, SUMMARY_LIMIT);
     }
 }

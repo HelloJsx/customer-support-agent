@@ -15,6 +15,7 @@ import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.data.message.ToolExecutionResultMessage;
 import dev.langchain4j.data.message.UserMessage;
+import dev.langchain4j.exception.ToolExecutionException;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
@@ -32,6 +33,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.slf4j.MDC;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
@@ -71,7 +73,13 @@ public class ToolLoopService {
         if (context.getHistory() != null) {
             messages.addAll(context.getHistory());
         }
-        messages.add(UserMessage.from(context.getUserMessage()));
+        // Conversation memory history convention already ends with the current user message.
+        // Only append it when a caller provides history without it (e.g. direct unit usage).
+        boolean historyHasCurrentUser = !messages.isEmpty()
+                && messages.get(messages.size() - 1) instanceof UserMessage;
+        if (!historyHasCurrentUser && StringUtils.hasText(context.getUserMessage())) {
+            messages.add(UserMessage.from(context.getUserMessage()));
+        }
 
         ToolInvocationCollector collector = new ToolInvocationCollector(objectMapper);
         int maxRounds = Math.max(1, agentProperties.getMaxToolRounds());
@@ -117,6 +125,9 @@ public class ToolLoopService {
         } catch (Exception ex) {
             log.warn("Tool loop failed, falling back to deterministic path: {}", ex.getMessage());
             return Optional.empty();
+        } finally {
+            // Preserve already executed tool invocations for audit traces even on fallback.
+            context.captureToolInvocations(collector.invocations());
         }
     }
 
@@ -172,10 +183,19 @@ public class ToolLoopService {
             return result == null ? "" : result;
         } catch (TicketTransitionException ex) {
             throw ex;
+        } catch (ToolExecutionException ex) {
+            Throwable cause = ex.getCause();
+            if (cause instanceof TicketTransitionException transitionException) {
+                throw transitionException;
+            }
+            log.warn("Tool '{}' execution failed [traceId={}]: {}", request.name(),
+                    MDC.get("traceId"), cause == null ? ex.getMessage() : cause.getMessage(), cause == null ? ex : cause);
+            return "工具暂时不可用，请稍后再试";
         } catch (Exception ex) {
-            // Surface the failure to the model as a tool result so it can answer politely.
-            log.warn("Tool '{}' execution failed: {}", request.name(), ex.getMessage());
-            return "工具执行失败: " + ex.getMessage();
+            // Hide internal SQL/class/third-party details from the model; log with traceId only.
+            log.warn("Tool '{}' execution failed [traceId={}]: {}", request.name(),
+                    MDC.get("traceId"), ex.getMessage(), ex);
+            return "工具暂时不可用，请稍后再试";
         }
     }
 
@@ -183,8 +203,13 @@ public class ToolLoopService {
         Map<String, ToolExecutor> executors = new LinkedHashMap<>();
         for (Method method : boundTools.getClass().getMethods()) {
             if (method.isAnnotationPresent(Tool.class)) {
-                executors.put(ToolSpecifications.toolNameFrom(method),
-                        new DefaultToolExecutor(boundTools, method));
+                DefaultToolExecutor executor = new DefaultToolExecutor.Builder()
+                        .object(boundTools)
+                        .originalMethod(method)
+                        .methodToInvoke(method)
+                        .propagateToolExecutionExceptions(true)
+                        .build();
+                executors.put(ToolSpecifications.toolNameFrom(method), executor);
             }
         }
         return executors;

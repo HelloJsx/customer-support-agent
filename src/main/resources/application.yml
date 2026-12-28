@@ -44,6 +44,11 @@ app:
     log-requests: false
     input-cost-per-million-tokens: ${AI_INPUT_COST_PER_MILLION:0}
     output-cost-per-million-tokens: ${AI_OUTPUT_COST_PER_MILLION:0}
+    # Optional per-model pricing overrides, e.g.:
+    # model-prices:
+    #   deepseek-chat:
+    #     input-cost-per-million-tokens: 0.27
+    #     output-cost-per-million-tokens: 1.10
   rag:
     vector-store: ${RAG_VECTOR_STORE:none}
     dimension: ${RAG_DIMENSION:1536}

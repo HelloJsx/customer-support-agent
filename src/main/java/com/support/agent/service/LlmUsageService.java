@@ -10,13 +10,11 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
-import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
@@ -59,7 +57,11 @@ public class LlmUsageService {
         }
     }
 
-    @Transactional
+    /**
+     * Persists accumulated usage in an independent transaction so that a business transaction
+     * rollback never loses consumed token cost records.
+     */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void flush(UUID ticketId, String conversationId) {
         RequestUsage requestUsage = current.get();
         if (requestUsage == null) {
@@ -82,7 +84,8 @@ public class LlmUsageService {
             entity.setInputTokens(pending.inputTokens());
             entity.setOutputTokens(pending.outputTokens());
             entity.setTotalTokens(pending.totalTokens());
-            entity.setEstimatedCost(estimateCost(pending.inputTokens(), pending.outputTokens()));
+            entity.setEstimatedCost(estimateCost(
+                    pending.model(), pending.inputTokens(), pending.outputTokens()));
             llmUsageRepository.save(entity);
         }
     }
@@ -93,63 +96,72 @@ public class LlmUsageService {
 
     @Transactional(readOnly = true)
     public UsageSummaryView summary(Instant from, Instant to) {
-        List<LlmUsage> rows = llmUsageRepository.findAll(Sort.by(Sort.Direction.ASC, "createdAt")).stream()
-                .filter(row -> from == null || !row.getCreatedAt().isBefore(from))
-                .filter(row -> to == null || row.getCreatedAt().isBefore(to))
-                .toList();
+        Instant fromParam = from == null ? Instant.EPOCH : from;
+        Instant toParam = to == null ? Instant.now().plusSeconds(1) : to;
 
-        Totals total = new Totals();
-        Map<String, Totals> byAgent = new LinkedHashMap<>();
-        Map<String, Totals> byModel = new LinkedHashMap<>();
-        for (LlmUsage row : rows) {
-            total.add(row);
-            byAgent.computeIfAbsent(row.getAgent(), key -> new Totals()).add(row);
-            String model = row.getModel() == null ? "unknown" : row.getModel();
-            byModel.computeIfAbsent(model, key -> new Totals()).add(row);
-        }
+        List<Object[]> totalRows = llmUsageRepository.aggregateTotals(fromParam, toParam);
+        Object[] totalRow = totalRows.isEmpty() || totalRows.get(0) == null
+                ? new Object[]{0L, 0L, 0L, 0L, BigDecimal.ZERO}
+                : totalRows.get(0);
+
         return new UsageSummaryView(
                 from,
                 to,
-                total.calls,
-                total.inputTokens,
-                total.outputTokens,
-                total.totalTokens,
-                total.estimatedCost,
-                toGroups(byAgent),
-                toGroups(byModel));
+                asLong(totalRow[0]),
+                asLong(totalRow[1]),
+                asLong(totalRow[2]),
+                asLong(totalRow[3]),
+                asBigDecimal(totalRow[4]),
+                toGroups(llmUsageRepository.aggregateByAgent(fromParam, toParam)),
+                toGroups(llmUsageRepository.aggregateByModel(fromParam, toParam)));
     }
 
-    private List<UsageGroup> toGroups(Map<String, Totals> groups) {
-        List<UsageGroup> result = new ArrayList<>();
-        for (Map.Entry<String, Totals> entry : groups.entrySet()) {
-            Totals value = entry.getValue();
-            result.add(new UsageGroup(entry.getKey(), value.calls, value.inputTokens, value.outputTokens,
-                    value.totalTokens, value.estimatedCost));
+    private List<UsageGroup> toGroups(List<Object[]> rows) {
+        List<UsageGroup> result = new ArrayList<>(rows.size());
+        for (Object[] row : rows) {
+            String rawKey = row[0] == null ? "unknown" : row[0].toString();
+            result.add(new UsageGroup(
+                    rawKey,
+                    asLong(row[1]),
+                    asLong(row[2]),
+                    asLong(row[3]),
+                    asLong(row[4]),
+                    asBigDecimal(row[5])));
         }
         return result;
     }
 
-    private static final class Totals {
-        private long calls;
-        private long inputTokens;
-        private long outputTokens;
-        private long totalTokens;
-        private BigDecimal estimatedCost = BigDecimal.ZERO;
-
-        private void add(LlmUsage row) {
-            calls++;
-            inputTokens += row.getInputTokens();
-            outputTokens += row.getOutputTokens();
-            totalTokens += row.getTotalTokens();
-            estimatedCost = estimatedCost.add(row.getEstimatedCost() == null ? BigDecimal.ZERO : row.getEstimatedCost());
+    private long asLong(Object value) {
+        if (value == null) {
+            return 0L;
         }
+        return value instanceof Number number ? number.longValue() : Long.parseLong(value.toString());
     }
 
-    private BigDecimal estimateCost(int inputTokens, int outputTokens) {
+    private BigDecimal asBigDecimal(Object value) {
+        if (value == null) {
+            return BigDecimal.ZERO;
+        }
+        if (value instanceof BigDecimal decimal) {
+            return decimal;
+        }
+        return new BigDecimal(value.toString());
+    }
+
+    private BigDecimal estimateCost(String model, int inputTokens, int outputTokens) {
+        AiProperties.ModelPrice override = model == null
+                ? null
+                : aiProperties.getModelPrices().get(model);
+        double inputRate = override != null && override.getInputCostPerMillionTokens() != null
+                ? override.getInputCostPerMillionTokens()
+                : aiProperties.getInputCostPerMillionTokens();
+        double outputRate = override != null && override.getOutputCostPerMillionTokens() != null
+                ? override.getOutputCostPerMillionTokens()
+                : aiProperties.getOutputCostPerMillionTokens();
         BigDecimal inputCost = BigDecimal.valueOf(inputTokens)
-                .multiply(BigDecimal.valueOf(aiProperties.getInputCostPerMillionTokens()));
+                .multiply(BigDecimal.valueOf(inputRate));
         BigDecimal outputCost = BigDecimal.valueOf(outputTokens)
-                .multiply(BigDecimal.valueOf(aiProperties.getOutputCostPerMillionTokens()));
+                .multiply(BigDecimal.valueOf(outputRate));
         return inputCost.add(outputCost).divide(ONE_MILLION, 6, RoundingMode.HALF_UP);
     }
 

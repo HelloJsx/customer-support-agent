@@ -27,6 +27,9 @@ public class AgentTrace extends BaseEntity {
     @Column(name = "step_no", nullable = false)
     private int stepNo;
 
+    @Column(name = "turn_no", nullable = false)
+    private int turnNo = 1;
+
     @Enumerated(EnumType.STRING)
     @Column(name = "agent", nullable = false, length = 32)
     private AgentType agent;

@@ -348,10 +348,9 @@ public class TicketService {
         List<MessageView> messages = ticketMessageRepository.findByTicketIdOrderByCreatedAtAsc(ticket.getId()).stream()
                 .map(this::toMessageView)
                 .toList();
-        List<AgentStepView> traces = agentTraceRepository.findByTicketIdOrderByStepNoAsc(ticket.getId()).stream()
-                .map(trace -> new AgentStepView(
-                        trace.getAgent(), trace.getAction(), trace.getDecision(),
-                        trace.getLatencyMs() == null ? 0L : trace.getLatencyMs()))
+        List<AgentStepView> traces = agentTraceRepository
+                .findByTicketIdOrderByTurnNoAscStepNoAsc(ticket.getId()).stream()
+                .map(AgentStepView::from)
                 .toList();
         List<ApprovalView> approvals = approvalRequestRepository.findByTicketIdOrderByCreatedAtDesc(ticket.getId())
                 .stream()

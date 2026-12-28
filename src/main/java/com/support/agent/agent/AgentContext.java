@@ -1,5 +1,6 @@
 package com.support.agent.agent;
 
+import com.support.agent.agent.loop.ToolInvocationCollector.ToolInvocation;
 import com.support.agent.model.enums.Intent;
 import dev.langchain4j.data.message.ChatMessage;
 import java.util.List;
@@ -27,6 +28,7 @@ public class AgentContext {
     private final List<ChatMessage> history;
     private final Consumer<String> tokenSink;
     private final Long streamDeadlineNanos;
+    private final List<ToolInvocation> toolInvocationSink;
 
     /** Returns a copy with token streaming disabled, used by agents running in parallel workers. */
     public AgentContext withoutTokenSink() {
@@ -42,6 +44,18 @@ public class AgentContext {
                 .history(history)
                 .tokenSink(null)
                 .streamDeadlineNanos(streamDeadlineNanos)
+                .toolInvocationSink(toolInvocationSink)
                 .build();
+    }
+
+    /** Tool invocations actually executed by any tool loop in this request. */
+    public List<ToolInvocation> capturedToolInvocations() {
+        return toolInvocationSink == null ? List.of() : List.copyOf(toolInvocationSink);
+    }
+
+    public void captureToolInvocations(List<ToolInvocation> invocations) {
+        if (toolInvocationSink != null && invocations != null && !invocations.isEmpty()) {
+            toolInvocationSink.addAll(invocations);
+        }
     }
 }

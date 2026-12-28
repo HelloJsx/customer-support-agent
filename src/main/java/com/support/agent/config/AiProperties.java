@@ -1,6 +1,8 @@
 package com.support.agent.config;
 
 import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
@@ -38,4 +40,15 @@ public class AiProperties {
 
     /** Estimated cost per one million output tokens, used for usage accounting. */
     private double outputCostPerMillionTokens = 0.0;
+
+    /** Optional per-model pricing overrides; falls back to the global default rates above. */
+    private Map<String, ModelPrice> modelPrices = new LinkedHashMap<>();
+
+    @Data
+    public static class ModelPrice {
+
+        private Double inputCostPerMillionTokens;
+
+        private Double outputCostPerMillionTokens;
+    }
 }

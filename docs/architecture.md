@@ -66,7 +66,14 @@ SSE 流式一致性策略：
 - 已直推的场景如果 Reviewer 改写导致最终答案变化，发送 `replace` 事件（`{"content": "<最终答案>"}`）要求客户端全量替换；若流式调用在已输出部分内容后超时/失败，会向 token 流续接统一的“回复生成中断”兜底话术，保证客户端拼接结果与最终答案、入库内容一致。
 - 超时预算：`app.agent.stream-timeout`（整条流式链路预算，默认 110s）与 `app.agent.sse-timeout`（SseEmitter 超时，默认 120s）协同配置，单次流式 LLM 等待时间取 `app.ai.timeout` 与剩余链路预算的较小值。
 
-每个步骤都会写入 `agent_traces`：`step_no`、`agent`、`action`、输入/输出摘要、`decision`、耗时；并行调度额外记录 `parallel_agent` 步骤。
+每个步骤都会写入 `agent_traces`：`turn_no`（每次对话请求递增）、`step_no`（按工单单调递增，SQL `MAX` 计算，不再每轮重置为 1）、`agent`、`action`、输入/输出摘要（写库前截断到 1000 字符）、`decision`、耗时与创建时间；并行调度额外记录 `parallel_agent` 步骤。工具循环真实执行的工具调用即使后续超轮次/失败回退也会记录 `tool_call` trace 与真实耗时；`review_answer` 记录 Reviewer 最终看到的输入（revise 后的文本）。
+
+### 2.1 事务边界与用量统计
+
+- 非流式 `chat()` 与流式 `chatStreaming()` 采用同一短事务结构：会话准备/人工接管检查在短事务内，意图分类 LLM 调用、专家 Agent 调度与工具循环均在事务外，最后用短事务持久化回复、状态与 trace，避免 LLM 调用长时间占用数据库连接。
+- `LlmUsageService.flush()` 使用 `REQUIRES_NEW` 独立事务，并在 `chat()` / `chatStreaming()` 的 `finally` 中兜底调用，业务事务回滚或中途异常也不会丢失已消耗 token 与成本记录。
+- 用量汇总改为数据库 `GROUP BY agent/model` 聚合查询并按时间范围过滤；`app.ai.model-prices.<model>.input-cost-per-million-tokens` / `output-cost-per-million-tokens` 支持按模型覆盖单价，未配置时回退全局默认单价。
+- 评估 `EvaluationService.run()` 取消 25 条大事务回滚方案，每条 case 独立事务运行；结束后按 `eval-` 会话前缀清理工单/消息/审批/退款/trace/用量数据、恢复预置订单快照并主动清理会话记忆。
 
 ## 3. 人工审批状态机
 
@@ -159,7 +166,7 @@ stateDiagram-v2
 - **Redis 不可用**：记忆读写降级为空/忽略，工单消息仍完整落库。
 - **向量检索失败**：自动回退到关键词/bigram 检索。
 - **知识库无命中**：明确告知无资料并提示转人工，不编造。
-- **工具循环失败 / 超轮次**：回退确定性 Agent；退款工具未成功生成草稿时同样回退确定性草稿流程。
+- **工具循环失败 / 超轮次**：回退确定性 Agent；退款工具未成功生成草稿时同样回退确定性草稿流程。工具执行异常对模型统一返回“工具暂时不可用，请稍后再试”，详细异常仅记录服务端日志（含 traceId）；当前用户消息只会在模型输入中出现一次。
 - **并行副 Agent 失败 / 超时**：只保留主回复，轨迹标记该副 Agent `failed`，不阻塞主流程。
 - **审批动作未注册处理器 / 重复决策**：未知动作 fail-closed 并回滚事务；重复或并发决策被拒绝，敏感操作最多执行一次。
 
@@ -179,6 +186,7 @@ stateDiagram-v2
 | `REFUND_GATEWAY` | `mock` | 退款执行网关实现；默认 `MockRefundGateway`，真实渠道通过适配器接入 |
 | `REFUND_OUTBOX_ENABLED` | `true` | 是否启动退款 Outbox 后台轮询；测试可关闭后手动触发处理 |
 | `REFUND_OUTBOX_MAX_RETRIES` / `REFUND_OUTBOX_RETRY_BACKOFF` | `5` / `30s` | 退款执行失败重试上限与退避基数 |
+| `AI_INPUT_COST_PER_MILLION` / `AI_OUTPUT_COST_PER_MILLION` | `0` | 全局默认单价；`app.ai.model-prices.<model>.*` 可按模型覆盖并回退全局值 |
 
 ## 6. 安全边界
 

@@ -26,6 +26,7 @@ import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ToolExecutionResultMessage;
+import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.output.TokenUsage;
 import java.math.BigDecimal;
 import java.util.List;
@@ -105,8 +106,16 @@ class ToolLoopIntegrationTest {
                 .filteredOn(step -> "tool_call".equals(step.action()))
                 .extracting(AgentStepView::decision)
                 .containsExactly("queryOrder(ORD-2026001)", "queryLogistics(ORD-2026001)");
-
+        assertThat(response.trace())
+                .filteredOn(step -> "tool_call".equals(step.action()))
+                .allSatisfy(step -> {
+                    assertThat(step.outputSummary()).isNotBlank();
+                    assertThat(step.latencyMs()).isGreaterThanOrEqualTo(0L);
+                });
         assertThat(chatModel.requests()).hasSize(2);
+        assertThat(chatModel.requests().get(0).messages())
+                .filteredOn(UserMessage.class::isInstance)
+                .hasSize(1);
         assertThat(chatModel.requests().get(0).toolSpecifications())
                 .extracting(ToolSpecification::name)
                 .containsExactlyInAnyOrder("queryOrder", "queryLogistics", "listCustomerOrders");
@@ -180,6 +189,9 @@ class ToolLoopIntegrationTest {
 
         assertThat(chatModel.requests()).hasSize(4);
         assertThat(response.answer()).contains("订单 ORD-2026001 当前状态：已签收");
+        assertThat(response.trace())
+                .filteredOn(step -> "tool_call".equals(step.action()))
+                .isNotEmpty();
     }
 
     @Test
@@ -262,8 +274,10 @@ class ToolLoopIntegrationTest {
         List<ToolExecutionResultMessage> toolResults = toolResults(chatModel.requests().get(1).messages());
         assertThat(toolResults).hasSize(1);
         assertThat(toolResults.get(0).text())
+                .contains("工具暂时不可用")
                 .doesNotContain("智能手表 Pro")
-                .doesNotContain("CUST-002");
+                .doesNotContain("CUST-002")
+                .doesNotContain("未查询到订单");
     }
 
     @Test
