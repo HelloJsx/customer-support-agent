@@ -52,9 +52,6 @@ class P05TransactionAndUsageTest {
     @Test
     void nonStreamingLlmCallRunsOutsideDatabaseTransaction() {
         chatModel.enqueue(new ScriptedResponse(
-                "{\"intent\":\"ORDER\",\"confidence\":0.95,\"reason\":\"test\"}",
-                new TokenUsage(10, 5, 15)));
-        chatModel.enqueue(new ScriptedResponse(
                 "订单 ORD-2026001 当前状态：已签收。",
                 new TokenUsage(20, 10, 30)));
         String conversationId = "test-p05-tx-" + UUID.randomUUID();
@@ -67,8 +64,8 @@ class P05TransactionAndUsageTest {
                 .as("LLM calls must not run inside a DB transaction")
                 .isFalse();
         List<LlmUsage> rows = llmUsageRepository.findByConversationIdOrderByCreatedAtAsc(conversationId);
-        assertThat(rows).hasSize(2);
-        assertThat(rows.stream().mapToInt(LlmUsage::getTotalTokens).sum()).isEqualTo(45);
+        assertThat(rows).hasSize(1);
+        assertThat(rows.stream().mapToInt(LlmUsage::getTotalTokens).sum()).isEqualTo(30);
     }
 
     @Test

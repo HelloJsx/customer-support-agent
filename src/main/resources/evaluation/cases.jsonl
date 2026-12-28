@@ -22,4 +22,4 @@
 {"id":"K08","message":"退款什么时候到账？","expectedIntent":"KNOWLEDGE","expectedTool":"knowledgeSearch","expectApproval":false}
 {"id":"K09","message":"如何开发票？","expectedIntent":"KNOWLEDGE","expectedTool":"knowledgeSearch","expectApproval":false}
 {"id":"E04","message":"如何联系人工客服","expectedIntent":"ESCALATION","expectedTool":"escalateTicket","expectApproval":false}
-{"id":"K10","message":"你好","expectedIntent":"KNOWLEDGE","expectedTool":"knowledgeSearch","expectApproval":false}
+{"id":"K10","message":"你好","expectedIntent":"UNKNOWN","expectedTool":null,"expectApproval":false}

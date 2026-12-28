@@ -20,6 +20,7 @@ import com.support.agent.repository.CustomerOrderRepository;
 import com.support.agent.repository.LlmUsageRepository;
 import com.support.agent.repository.RefundRequestRepository;
 import com.support.agent.service.ApprovalService;
+import com.support.agent.service.ConversationContextStore;
 import com.support.agent.service.LlmClient;
 import com.support.agent.service.TicketService;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
@@ -29,6 +30,8 @@ import dev.langchain4j.data.message.ToolExecutionResultMessage;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.output.TokenUsage;
 import java.math.BigDecimal;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
@@ -83,6 +86,9 @@ class ToolLoopIntegrationTest {
     @Autowired
     private TicketService ticketService;
 
+    @Autowired
+    private ConversationContextStore conversationContextStore;
+
     @BeforeEach
     void resetModel() {
         chatModel.reset();
@@ -123,6 +129,35 @@ class ToolLoopIntegrationTest {
         assertThat(toolResults).hasSize(2);
         assertThat(toolResults.get(0).text()).contains("ORD-2026001");
         assertThat(toolResults.get(1).text()).contains("顺丰速运");
+    }
+
+    @Test
+    void toolLoopOrderResultUpdatesConversationOrderSlot() {
+        chatModel.enqueue(AiMessage.from(toolRequest(
+                "call-1", "queryOrder", "{\"orderNo\":\"ORD-2026001\"}")));
+        chatModel.enqueue(AiMessage.from("已为您查到订单 ORD-2026001。"));
+        String conversationId = "test-tool-loop-slot-" + UUID.randomUUID();
+
+        orchestrator.chat(new ChatRequest("CUST-001", conversationId, "帮我查一下我的订单"));
+
+        assertThat(conversationContextStore.get(conversationId).lastOrderNo()).isEqualTo("ORD-2026001");
+    }
+
+    @Test
+    void refundToolLoopDraftUpdatesConversationOrderSlot() {
+        String orderNo = createDeliveredOrder();
+        chatModel.enqueue(AiMessage.from(toolRequest(
+                "call-1", "checkRefundEligibility", "{\"orderNo\":\"" + orderNo + "\"}")));
+        chatModel.enqueue(AiMessage.from(toolRequest(
+                "call-2", "draftRefund", "{\"orderNo\":\"" + orderNo + "\",\"reason\":\"质量问题\"}")));
+        chatModel.enqueue(AiMessage.from("已为您创建退款草稿，需人工审批通过后才会执行。"));
+        String conversationId = "test-tool-loop-refund-slot-" + UUID.randomUUID();
+
+        ChatResponse response = orchestrator.chat(new ChatRequest("CUST-001", conversationId, "我要退款"));
+
+        assertThat(response.intent()).isEqualTo(Intent.REFUND);
+        assertThat(response.requiresApproval()).isTrue();
+        assertThat(conversationContextStore.get(conversationId).lastOrderNo()).isEqualTo(orderNo);
     }
 
     @Test
@@ -336,6 +371,24 @@ class ToolLoopIntegrationTest {
         Ticket ticket = ticketService.getByTicketNo(response.ticketNo());
         assertThat(ticket.getStatus()).isEqualTo(TicketStatus.ESCALATED);
         assertThat(ticket.getPriority()).isEqualTo(TicketPriority.HIGH);
+    }
+
+    private String createDeliveredOrder() {
+        String orderNo = "ORD-TL" + System.nanoTime();
+        Instant now = Instant.now();
+        com.support.agent.model.entity.CustomerOrder order = new com.support.agent.model.entity.CustomerOrder();
+        order.setOrderNo(orderNo);
+        order.setCustomerNo("CUST-001");
+        order.setStatus(OrderStatus.DELIVERED);
+        order.setTotalAmount(new BigDecimal("77.00"));
+        order.setCurrency("CNY");
+        order.setItemSummary("工具循环槽位测试商品 x1");
+        order.setTrackingNo("SF-TL");
+        order.setCarrier("顺丰速运");
+        order.setPaidAt(now.minus(Duration.ofDays(2)));
+        order.setDeliveredAt(now.minus(Duration.ofDays(1)));
+        customerOrderRepository.save(order);
+        return orderNo;
     }
 
     private static ToolExecutionRequest toolRequest(String id, String name, String arguments) {

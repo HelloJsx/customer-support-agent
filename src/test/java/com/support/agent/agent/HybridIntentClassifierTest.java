@@ -1,16 +1,26 @@
 package com.support.agent.agent;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.support.agent.config.PromptLoader;
 import com.support.agent.model.enums.Intent;
+import com.support.agent.model.enums.PendingClarification;
 import com.support.agent.service.LlmClient;
+import dev.langchain4j.data.message.AiMessage;
+import dev.langchain4j.data.message.ChatMessage;
+import dev.langchain4j.data.message.UserMessage;
+import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
@@ -31,6 +41,15 @@ class HybridIntentClassifierTest {
     }
 
     @Test
+    void directHighConfidenceRuleSkipsLlm() {
+        RoutingDecision decision = classifier.classify("退款什么时候到账？");
+
+        assertThat(decision.intent()).isEqualTo(Intent.KNOWLEDGE);
+        assertThat(decision.reason()).startsWith("rule:");
+        verifyNoInteractions(llmClient);
+    }
+
+    @Test
     void fallsBackToRulesWhenLlmUnavailable() {
         when(llmClient.available()).thenReturn(false);
 
@@ -45,12 +64,12 @@ class HybridIntentClassifierTest {
     void fallsBackToRulesWhenLlmReturnsEmpty() {
         when(llmClient.available()).thenReturn(true);
         when(promptLoader.get("supervisor")).thenReturn("supervisor-prompt");
-        when(llmClient.complete("SUPERVISOR", "supervisor-prompt", "退款什么时候到账？"))
+        when(llmClient.complete(eq("SUPERVISOR"), eq("supervisor-prompt"), anyString()))
                 .thenReturn(Optional.empty());
 
-        RoutingDecision decision = classifier.classify("退款什么时候到账？");
+        RoutingDecision decision = classifier.classify("帮我看看");
 
-        assertThat(decision.intent()).isEqualTo(Intent.KNOWLEDGE);
+        assertThat(decision.intent()).isEqualTo(Intent.UNKNOWN);
         assertThat(decision.reason()).startsWith("rule:");
     }
 
@@ -58,10 +77,10 @@ class HybridIntentClassifierTest {
     void fallsBackToRulesWhenLlmReturnsInvalidJson() {
         when(llmClient.available()).thenReturn(true);
         when(promptLoader.get("supervisor")).thenReturn("supervisor-prompt");
-        when(llmClient.complete("SUPERVISOR", "supervisor-prompt", "帮我查一下物流 ORD-2026002"))
+        when(llmClient.complete(eq("SUPERVISOR"), eq("supervisor-prompt"), anyString()))
                 .thenReturn(Optional.of("not a json"));
 
-        RoutingDecision decision = classifier.classify("帮我查一下物流 ORD-2026002");
+        RoutingDecision decision = classifier.classify("订单和政策一起问");
 
         assertThat(decision.intent()).isEqualTo(Intent.ORDER);
         assertThat(decision.reason()).startsWith("rule:");
@@ -71,12 +90,12 @@ class HybridIntentClassifierTest {
     void fallsBackToRulesWhenLlmReturnsUnknownIntent() {
         when(llmClient.available()).thenReturn(true);
         when(promptLoader.get("supervisor")).thenReturn("supervisor-prompt");
-        when(llmClient.complete("SUPERVISOR", "supervisor-prompt", "转人工客服"))
+        when(llmClient.complete(eq("SUPERVISOR"), eq("supervisor-prompt"), anyString()))
                 .thenReturn(Optional.of("{\"intent\":\"NOT_AN_INTENT\",\"confidence\":0.9}"));
 
-        RoutingDecision decision = classifier.classify("转人工客服");
+        RoutingDecision decision = classifier.classify("帮我看看");
 
-        assertThat(decision.intent()).isEqualTo(Intent.ESCALATION);
+        assertThat(decision.intent()).isEqualTo(Intent.UNKNOWN);
         assertThat(decision.reason()).startsWith("rule:");
     }
 
@@ -88,7 +107,7 @@ class HybridIntentClassifierTest {
                 + "{\"intent\":\"ORDER\",\"confidence\":1.7,\"reason\":\"order_lookup\","
                 + "\"parallelIntents\":[\"KNOWLEDGE\",\"REFUND\",\"ESCALATION\",\"ORDER\",\"KNOWLEDGE\"]}\n"
                 + "```";
-        when(llmClient.complete("SUPERVISOR", "supervisor-prompt", "订单和政策一起问"))
+        when(llmClient.complete(eq("SUPERVISOR"), eq("supervisor-prompt"), anyString()))
                 .thenReturn(Optional.of(output));
 
         RoutingDecision decision = classifier.classify("订单和政策一起问");
@@ -105,12 +124,52 @@ class HybridIntentClassifierTest {
         when(promptLoader.get("supervisor")).thenReturn("supervisor-prompt");
         String output = "{\"intent\":\"ESCALATION\",\"confidence\":0.95,\"reason\":\"complaint\","
                 + "\"parallelIntents\":[\"ORDER\",\"KNOWLEDGE\"]}";
-        when(llmClient.complete("SUPERVISOR", "supervisor-prompt", "我要投诉"))
+        when(llmClient.complete(eq("SUPERVISOR"), eq("supervisor-prompt"), anyString()))
                 .thenReturn(Optional.of(output));
 
-        RoutingDecision decision = classifier.classify("我要投诉");
+        RoutingDecision decision = classifier.classify("我要投诉，订单 ORD-2026001");
 
         assertThat(decision.intent()).isEqualTo(Intent.ESCALATION);
         assertThat(decision.parallelIntents()).isEmpty();
+    }
+
+    @Test
+    void parsesUnknownIntentFromSupervisor() {
+        when(llmClient.available()).thenReturn(true);
+        when(promptLoader.get("supervisor")).thenReturn("supervisor-prompt");
+        when(llmClient.complete(eq("SUPERVISOR"), eq("supervisor-prompt"), anyString()))
+                .thenReturn(Optional.of("{\"intent\":\"UNKNOWN\",\"confidence\":0.6,\"reason\":\"insufficient\"}"));
+
+        RoutingDecision decision = classifier.classify("帮我看看");
+
+        assertThat(decision.intent()).isEqualTo(Intent.UNKNOWN);
+        assertThat(decision.reason()).isEqualTo("llm:insufficient");
+    }
+
+    @Test
+    void includesSlotSummaryAndRecentHistoryInSupervisorInput() {
+        when(llmClient.available()).thenReturn(true);
+        when(promptLoader.get("supervisor")).thenReturn("supervisor-prompt");
+        when(llmClient.complete(eq("SUPERVISOR"), eq("supervisor-prompt"), anyString()))
+                .thenReturn(Optional.of("{\"intent\":\"REFUND\",\"confidence\":0.92,\"reason\":\"followup\"}"));
+        ConversationContextState state = ConversationContextState.empty()
+                .withLastOrderNo("ORD-2026001")
+                .withLastIntent(Intent.ORDER)
+                .withPendingClarification(PendingClarification.AWAITING_REFUND_ORDER_NO);
+        List<ChatMessage> history = List.of(
+                UserMessage.from("帮我查一下订单 ORD-2026001 到哪了"),
+                AiMessage.from("订单 ORD-2026001 当前状态：已签收"));
+
+        RoutingDecision decision = classifier.classify("ORD-2026001", state, history);
+
+        assertThat(decision.intent()).isEqualTo(Intent.REFUND);
+        assertThat(decision.reason()).isEqualTo("llm:followup");
+        ArgumentCaptor<String> input = ArgumentCaptor.forClass(String.class);
+        verify(llmClient).complete(eq("SUPERVISOR"), eq("supervisor-prompt"), input.capture());
+        assertThat(input.getValue())
+                .contains("ORD-2026001")
+                .contains("AWAITING_REFUND_ORDER_NO")
+                .contains("帮我查一下订单")
+                .contains("订单 ORD-2026001 当前状态：已签收");
     }
 }

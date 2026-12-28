@@ -57,8 +57,9 @@ public class TicketService {
             TicketStatus.PENDING, TicketStatus.IN_PROGRESS, TicketStatus.ESCALATED);
     private static final EnumSet<TicketStatus> READONLY_TICKET_STATUSES = EnumSet.of(
             TicketStatus.PENDING, TicketStatus.IN_PROGRESS);
-    private static final EnumSet<Intent> ESCALATION_INTENTS = EnumSet.of(Intent.ESCALATION, Intent.UNKNOWN);
-    private static final EnumSet<Intent> READONLY_INTENTS = EnumSet.of(Intent.KNOWLEDGE, Intent.ORDER);
+    private static final EnumSet<Intent> ESCALATION_INTENTS = EnumSet.of(Intent.ESCALATION);
+    private static final EnumSet<Intent> READONLY_INTENTS = EnumSet.of(
+            Intent.KNOWLEDGE, Intent.ORDER, Intent.UNKNOWN);
     private static final Map<TicketStatus, Set<TicketStatus>> ALLOWED_TRANSITIONS = Map.of(
             TicketStatus.PENDING, EnumSet.of(
                     TicketStatus.IN_PROGRESS, TicketStatus.WAITING_APPROVAL, TicketStatus.ESCALATED,
@@ -98,10 +99,10 @@ public class TicketService {
             case REFUND -> ticketRepository
                     .findTopByConversationIdAndCustomerNoAndIntentAndStatusInOrderByCreatedAtDesc(
                             conversationId, customerNo, Intent.REFUND, REFUND_TICKET_STATUSES);
-            case ESCALATION, UNKNOWN -> ticketRepository
+            case ESCALATION -> ticketRepository
                     .findTopByConversationIdAndCustomerNoAndIntentInAndStatusInOrderByCreatedAtDesc(
                             conversationId, customerNo, ESCALATION_INTENTS, ESCALATION_TICKET_STATUSES);
-            case KNOWLEDGE, ORDER -> ticketRepository
+            case KNOWLEDGE, ORDER, UNKNOWN -> ticketRepository
                     .findTopByConversationIdAndCustomerNoAndIntentInAndStatusInOrderByCreatedAtDesc(
                             conversationId, customerNo, READONLY_INTENTS, READONLY_TICKET_STATUSES);
         };

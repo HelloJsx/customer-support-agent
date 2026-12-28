@@ -44,20 +44,21 @@ flowchart LR
 ## 2. 一次对话的处理顺序
 
 1. `ConversationService` 获取/创建会话，校验会话归属。
-2. `ConversationMemoryService` 写入用户消息并读取最近上下文。
+2. `ConversationMemoryService` 写入用户消息并读取最近上下文；`ConversationContextStore` 读取会话结构化槽位（`lastOrderNo` / `lastIntent` / `pendingClarification` / `activeTicketIdByDomain`），当前消息显式订单号优先写入槽位。
 3. `HybridIntentClassifier` 路由：
-   - 有 LLM：使用 `supervisor.md` 提示词输出 JSON（可选 `parallelIntents`）；解析失败自动回退规则。
-   - 无 LLM：`RuleBasedRouter` 基于关键词与订单号打分，可为混合问题补充只读副意图。
-4. `TicketService` 按意图/业务域查找可复用工单或创建独立工单（REFUND、ESCALATION/UNKNOWN、KNOWLEDGE/ORDER 各自隔离，不再跨类型复用同一活跃工单）。
+   - 高置信单一明确规则直接放行，跳过 Supervisor LLM 调用；低置信、混合意图与承接句再调用 `supervisor.md`，输入附带槽位摘要与最近若干轮压缩历史；解析失败自动回退规则。
+   - `RuleBasedRouter` 基于关键词与订单号打分；存在 `pendingClarification` 且当前句无明显新意图（如仅回复订单号）时保持原业务意图；`ESCALATION` 仅匹配“转人工/人工客服/人工服务/找人工”等短语而不误伤“人工审批”；无法匹配时返回 `UNKNOWN`。
+4. `TicketService` 按意图/业务域查找可复用工单或创建独立工单（REFUND、ESCALATION、KNOWLEDGE/ORDER/UNKNOWN 各自隔离，不再跨类型复用同一活跃工单）。
 5. 持久化用户消息。
 6. `ParallelAgentDispatcher` 按意图分发到专家 Agent（专家只读即可并行的 `ORDER` / `KNOWLEDGE` 副意图使用虚拟线程并行，`REFUND` / `ESCALATION` 只作为主意图且写操作保持在调用线程事务内）：
    - `KnowledgeAgent`：向量检索或本地关键词检索，生成带引用的回答。
-   - `OrderAgent`：解析订单号，调用订单/物流服务。
-   - `RefundAgent`：校验资格，创建退款草稿和审批单（绝不执行退款）。
+   - `OrderAgent`：解析订单号（当前消息显式单号优先，其次会话槽位 `lastOrderNo`），调用订单/物流服务。
+   - `RefundAgent`：校验资格，创建退款草稿和审批单（绝不执行退款）；订单号同样支持槽位继承。
    - `EscalationAgent`：标记工单升级到人工队列。
+   - `ClarificationAgent`：处理 `UNKNOWN` 意图，输出澄清追问模板，不盲目升级人工、不编造知识回答；回复要求提供订单号时记录 `pendingClarification` 供下一轮承接。
    - 开启 `AGENT_TOOL_LOOP_ENABLED=true` 时，Order / Refund / Escalation 通过 LangChain4j 工具循环调用服务端绑定的 `@Tool`；同一轮多个工具请求并发执行、按请求顺序回填结果，失败或无有效业务结果时回退确定性逻辑。
 7. `ReviewerAgent` 做确定性护栏检查（敏感操作、退款措辞、引用缺失），可用 LLM 做有限轮修正。
-8. 持久化 Agent 回复、更新工单状态、写入会话记忆。
+8. 持久化 Agent 回复、更新工单状态、写入会话记忆，并在短事务提交后保存会话槽位（`lastOrderNo` / `lastIntent` / `pendingClarification` / `activeTicketIdByDomain`）。
 9. 返回 `ChatResponse`（或经 SSE 输出 `meta` / `token` / `done`，按需附带 `progress` / `replace` 事件），包含完整 `trace`。
 
 SSE 流式一致性策略：
@@ -152,6 +153,7 @@ stateDiagram-v2
 | 数据 | 存储 | 生命周期 |
 |------|------|----------|
 | 多轮上下文 | Redis / 内存 `ChatMemoryStore` | 24h 滑动窗口，默认 20 条 |
+| 会话槽位 | Redis Hash `chat:context:{conversationId}` / 内存 `ConversationContextStore` | 与记忆相同的 TTL；Redis 异常时降级为本实例内存 |
 | 完整对话 | `ticket_messages` | 永久（工单归档） |
 | 工单状态 | `tickets` | 永久 |
 | Agent 决策 | `agent_traces` | 永久 |
@@ -163,7 +165,7 @@ stateDiagram-v2
 - **无 API Key / `AI_ENABLED=false`**：规则路由 + 模板回答 + 关键词检索，功能与审批链路不受影响。
 - **LLM 超时/异常/返回空**：`LlmClient` 返回空，Router 与各 Agent 自动回退规则/模板路径。
 - **Supervisor 输出非法 JSON / 未知意图**：`HybridIntentClassifier` 解析失败自动回退 `RuleBasedRouter`；LLM 给出的 `parallelIntents` 仅保留 `ORDER` / `KNOWLEDGE` 且去重，`ESCALATION` / `UNKNOWN` 主意图不并行。
-- **Redis 不可用**：记忆读写降级为空/忽略，工单消息仍完整落库。
+- **Redis 不可用**：记忆读写降级为空/忽略，会话槽位降级为本实例内存；工单消息仍完整落库。
 - **向量检索失败**：自动回退到关键词/bigram 检索。
 - **知识库无命中**：明确告知无资料并提示转人工，不编造。
 - **工具循环失败 / 超轮次**：回退确定性 Agent；退款工具未成功生成草稿时同样回退确定性草稿流程。工具执行异常对模型统一返回“工具暂时不可用，请稍后再试”，详细异常仅记录服务端日志（含 traceId）；当前用户消息只会在模型输入中出现一次。
@@ -182,7 +184,7 @@ stateDiagram-v2
 | `AGENT_SSE_TIMEOUT` | `120s` | SseEmitter 超时，应大于 `AGENT_STREAM_TIMEOUT` |
 | `AGENT_REVIEWER_ENABLED` | `true` | 确定性 Reviewer 护栏；LLM 修正额外受 `AGENT_MAX_REVIEW_ROUNDS` 约束 |
 | `RAG_VECTOR_STORE` | `none` | 可选 `pgvector`（docker）；未启用或向量不可用时自动回退关键词/bigram 检索 |
-| `MEMORY_STORE` | `in-memory`（local） | `docker` 使用 `redis`；Redis 不可用时读写降级为空 |
+| `MEMORY_STORE` | `in-memory`（local） | `docker` 使用 `redis`；Redis 不可用时记忆读写降级为空，会话槽位降级为本实例内存 |
 | `REFUND_GATEWAY` | `mock` | 退款执行网关实现；默认 `MockRefundGateway`，真实渠道通过适配器接入 |
 | `REFUND_OUTBOX_ENABLED` | `true` | 是否启动退款 Outbox 后台轮询；测试可关闭后手动触发处理 |
 | `REFUND_OUTBOX_MAX_RETRIES` / `REFUND_OUTBOX_RETRY_BACKOFF` | `5` / `30s` | 退款执行失败重试上限与退避基数 |

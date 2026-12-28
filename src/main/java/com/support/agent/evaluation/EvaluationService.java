@@ -9,6 +9,7 @@ import com.support.agent.model.dto.evaluation.EvaluationReport;
 import com.support.agent.model.entity.CustomerOrder;
 import com.support.agent.model.enums.OrderStatus;
 import com.support.agent.repository.CustomerOrderRepository;
+import com.support.agent.service.ConversationContextStore;
 import com.support.agent.service.ConversationMemoryService;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -48,6 +49,7 @@ public class EvaluationService {
     private final ObjectMapper objectMapper;
     private final JdbcTemplate jdbcTemplate;
     private final ConversationMemoryService conversationMemoryService;
+    private final ConversationContextStore conversationContextStore;
     private final PlatformTransactionManager transactionManager;
 
     public EvaluationReport run() {
@@ -126,6 +128,7 @@ public class EvaluationService {
             cleanupEvaluationData(tx, snapshots);
             for (String conversationId : conversationIds) {
                 conversationMemoryService.clear(conversationId);
+                conversationContextStore.clear(conversationId);
             }
         }
     }

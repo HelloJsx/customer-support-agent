@@ -20,6 +20,7 @@ public class AgentContext {
     private final String conversationId;
     private final String customerNo;
     private final String userMessage;
+    private final String lastOrderNo;
     private final Intent intent;
     private final double confidence;
     private final String routingReason;
@@ -36,6 +37,7 @@ public class AgentContext {
                 .conversationId(conversationId)
                 .customerNo(customerNo)
                 .userMessage(userMessage)
+                .lastOrderNo(lastOrderNo)
                 .intent(intent)
                 .confidence(confidence)
                 .routingReason(routingReason)

@@ -14,11 +14,13 @@ flowchart TD
     S -->|KNOWLEDGE| K[Knowledge Agent<br/>RAG + 引用]
     S -->|ORDER| O[Order Agent<br/>订单/物流工具]
     S -->|REFUND| R[Refund Agent<br/>资格校验 + 退款草稿]
-    S -->|ESCALATION / UNKNOWN| E[Escalation Agent<br/>人工工单]
+    S -->|ESCALATION| E[Escalation Agent<br/>人工工单]
+    S -->|UNKNOWN| CL[Clarification Agent<br/>澄清追问]
     K --> V[Reviewer / Guardrail]
     O --> V
     R --> V
     E --> V
+    CL --> V
     V --> DB[(工单 / 消息 / 决策轨迹)]
     R --> A[[人工审批 Approval]]
     A -->|通过| X[执行退款 + 关闭工单]
@@ -42,7 +44,7 @@ flowchart TD
 | AI 编排 | LangChain4j 1.24（OpenAI-compatible ChatModel / EmbeddingModel / PgVector） |
 | 数据库 | PostgreSQL（生产）+ Flyway；H2（本地零依赖） |
 | 向量库 | PostgreSQL + pgvector（`knowledge_embedding` 表由 PgVectorEmbeddingStore 自动创建） |
-| 会话记忆 | Redis（`ChatMemoryStore` 实现）/ 本地内存 |
+| 会话记忆 | Redis（`ChatMemoryStore` + 槽位 Hash）/ 本地内存 |
 | 文档 | Springdoc OpenAPI / Swagger UI |
 | 部署 | Dockerfile + docker-compose（postgres + redis + app） |
 
@@ -120,7 +122,7 @@ docker compose up --build
 
 ### 4.3 接入大模型（可选）
 
-默认 `AI_ENABLED=false`，系统使用规则路由 + 模板回答。开启后 Supervisor 使用 LLM 分类，Knowledge/Order Agent 使用 LLM 润色回答；退款链路仍保持确定性护栏。
+默认 `AI_ENABLED=false`，系统使用规则路由 + 模板回答。开启后，高置信的单一明确规则直接路由（跳过 Supervisor LLM 调用），低置信、混合意图与多轮承接句再交给 LLM Supervisor（附带会话槽位与最近几轮压缩历史）；Knowledge/Order Agent 使用 LLM 润色回答；退款链路仍保持确定性护栏。会话槽位（`lastOrderNo` / `lastIntent` / `pendingClarification`）让“帮我退了吧”“那物流呢”等承接句与“补充单号”场景可以继承上一轮上下文；无法识别的消息返回 `UNKNOWN` 并由 Clarification Agent 追问，而不是误升级人工。
 
 DeepSeek 示例：
 
@@ -302,7 +304,7 @@ mvn test
 
 包含：
 
-1. `RuleBasedRouterTest` / `HybridIntentClassifierTest`：路由规则与 LLM JSON 解析单测（退款政策类问题、混合意图、LLM 异常/非法输出回退、敏感意图不并行）。
+1. `RuleBasedRouterTest` / `HybridIntentClassifierTest`：路由规则与 LLM JSON 解析单测（退款政策类问题、混合意图、LLM 异常/非法输出回退、敏感意图不并行、高置信规则直通、槽位摘要与历史输入）以及会话槽位存储测试（`InMemoryConversationContextStoreTest` / `RedisConversationContextStoreTest`）。
 2. `RefundApprovalFlowTest`：对话 → 退款草稿 → 审批通过 → 退款/订单/工单状态联动。
 3. `EvaluationAcceptanceTest`：25 条固定用例回归，断言意图准确率 ≥ 90%、审批护栏 100% 通过。
 4. `SecurityIntegrationTest`：401/403 统一响应、API Key / Bearer / 服务密钥认证、角色授权、客户数据隔离与用量接口权限。
@@ -316,6 +318,7 @@ mvn test
 12. `LlmUsageServiceParallelTest`：并行工作线程中的 Token 用量归集与落库。
 13. `AgentContractTest`：Knowledge / Order / Refund / Escalation 契约测试（引用、越权统一提示、只建草稿、实际升级）。
 14. `ApprovalAndTicketStateTest`：重复/并发审批幂等、未知审批动作 fail-closed、工单状态机校验与 `status_change` 轨迹。
+15. `MultiTurnConversationTest`：多轮槽位继承（退了吧/不想要了/那物流呢）、待补单号澄清承接、人工审批问句不误升级、UNKNOWN 澄清追问与重复意图复用同一工单。
 
 ### 配置组合与降级路径
 
@@ -326,9 +329,9 @@ mvn test
 | `AGENT_PARALLEL_ENABLED` | `true` | 只读 `ORDER` / `KNOWLEDGE` 副意图并行；副 Agent 失败/超时（`AGENT_PARALLEL_AGENT_TIMEOUT`，默认 `30s`）仅保留主回复并在轨迹标记 `failed` |
 | `AGENT_MAX_REVIEW_ROUNDS` | `1` | Reviewer 对违规措辞（未授权退款表述、知识引用缺失）回传修正的最大轮数；确定性护栏始终生效 |
 | `RAG_VECTOR_STORE` | `none` | 可选 `pgvector`（docker）；未启用/向量失败时回退关键词/bigram 检索，无命中不编造并建议转人工 |
-| `MEMORY_STORE` | `in-memory` | `docker` 使用 `redis`；Redis 不可用时记忆读写降级为空，消息仍落库 |
+| `MEMORY_STORE` | `in-memory` | `docker` 使用 `redis`；Redis 不可用时记忆读写降级为空、会话槽位降级为实例内存，消息仍落库 |
 
-Supervisor 返回非法 JSON、未知意图或空结果时自动回退 `RuleBasedRouter`；LLM 输出的 `parallelIntents` 仅保留 `ORDER` / `KNOWLEDGE` 且 `ESCALATION` / `UNKNOWN` 主意图不并行。
+Supervisor 返回非法 JSON、未知意图或空结果时自动回退 `RuleBasedRouter`；LLM 输出的 `parallelIntents` 仅保留 `ORDER` / `KNOWLEDGE` 且 `ESCALATION` / `UNKNOWN` 主意图不并行。规则兜底无法匹配时返回 `UNKNOWN`（不误判为 KNOWLEDGE/ESCALATION），由 Clarification Agent 追问澄清；`RuleBasedRouter` 只在“转人工/人工客服/人工服务/找人工”等短语出现时升级人工，“人工审批要多久”等咨询不会被误升级。
 
 ## 8. 生产化待办（骨架已留扩展点）
 

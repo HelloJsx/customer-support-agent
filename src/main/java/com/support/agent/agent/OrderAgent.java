@@ -2,6 +2,7 @@ package com.support.agent.agent;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.support.agent.agent.loop.ToolInvocationCollector.ToolInvocation;
 import com.support.agent.agent.loop.ToolLoopService;
 import com.support.agent.agent.loop.ToolLoopService.ToolLoopResult;
 import com.support.agent.common.exception.BusinessException;
@@ -18,6 +19,7 @@ import com.support.agent.tool.OrderTool;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -44,19 +46,22 @@ public class OrderAgent implements SupportAgent {
     public AgentResponse handle(AgentContext context) {
         if (agentProperties.isToolLoopEnabled() && toolLoopService.isAvailable()) {
             Optional<ToolLoopResult> agentic = toolLoopService.run(
-                    promptLoader.get("order-agentic"),
+                    withSlotHint(promptLoader.get("order-agentic"), context),
                     context,
                     orderTool.bindTo(context.getCustomerNo()));
             if (agentic.isPresent()) {
-                return AgentResponse.builder()
+                AgentResponse.AgentResponseBuilder builder = AgentResponse.builder()
                         .agent(AgentType.ORDER)
                         .content(agentic.get().answer())
-                        .toolsUsed(agentic.get().toolsUsed())
-                        .build();
+                        .toolsUsed(agentic.get().toolsUsed());
+                orderNoFromInvocations(agentic.get().invocations())
+                        .ifPresent(orderNo -> builder.guardrailFacts(GuardrailFacts.orderConfirmed(orderNo)));
+                return builder.build();
             }
         }
 
-        Optional<String> orderNo = OrderNumbers.extract(context.getUserMessage());
+        Optional<String> orderNo = OrderNumbers.extract(context.getUserMessage())
+                .or(() -> Optional.ofNullable(context.getLastOrderNo()).filter(StringUtils::hasText));
         if (orderNo.isEmpty()) {
             return AgentResponse.builder()
                     .agent(AgentType.ORDER)
@@ -121,6 +126,27 @@ public class OrderAgent implements SupportAgent {
             answer.append("（签收时间：").append(TIME_FORMAT.format(order.deliveredAt())).append("）");
         }
         return answer.toString();
+    }
+
+    private Optional<String> orderNoFromInvocations(List<ToolInvocation> invocations) {
+        for (int i = invocations.size() - 1; i >= 0; i--) {
+            Optional<String> fromArgs = OrderNumbers.extract(invocations.get(i).argsSummary());
+            if (fromArgs.isPresent()) {
+                return fromArgs;
+            }
+        }
+        LinkedHashSet<String> resultOrders = new LinkedHashSet<>();
+        for (ToolInvocation invocation : invocations) {
+            resultOrders.addAll(OrderNumbers.extractAll(invocation.resultSummary()));
+        }
+        return resultOrders.size() == 1 ? Optional.of(resultOrders.iterator().next()) : Optional.empty();
+    }
+
+    private String withSlotHint(String prompt, AgentContext context) {
+        if (!StringUtils.hasText(context.getLastOrderNo())) {
+            return prompt;
+        }
+        return prompt + "\n\n会话最近订单号：" + context.getLastOrderNo();
     }
 
     private String statusLabel(OrderStatus status) {

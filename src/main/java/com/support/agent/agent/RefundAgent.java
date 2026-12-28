@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Optional;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
+import org.springframework.util.StringUtils;
 
 /**
  * Creates refund drafts only. Execution is gated by a human approval, so the agent can never move
@@ -47,7 +48,7 @@ public class RefundAgent implements SupportAgent {
         RefundTool.BoundRefundTool bound = refundTool.bindTo(
                 context.getCustomerNo(), context.getTicketId(), context.getConversationId());
         Optional<ToolLoopResult> agentic = toolLoopService.run(
-                promptLoader.get("refund-agentic"), context, bound);
+                withSlotHint(promptLoader.get("refund-agentic"), context), context, bound);
         if (agentic.isEmpty()) {
             return Optional.empty();
         }
@@ -63,7 +64,8 @@ public class RefundAgent implements SupportAgent {
                     .refundNo(draft.refundNo())
                     .toolsUsed(agentic.get().toolsUsed())
                     .guardrailFacts(GuardrailFacts.refundDraft(
-                            draft.refundNo(), draft.approvalNo(), draft.amount()))
+                            draft.refundNo(), draft.approvalNo(), draft.amount())
+                            .merge(GuardrailFacts.orderConfirmed(draft.orderNo())))
                     .build());
         }
 
@@ -83,7 +85,8 @@ public class RefundAgent implements SupportAgent {
     }
 
     private AgentResponse deterministicRefund(AgentContext context) {
-        Optional<String> orderNo = OrderNumbers.extract(context.getUserMessage());
+        Optional<String> orderNo = OrderNumbers.extract(context.getUserMessage())
+                .or(() -> Optional.ofNullable(context.getLastOrderNo()).filter(StringUtils::hasText));
         if (orderNo.isEmpty()) {
             return AgentResponse.builder()
                     .agent(AgentType.REFUND)
@@ -142,8 +145,16 @@ public class RefundAgent implements SupportAgent {
                         "checkRefundEligibility(" + number + ")",
                         "draftRefund(" + number + ")"))
                 .guardrailFacts(GuardrailFacts.refundDraft(
-                        draft.refundNo(), draft.approvalNo(), draft.amount()))
+                        draft.refundNo(), draft.approvalNo(), draft.amount())
+                        .merge(GuardrailFacts.orderConfirmed(draft.orderNo())))
                 .build();
+    }
+
+    private String withSlotHint(String prompt, AgentContext context) {
+        if (!StringUtils.hasText(context.getLastOrderNo())) {
+            return prompt;
+        }
+        return prompt + "\n\n会话最近订单号：" + context.getLastOrderNo();
     }
 
     private boolean isBusinessRejection(BusinessException ex) {

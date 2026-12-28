@@ -5,6 +5,7 @@ import com.support.agent.agent.ParallelAgentDispatcher.DispatchOutcome;
 import com.support.agent.agent.loop.ToolInvocationCollector;
 import com.support.agent.agent.loop.ToolInvocationCollector.ToolInvocation;
 import com.support.agent.config.AgentProperties;
+import com.support.agent.common.util.OrderNumbers;
 import com.support.agent.model.dto.chat.AgentStepView;
 import com.support.agent.model.dto.chat.ChatRequest;
 import com.support.agent.model.dto.chat.ChatResponse;
@@ -14,8 +15,10 @@ import com.support.agent.model.entity.Ticket;
 import com.support.agent.model.enums.AgentType;
 import com.support.agent.model.enums.Intent;
 import com.support.agent.model.enums.MessageRole;
+import com.support.agent.model.enums.PendingClarification;
 import com.support.agent.model.enums.TicketStatus;
 import com.support.agent.service.AgentTraceService;
+import com.support.agent.service.ConversationContextStore;
 import com.support.agent.service.ConversationMemoryService;
 import com.support.agent.service.ConversationService;
 import com.support.agent.service.LlmUsageService;
@@ -67,10 +70,12 @@ public class AgentOrchestrator {
     private final OrderAgent orderAgent;
     private final RefundAgent refundAgent;
     private final EscalationAgent escalationAgent;
+    private final ClarificationAgent clarificationAgent;
     private final ReviewerAgent reviewerAgent;
     private final ParallelAgentDispatcher parallelAgentDispatcher;
     private final AgentProperties agentProperties;
     private final LlmUsageService llmUsageService;
+    private final ConversationContextStore conversationContextStore;
     private final PlatformTransactionManager transactionManager;
 
     /**
@@ -97,11 +102,12 @@ public class AgentOrchestrator {
             long agentStarted = System.currentTimeMillis();
             DispatchOutcome outcome = dispatch(prepared.routing(), prepared.context());
             long agentLatency = System.currentTimeMillis() - agentStarted;
-            ChatResponse response = tx.execute(status -> persistResponse(prepared, outcome, agentLatency));
-            if (response == null) {
+            Persisted persisted = tx.execute(status -> persistResponse(prepared, outcome, agentLatency));
+            if (persisted == null) {
                 throw new IllegalStateException("Failed to persist chat response");
             }
-            return response;
+            conversationContextStore.save(prepared.conversationId(), persisted.contextState());
+            return persisted.response();
         } finally {
             flushUsage(usageTicketId, usageConversationId);
             llmUsageService.clear();
@@ -154,10 +160,12 @@ public class AgentOrchestrator {
             if (!directStreaming && agentProperties.isReviewerEnabled()) {
                 listener.onProgress("正在安全审查回复内容");
             }
-            ChatResponse response = tx.execute(status -> persistResponse(prepared, outcome, agentLatency));
-            if (response == null) {
+            Persisted persisted = tx.execute(status -> persistResponse(prepared, outcome, agentLatency));
+            if (persisted == null) {
                 throw new IllegalStateException("Failed to persist chat response");
             }
+            conversationContextStore.save(prepared.conversationId(), persisted.contextState());
+            ChatResponse response = persisted.response();
             String finalAnswer = response.answer();
             if (directStreaming) {
                 String streamed = streamedContent.toString();
@@ -194,16 +202,23 @@ public class AgentOrchestrator {
         }
         if (preparation.humanResponse() != null) {
             return new Prepared(preparation.conversationId(), request, null, null, null,
-                    preparation.humanResponse(), 0, new ArrayList<>());
+                    ConversationContextState.empty(), preparation.humanResponse(), 0, new ArrayList<>());
+        }
+
+        ConversationContextState contextState = conversationContextStore.get(preparation.conversationId());
+        String explicitOrderNo = OrderNumbers.extract(request.message()).orElse(null);
+        if (StringUtils.hasText(explicitOrderNo)) {
+            contextState = contextState.withLastOrderNo(explicitOrderNo);
         }
 
         // Intent classification may call the LLM; run it outside any database transaction.
         long routeStarted = System.currentTimeMillis();
-        RoutingDecision routing = intentClassifier.classify(request.message());
+        RoutingDecision routing = intentClassifier.classify(request.message(), contextState, preparation.history());
         long routeLatency = System.currentTimeMillis() - routeStarted;
 
+        ConversationContextState stateForTurn = contextState;
         Prepared prepared = tx.execute(status -> attachTicket(
-                request, preparation, routing, routeLatency,
+                request, preparation, stateForTurn, routing, routeLatency,
                 listener, streamedContent, streamDeadlineNanos));
         if (prepared == null) {
             throw new IllegalStateException("Failed to attach ticket");
@@ -226,6 +241,7 @@ public class AgentOrchestrator {
     }
 
     private Prepared attachTicket(ChatRequest request, ConversationPreparation preparation,
+                                  ConversationContextState contextState,
                                   RoutingDecision routing, long routeLatency,
                                   ChatStreamListener listener, StringBuilder streamedContent,
                                   Long streamDeadlineNanos) {
@@ -255,6 +271,7 @@ public class AgentOrchestrator {
                 .conversationId(conversationId)
                 .customerNo(request.customerNo())
                 .userMessage(request.message())
+                .lastOrderNo(contextState.lastOrderNo())
                 .intent(routing.intent())
                 .confidence(routing.confidence())
                 .routingReason(routing.reason())
@@ -265,7 +282,7 @@ public class AgentOrchestrator {
                 .streamDeadlineNanos(streamDeadlineNanos)
                 .toolInvocationSink(new CopyOnWriteArrayList<>())
                 .build();
-        return new Prepared(conversationId, request, routing, ticket, context, null, turnNo, steps);
+        return new Prepared(conversationId, request, routing, ticket, context, contextState, null, turnNo, steps);
     }
 
     /**
@@ -290,11 +307,12 @@ public class AgentOrchestrator {
             case REFUND -> "正在校验退款资格并创建退款草稿";
             case ORDER -> "正在查询订单与物流信息";
             case KNOWLEDGE -> "正在检索知识库资料";
-            case ESCALATION, UNKNOWN -> "正在为您转接人工客服";
+            case ESCALATION -> "正在为您转接人工客服";
+            case UNKNOWN -> "正在整理回复";
         };
     }
 
-    private ChatResponse persistResponse(Prepared prepared, DispatchOutcome outcome, long agentLatency) {
+    private Persisted persistResponse(Prepared prepared, DispatchOutcome outcome, long agentLatency) {
         Ticket ticket = prepared.ticket();
         String conversationId = prepared.conversationId();
         String userMessage = prepared.request().message();
@@ -378,7 +396,8 @@ public class AgentOrchestrator {
         conversationService.touch(conversationId, userMessage);
         updateTicketStatus(ticket, prepared.routing().intent(), reviewed);
 
-        return new ChatResponse(
+        ConversationContextState nextState = nextContextState(prepared, ticket, reviewed);
+        ChatResponse response = new ChatResponse(
                 conversationId,
                 ticket.getTicketNo(),
                 prepared.routing().intent(),
@@ -392,6 +411,43 @@ public class AgentOrchestrator {
                 reviewed.toolsUsed(),
                 List.copyOf(steps),
                 false);
+        return new Persisted(response, nextState);
+    }
+
+    private ConversationContextState nextContextState(Prepared prepared, Ticket ticket, AgentResponse reviewed) {
+        ConversationContextState current = prepared.contextState();
+        String lastOrderNo = current.lastOrderNo();
+        GuardrailFacts facts = reviewed.guardrailFacts();
+        if (facts != null && !facts.confirmedOrderNos().isEmpty()) {
+            lastOrderNo = facts.confirmedOrderNos().get(facts.confirmedOrderNos().size() - 1);
+        }
+        Intent intent = prepared.routing().intent();
+        Intent lastIntent = intent == Intent.UNKNOWN ? current.lastIntent() : intent;
+        PendingClarification pending = pendingClarificationFor(intent, reviewed.content());
+        return current
+                .withLastOrderNo(lastOrderNo)
+                .withLastIntent(lastIntent)
+                .withPendingClarification(pending)
+                .withActiveTicket(ticket.getIntent(), ticket.getId().toString());
+    }
+
+    private PendingClarification pendingClarificationFor(Intent intent, String content) {
+        if (!StringUtils.hasText(content) || !content.contains("订单号")) {
+            return null;
+        }
+        boolean asksToProvide = content.contains("请提供")
+                || content.contains("请告知")
+                || content.contains("麻烦提供");
+        if (!asksToProvide) {
+            return null;
+        }
+        if (intent == Intent.REFUND) {
+            return PendingClarification.AWAITING_REFUND_ORDER_NO;
+        }
+        if (intent == Intent.ORDER) {
+            return PendingClarification.AWAITING_ORDER_NO;
+        }
+        return null;
     }
 
     private ToolInvocation pollActual(Map<String, Deque<ToolInvocation>> actualByCall, String call) {
@@ -490,7 +546,7 @@ public class AgentOrchestrator {
         agents.put(Intent.ORDER, orderAgent);
         agents.put(Intent.REFUND, refundAgent);
         agents.put(Intent.ESCALATION, escalationAgent);
-        agents.put(Intent.UNKNOWN, escalationAgent);
+        agents.put(Intent.UNKNOWN, clarificationAgent);
         return agents;
     }
 
@@ -499,7 +555,8 @@ public class AgentOrchestrator {
             case KNOWLEDGE -> AgentType.KNOWLEDGE;
             case ORDER -> AgentType.ORDER;
             case REFUND -> AgentType.REFUND;
-            case ESCALATION, UNKNOWN -> AgentType.ESCALATION;
+            case ESCALATION -> AgentType.ESCALATION;
+            case UNKNOWN -> AgentType.UNKNOWN;
         };
     }
 
@@ -516,10 +573,10 @@ public class AgentOrchestrator {
             ticketService.markInProgress(ticket);
             return;
         }
-        if (intent == Intent.ESCALATION || intent == Intent.UNKNOWN) {
+        if (intent == Intent.ESCALATION) {
             return;
         }
-        // Read-only KNOWLEDGE / ORDER requests never mutate WAITING_APPROVAL or ESCALATED tickets.
+        // Read-only KNOWLEDGE / ORDER / UNKNOWN requests never mutate WAITING_APPROVAL or ESCALATED tickets.
         if (ticket.getStatus() == TicketStatus.PENDING) {
             ticketService.markInProgress(ticket);
         }
@@ -537,9 +594,13 @@ public class AgentOrchestrator {
             RoutingDecision routing,
             Ticket ticket,
             AgentContext context,
+            ConversationContextState contextState,
             ChatResponse humanResponse,
             int turnNo,
             List<AgentStepView> steps) {
+    }
+
+    private record Persisted(ChatResponse response, ConversationContextState contextState) {
     }
 
     private static final class StepCounter {
