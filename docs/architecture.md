@@ -71,7 +71,7 @@ SSE 流式一致性策略：
 - 已直推的场景如果 Reviewer 改写导致最终答案变化，发送 `replace` 事件（`{"content": "<最终答案>"}`）要求客户端全量替换；若流式调用在已输出部分内容后超时/失败，会向 token 流续接统一的“回复生成中断”兜底话术，保证客户端拼接结果与最终答案、入库内容一致。
 - 超时预算：`app.agent.stream-timeout`（整条流式链路预算，默认 110s）与 `app.agent.sse-timeout`（SseEmitter 超时，默认 120s）协同配置，单次流式 LLM 等待时间取 `app.ai.timeout` 与剩余链路预算的较小值。
 
-每个步骤都会写入 `agent_traces`：`turn_no`（每次对话请求递增）、`step_no`（按工单单调递增，SQL `MAX` 计算，不再每轮重置为 1）、`agent`、`action`、输入/输出摘要（写库前截断到 1000 字符）、`decision`、耗时与创建时间；并行调度额外记录 `parallel_agent` 步骤。工具循环真实执行的工具调用即使后续超轮次/失败回退也会记录 `tool_call` trace 与真实耗时；`review_answer` 记录 Reviewer 最终看到的输入（revise 后的文本）。
+每个步骤都会写入 `agent_traces`：`turn_no`（每次对话请求递增）、`step_no`（按工单单调递增，SQL `MAX` 计算，不再每轮重置为 1）、`agent`、`action`、输入/输出摘要（写库前截断到 1000 字符）、`decision`、耗时与创建时间；`AgentStepView` / `TicketService.detail().traces` 返回 `stepNo`、`turnNo`、`inputSummary`、`outputSummary`、`createdAt`。并行调度额外记录 `parallel_agent` 步骤。工具循环与确定性 Agent 的真实工具调用都会记录实际耗时与结果摘要（确定性服务调用也写入 `ToolInvocation` 捕获）；工具循环执行工具后超轮次/失败回退时，已执行调用会同时补入 `toolsUsed` 与 `tool_call` trace。`draft_answer` 耗时取主 Agent 实际运行耗时并扣除本轮工具调用耗时（不包含并行副 Agent 等待与工具执行时间）；`review_answer` 记录 Reviewer 最终看到的输入（revise 后的文本）。
 
 ### 2.1 事务边界与用量统计
 

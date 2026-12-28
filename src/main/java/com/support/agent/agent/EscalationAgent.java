@@ -1,5 +1,6 @@
 package com.support.agent.agent;
 
+import com.support.agent.agent.loop.ToolInvocationCollector;
 import com.support.agent.agent.loop.ToolLoopService;
 import com.support.agent.agent.loop.ToolLoopService.ToolLoopResult;
 import com.support.agent.config.AgentProperties;
@@ -51,7 +52,13 @@ public class EscalationAgent implements SupportAgent {
 
     private AgentResponse deterministicEscalate(AgentContext context) {
         Ticket ticket = ticketService.getByTicketNo(context.getTicketNo());
+        long started = System.currentTimeMillis();
         ticketService.markEscalated(ticket);
+        long latencyMs = System.currentTimeMillis() - started;
+        context.captureToolInvocations(List.of(ToolInvocationCollector.invocation(
+                "escalateTicket", ticket.getTicketNo(),
+                "status=" + ticket.getStatus() + ", assignee=" + ticket.getAssignee(),
+                latencyMs, context.getIntent())));
 
         String content = "已为您转接人工客服，工单号：" + ticket.getTicketNo() + "。\n"
                 + "人工客服会尽快跟进，您也可以继续在此补充问题细节。";

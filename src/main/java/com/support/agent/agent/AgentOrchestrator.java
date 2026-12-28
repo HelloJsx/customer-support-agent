@@ -24,13 +24,12 @@ import com.support.agent.service.ConversationService;
 import com.support.agent.service.LlmUsageService;
 import com.support.agent.service.TicketService;
 import dev.langchain4j.data.message.ChatMessage;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Deque;
 import java.util.EnumMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -321,12 +320,10 @@ public class AgentOrchestrator {
         AgentResponse draft = outcome.response();
 
         List<ToolInvocation> capturedInvocations = prepared.context().capturedToolInvocations();
-        Map<String, Deque<ToolInvocation>> actualByCall = new LinkedHashMap<>();
-        for (ToolInvocation invocation : capturedInvocations) {
-            String call = ToolInvocationCollector.formatToolCall(invocation);
-            actualByCall.computeIfAbsent(call, key -> new ArrayDeque<>()).addLast(invocation);
-        }
         Set<ToolInvocation> consumedActual = Collections.newSetFromMap(new IdentityHashMap<>());
+        Set<String> reportedToolCalls = new LinkedHashSet<>(draft.toolsUsed());
+        List<ToolInvocation> unconsumedInvocations = new ArrayList<>();
+        long primaryToolLatencyMs = 0L;
 
         int nextStepNo = agentTraceService.nextStepNo(ticket.getId());
         StepCounter counter = new StepCounter(nextStepNo);
@@ -340,32 +337,31 @@ public class AgentOrchestrator {
                         "parallel_agent", userMessage, output,
                         run.failed() ? "failed" : "completed", run.latencyMs()));
             }
-            for (AgentRun run : outcome.runs()) {
+            for (int runIndex = 0; runIndex < outcome.runs().size(); runIndex++) {
+                AgentRun run = outcome.runs().get(runIndex);
                 if (run.response() == null) {
                     continue;
                 }
                 AgentType runAgent = agentTypeFor(run.intent());
                 for (String tool : run.response().toolsUsed()) {
-                    ToolInvocation actual = pollActual(actualByCall, tool);
-                    if (actual != null) {
-                        consumedActual.add(actual);
+                    ToolInvocation actual = findActualTool(capturedInvocations, consumedActual, tool);
+                    long latencyMs = actual != null ? actual.latencyMs() : 0L;
+                    if (runIndex == 0) {
+                        primaryToolLatencyMs += latencyMs;
                     }
                     steps.add(agentTraceService.record(
                             ticket.getId(), conversationId, turnNo, counter.next(), runAgent, "tool_call",
-                            userMessage, actual != null ? actual.resultSummary() : tool, tool,
-                            actual != null ? actual.latencyMs() : 0L));
+                            userMessage, actual != null ? actual.resultSummary() : tool, tool, latencyMs));
                 }
             }
         } else {
             for (String tool : draft.toolsUsed()) {
-                ToolInvocation actual = pollActual(actualByCall, tool);
-                if (actual != null) {
-                    consumedActual.add(actual);
-                }
+                ToolInvocation actual = findActualTool(capturedInvocations, consumedActual, tool);
+                long latencyMs = actual != null ? actual.latencyMs() : 0L;
+                primaryToolLatencyMs += latencyMs;
                 steps.add(agentTraceService.record(
                         ticket.getId(), conversationId, turnNo, counter.next(), draft.agent(), "tool_call",
-                        userMessage, actual != null ? actual.resultSummary() : tool, tool,
-                        actual != null ? actual.latencyMs() : 0L));
+                        userMessage, actual != null ? actual.resultSummary() : tool, tool, latencyMs));
             }
         }
         // Report tool executions that actually happened even if the agent fell back after them.
@@ -374,14 +370,28 @@ public class AgentOrchestrator {
                 continue;
             }
             String call = ToolInvocationCollector.formatToolCall(invocation);
+            if (isReportedToolCall(reportedToolCalls, invocation)) {
+                continue;
+            }
+            AgentType invocationAgent = invocation.intent() != null
+                    ? agentTypeFor(invocation.intent())
+                    : draft.agent();
             steps.add(agentTraceService.record(
-                    ticket.getId(), conversationId, turnNo, counter.next(), draft.agent(), "tool_call",
+                    ticket.getId(), conversationId, turnNo, counter.next(), invocationAgent, "tool_call",
                     userMessage, invocation.resultSummary(), call, invocation.latencyMs()));
+            if (invocation.intent() == null || invocation.intent() == prepared.routing().intent()) {
+                primaryToolLatencyMs += invocation.latencyMs();
+            }
+            unconsumedInvocations.add(invocation);
         }
+        long primaryRunLatencyMs = outcome.runs().isEmpty()
+                ? agentLatency
+                : outcome.runs().get(0).latencyMs();
+        long draftLatencyMs = Math.max(0L, primaryRunLatencyMs - primaryToolLatencyMs);
         steps.add(agentTraceService.record(
                 ticket.getId(), conversationId, turnNo, counter.next(), draft.agent(), "draft_answer",
                 userMessage, draft.content(),
-                draft.requiresApproval() ? "approval_required" : "answered", agentLatency));
+                draft.requiresApproval() ? "approval_required" : "answered", draftLatencyMs));
 
         AgentResponse reviewed = draft;
         if (agentProperties.isReviewerEnabled()) {
@@ -389,6 +399,7 @@ public class AgentOrchestrator {
             reviewed = reviewWithCorrection(
                     ticket.getId(), conversationId, turnNo, reviewContext, draft, steps, counter);
         }
+        List<String> effectiveToolsUsed = mergeToolsUsed(reviewed.toolsUsed(), unconsumedInvocations);
 
         ticketService.appendMessage(
                 ticket.getId(), conversationId, MessageRole.ASSISTANT,
@@ -409,10 +420,49 @@ public class AgentOrchestrator {
                 reviewed.requiresApproval(),
                 reviewed.approvalNo(),
                 reviewed.refundNo(),
-                reviewed.toolsUsed(),
+                effectiveToolsUsed,
                 List.copyOf(steps),
                 false);
         return new Persisted(response, nextState);
+    }
+
+    private ToolInvocation findActualTool(List<ToolInvocation> captured, Set<ToolInvocation> consumed, String tool) {
+        for (ToolInvocation invocation : captured) {
+            if (!consumed.contains(invocation) && toolMatches(tool, invocation)) {
+                consumed.add(invocation);
+                return invocation;
+            }
+        }
+        return null;
+    }
+
+    private boolean isReportedToolCall(Set<String> reportedToolCalls, ToolInvocation invocation) {
+        for (String reported : reportedToolCalls) {
+            if (toolMatches(reported, invocation)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean toolMatches(String tool, ToolInvocation invocation) {
+        if (!StringUtils.hasText(tool)) {
+            return false;
+        }
+        if (ToolInvocationCollector.formatToolCall(invocation).equals(tool)) {
+            return true;
+        }
+        return !tool.contains("(") && invocation.name().equals(tool);
+    }
+
+    private List<String> mergeToolsUsed(List<String> baseTools, List<ToolInvocation> unconsumedInvocations) {
+        LinkedHashSet<String> merged = new LinkedHashSet<>(baseTools);
+        for (ToolInvocation invocation : unconsumedInvocations) {
+            if (!isReportedToolCall(merged, invocation)) {
+                merged.add(ToolInvocationCollector.formatToolCall(invocation));
+            }
+        }
+        return List.copyOf(merged);
     }
 
     private ConversationContextState nextContextState(Prepared prepared, Ticket ticket, AgentResponse reviewed) {
@@ -449,11 +499,6 @@ public class AgentOrchestrator {
             return PendingClarification.AWAITING_ORDER_NO;
         }
         return null;
-    }
-
-    private ToolInvocation pollActual(Map<String, Deque<ToolInvocation>> actualByCall, String call) {
-        Deque<ToolInvocation> queue = actualByCall.get(call);
-        return queue == null ? null : queue.pollFirst();
     }
 
     private AgentResponse reviewWithCorrection(UUID ticketId, String conversationId, int turnNo,

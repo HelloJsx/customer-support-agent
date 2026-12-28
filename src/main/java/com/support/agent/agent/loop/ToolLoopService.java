@@ -82,7 +82,7 @@ public class ToolLoopService {
             messages.add(UserMessage.from(context.getUserMessage()));
         }
 
-        ToolInvocationCollector collector = new ToolInvocationCollector(objectMapper);
+        ToolInvocationCollector collector = new ToolInvocationCollector(objectMapper, context.getIntent());
         int maxRounds = Math.max(1, agentProperties.getMaxToolRounds());
         try {
             for (int round = 0; round < maxRounds; round++) {

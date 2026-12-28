@@ -82,6 +82,29 @@ public class AgentContext {
                 .build();
     }
 
+    /** Returns a copy targeting another intent, used for parallel worker attribution. */
+    public AgentContext forIntent(Intent targetIntent) {
+        if (targetIntent == null || targetIntent == intent) {
+            return this;
+        }
+        return AgentContext.builder()
+                .conversationId(conversationId)
+                .customerNo(customerNo)
+                .userMessage(userMessage)
+                .lastOrderNo(lastOrderNo)
+                .intent(targetIntent)
+                .confidence(confidence)
+                .routingReason(routingReason)
+                .ticketId(ticketId)
+                .ticketNo(ticketNo)
+                .history(history)
+                .tokenSink(tokenSink)
+                .streamDeadlineNanos(streamDeadlineNanos)
+                .toolInvocationSink(toolInvocationSink)
+                .additionalIntents(additionalIntents)
+                .build();
+    }
+
     public boolean hasIntent(Intent target) {
         return intent == target || (additionalIntents != null && additionalIntents.contains(target));
     }

@@ -1,5 +1,6 @@
 package com.support.agent.agent;
 
+import com.support.agent.agent.loop.ToolInvocationCollector;
 import com.support.agent.agent.loop.ToolLoopService;
 import com.support.agent.agent.loop.ToolLoopService.ToolLoopResult;
 import com.support.agent.common.exception.BusinessException;
@@ -96,21 +97,30 @@ public class RefundAgent implements SupportAgent {
 
         String number = orderNo.get();
         RefundEligibilityView eligibility;
+        long eligibilityStarted = System.currentTimeMillis();
         try {
             eligibility = refundService.checkEligibility(number, context.getCustomerNo());
-            if (!eligibility.eligible()) {
-                return AgentResponse.builder()
-                        .agent(AgentType.REFUND)
-                        .content("订单 " + number + " 暂不支持退款：" + eligibility.reason()
-                                + "。如仍有疑问，可回复“转人工”由人工客服进一步处理。")
-                        .toolsUsed(List.of("checkRefundEligibility(" + number + ")"))
-                        .build();
-            }
         } catch (BusinessException ex) {
+            captureTool(context, "checkRefundEligibility", number, ex.getMessage(),
+                    System.currentTimeMillis() - eligibilityStarted);
             return businessRejection(number, ex);
         }
+        long eligibilityLatency = System.currentTimeMillis() - eligibilityStarted;
+        if (!eligibility.eligible()) {
+            captureTool(context, "checkRefundEligibility", number,
+                    "eligible=false, reason=" + eligibility.reason(), eligibilityLatency);
+            return AgentResponse.builder()
+                    .agent(AgentType.REFUND)
+                    .content("订单 " + number + " 暂不支持退款：" + eligibility.reason()
+                            + "。如仍有疑问，可回复“转人工”由人工客服进一步处理。")
+                    .toolsUsed(List.of("checkRefundEligibility(" + number + ")"))
+                    .build();
+        }
+        captureTool(context, "checkRefundEligibility", number,
+                "eligible=true, reason=" + eligibility.reason(), eligibilityLatency);
 
         RefundDraftView draft;
+        long draftStarted = System.currentTimeMillis();
         try {
             draft = refundService.createDraft(
                     number,
@@ -119,6 +129,8 @@ public class RefundAgent implements SupportAgent {
                     context.getTicketId(),
                     context.getConversationId());
         } catch (BusinessException ex) {
+            captureTool(context, "draftRefund", number, ex.getMessage(),
+                    System.currentTimeMillis() - draftStarted);
             // Only expected business rejections become text replies. Ticket state / write
             // exceptions must propagate so the transaction rolls back instead of committing
             // partially written refund or approval rows.
@@ -127,6 +139,8 @@ public class RefundAgent implements SupportAgent {
             }
             throw ex;
         }
+        captureTool(context, "draftRefund", number,
+                draft.refundNo() + ":" + draft.status(), System.currentTimeMillis() - draftStarted);
 
         boolean pending = draft.status() == RefundStatus.PENDING_APPROVAL;
         String content = pending
@@ -148,6 +162,11 @@ public class RefundAgent implements SupportAgent {
                         draft.refundNo(), draft.approvalNo(), draft.amount())
                         .merge(GuardrailFacts.orderConfirmed(draft.orderNo())))
                 .build();
+    }
+
+    private void captureTool(AgentContext context, String name, String args, String result, long latencyMs) {
+        context.captureToolInvocations(List.of(
+                ToolInvocationCollector.invocation(name, args, result, latencyMs, context.getIntent())));
     }
 
     private String withSlotHint(String prompt, AgentContext context) {

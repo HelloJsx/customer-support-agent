@@ -358,7 +358,7 @@ mvn test
 4. `SecurityIntegrationTest`：401/403 统一响应、API Key / Bearer / 服务密钥认证、角色授权、客户数据隔离与用量接口权限。
 5. `AdminTakeoverIntegrationTest`：人工接管、人工回复、AI 暂停/交还、管理员强制释放、接管超时懒释放/定时释放、终态工单拒绝接管与工作台页面访问。
 6. `StreamingChatIntegrationTest`：SSE `meta`/`token`/`done` 事件、流式内容与最终答案一致、流式接口认证与客户隔离。
-7. `ToolLoopIntegrationTest`：Order / Refund / Escalation 工具循环、提示注入隔离、退款草稿护栏、失败降级与 Token 用量/成本落库。
+7. `ToolLoopIntegrationTest`：Order / Refund / Escalation 工具循环、提示注入隔离、退款草稿护栏、失败降级、回退后已执行工具仍进入 `toolsUsed`/trace 与 Token 用量/成本落库。
 8. `ReviewerAgentTest`：退款措辞（含“退款成功”等变体）与知识引用护栏、LLM 修正调用、合法审批草稿不误伤。
 9. `ToolLoopParallelToolExecutionTest`：同一轮多工具请求并发执行、结果顺序与耗时验证，以及并发工具线程的 MDC `traceId` 传播。
 10. `ParallelAgentDispatcherTest`：并行 Agent 合并（段落去重、未命中知识副回复过滤、有效意图集合）、失败/超时降级、禁用开关、敏感意图过滤与 MDC/SecurityContext 跨线程传播。
@@ -372,6 +372,7 @@ mvn test
 18. `KnowledgeAdminIntegrationTest`：classpath 种子入库、草稿新增/编辑/发布/下架与在线检索即时生效、草稿检索预览、角色权限（ADMIN 写 / AGENT 读）与无 EmbeddingModel 时的友好 `reindex` 错误。
 19. `ConversationRealtimeIntegrationTest`：人工回复通过会话 SSE 实时推送 `HUMAN_AGENT` 消息、审批决议通过 SSE 推送 `SYSTEM` 消息，以及 `afterId`/`since`/`limit` 增量消息拉取。
 20. `CustomerSelfServiceIntegrationTest`：CUSTOMER 只能查询自身工单与审批（列表/详情/统计/忽略伪造 `customerNo`），跨客户访问返回 403，员工 `/my` 与匿名访问被拒绝。
+21. `TraceGovernanceIntegrationTest` / `DeterministicToolTraceIntegrationTest`：多轮 `turn_no`/`step_no` 连续有序与摘要截断；确定性工具调用记录真实耗时、`draft_answer` 耗时剔除工具执行时间。
 
 ### 配置组合与降级路径
 

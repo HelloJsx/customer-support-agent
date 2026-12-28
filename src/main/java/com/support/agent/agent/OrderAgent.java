@@ -2,6 +2,7 @@ package com.support.agent.agent;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.support.agent.agent.loop.ToolInvocationCollector;
 import com.support.agent.agent.loop.ToolInvocationCollector.ToolInvocation;
 import com.support.agent.agent.loop.ToolLoopService;
 import com.support.agent.agent.loop.ToolLoopService.ToolLoopResult;
@@ -70,41 +71,76 @@ public class OrderAgent implements SupportAgent {
         }
 
         String number = orderNo.get();
+        long orderStarted = System.currentTimeMillis();
+        OrderView order;
         try {
-            OrderView order = orderService.getOrderView(number, context.getCustomerNo());
-            LogisticsView logistics = orderService.getLogistics(number, context.getCustomerNo());
-            String fallback = composeAnswer(order, logistics);
-            String answer = fallback;
-
-            if (llmClient.available()) {
-                Map<String, Object> data = new LinkedHashMap<>();
-                data.put("order", order);
-                data.put("logistics", logistics);
-                try {
-                    String systemPrompt = promptLoader.get("order")
-                            + "\n\n业务数据(JSON)：\n" + objectMapper.writeValueAsString(data);
-                    Optional<String> polished = context.getTokenSink() != null
-                            ? llmClient.completeStreaming("ORDER", systemPrompt, context.getHistory(),
-                                    context.getTokenSink(), context.getStreamDeadlineNanos())
-                            : llmClient.complete("ORDER", systemPrompt, context.getHistory());
-                    answer = polished.filter(StringUtils::hasText).orElse(fallback);
-                } catch (JsonProcessingException ex) {
-                    answer = fallback;
-                }
-            }
-
-            return AgentResponse.builder()
-                    .agent(AgentType.ORDER)
-                    .content(answer)
-                    .toolsUsed(List.of("queryOrder(" + number + ")", "queryLogistics(" + number + ")"))
-                    .guardrailFacts(GuardrailFacts.orderConfirmed(order.orderNo()))
-                    .build();
+            order = orderService.getOrderView(number, context.getCustomerNo());
         } catch (BusinessException ex) {
-            return AgentResponse.builder()
-                    .agent(AgentType.ORDER)
-                    .content(ex.getMessage() + "。请核对订单号后重试，或回复“转人工”由人工客服协助。")
-                    .toolsUsed(List.of("queryOrder(" + number + ")"))
-                    .build();
+            captureTool(context, "queryOrder", number, ex.getMessage(),
+                    System.currentTimeMillis() - orderStarted);
+            return orderErrorResponse(number, ex);
+        }
+        captureTool(context, "queryOrder", number, summary(order),
+                System.currentTimeMillis() - orderStarted);
+
+        long logisticsStarted = System.currentTimeMillis();
+        LogisticsView logistics;
+        try {
+            logistics = orderService.getLogistics(number, context.getCustomerNo());
+        } catch (BusinessException ex) {
+            captureTool(context, "queryLogistics", number, ex.getMessage(),
+                    System.currentTimeMillis() - logisticsStarted);
+            return orderErrorResponse(number, ex);
+        }
+        captureTool(context, "queryLogistics", number, summary(logistics),
+                System.currentTimeMillis() - logisticsStarted);
+
+        String fallback = composeAnswer(order, logistics);
+        String answer = fallback;
+
+        if (llmClient.available()) {
+            Map<String, Object> data = new LinkedHashMap<>();
+            data.put("order", order);
+            data.put("logistics", logistics);
+            try {
+                String systemPrompt = promptLoader.get("order")
+                        + "\n\n业务数据(JSON)：\n" + objectMapper.writeValueAsString(data);
+                Optional<String> polished = context.getTokenSink() != null
+                        ? llmClient.completeStreaming("ORDER", systemPrompt, context.getHistory(),
+                                context.getTokenSink(), context.getStreamDeadlineNanos())
+                        : llmClient.complete("ORDER", systemPrompt, context.getHistory());
+                answer = polished.filter(StringUtils::hasText).orElse(fallback);
+            } catch (JsonProcessingException ex) {
+                answer = fallback;
+            }
+        }
+
+        return AgentResponse.builder()
+                .agent(AgentType.ORDER)
+                .content(answer)
+                .toolsUsed(List.of("queryOrder(" + number + ")", "queryLogistics(" + number + ")"))
+                .guardrailFacts(GuardrailFacts.orderConfirmed(order.orderNo()))
+                .build();
+    }
+
+    private AgentResponse orderErrorResponse(String number, BusinessException ex) {
+        return AgentResponse.builder()
+                .agent(AgentType.ORDER)
+                .content(ex.getMessage() + "。请核对订单号后重试，或回复“转人工”由人工客服协助。")
+                .toolsUsed(List.of("queryOrder(" + number + ")"))
+                .build();
+    }
+
+    private void captureTool(AgentContext context, String name, String args, String result, long latencyMs) {
+        context.captureToolInvocations(List.of(
+                ToolInvocationCollector.invocation(name, args, result, latencyMs, context.getIntent())));
+    }
+
+    private String summary(Object value) {
+        try {
+            return objectMapper.writeValueAsString(value);
+        } catch (JsonProcessingException ex) {
+            return String.valueOf(value);
         }
     }
 

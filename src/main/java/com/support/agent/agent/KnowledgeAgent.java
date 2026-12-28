@@ -1,5 +1,6 @@
 package com.support.agent.agent;
 
+import com.support.agent.agent.loop.ToolInvocationCollector;
 import com.support.agent.config.PromptLoader;
 import com.support.agent.model.dto.chat.Citation;
 import com.support.agent.model.enums.AgentType;
@@ -32,7 +33,13 @@ public class KnowledgeAgent implements SupportAgent {
 
     @Override
     public AgentResponse handle(AgentContext context) {
+        long searchStarted = System.currentTimeMillis();
         List<Citation> citations = knowledgeService.search(context.getUserMessage(), 4);
+        long searchLatency = System.currentTimeMillis() - searchStarted;
+        context.captureToolInvocations(List.of(ToolInvocationCollector.invocation(
+                "knowledgeSearch", "",
+                citations.isEmpty() ? "no hits" : "hits=" + citations.size(),
+                searchLatency, context.getIntent())));
         if (citations.isEmpty()) {
             return AgentResponse.builder()
                     .agent(AgentType.KNOWLEDGE)

@@ -121,14 +121,14 @@ public class ParallelAgentDispatcher {
 
     private AgentRun runPrimary(Intent intent, SupportAgent agent, AgentContext context) {
         long started = System.currentTimeMillis();
-        AgentResponse response = agent.handle(context);
+        AgentResponse response = agent.handle(context.forIntent(intent));
         return new AgentRun(intent, response, System.currentTimeMillis() - started, false);
     }
 
     private AgentRun runSecondary(Intent intent, SupportAgent agent, AgentContext context) {
         long started = System.currentTimeMillis();
         try {
-            AgentResponse response = agent.handle(context);
+            AgentResponse response = agent.handle(context.forIntent(intent));
             return new AgentRun(intent, response, System.currentTimeMillis() - started, false);
         } catch (Exception ex) {
             log.warn("Parallel secondary agent '{}' failed: {}", intent, ex.getMessage());

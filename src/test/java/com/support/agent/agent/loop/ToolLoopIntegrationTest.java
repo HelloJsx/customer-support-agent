@@ -213,6 +213,29 @@ class ToolLoopIntegrationTest {
     }
 
     @Test
+    void executedToolsRemainVisibleInToolsUsedWhenToolLoopFallsBack() {
+        chatModel.enqueue(AiMessage.from(toolRequest("call-1", "listCustomerOrders", "{}")));
+        chatModel.enqueueFailure(new RuntimeException("provider down"));
+
+        ChatResponse response = orchestrator.chat(new ChatRequest(
+                "CUST-001", "test-fallback-" + UUID.randomUUID(), "帮我看看我的订单"));
+
+        assertThat(response.intent()).isEqualTo(Intent.ORDER);
+        assertThat(response.toolsUsed()).contains("listCustomerOrders()");
+        assertThat(response.trace())
+                .filteredOn(step -> "tool_call".equals(step.action()))
+                .extracting(AgentStepView::decision)
+                .contains("listCustomerOrders()");
+        assertThat(response.trace())
+                .filteredOn(step -> "tool_call".equals(step.action())
+                        && "listCustomerOrders()".equals(step.decision()))
+                .allSatisfy(step -> {
+                    assertThat(step.outputSummary()).isNotBlank();
+                    assertThat(step.latencyMs()).isGreaterThanOrEqualTo(0L);
+                });
+    }
+
+    @Test
     void exceedingMaxToolRoundsFallsBackToDeterministicAnswer() {
         for (int i = 0; i < 4; i++) {
             chatModel.enqueue(AiMessage.from(
