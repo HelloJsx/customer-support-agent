@@ -265,8 +265,8 @@ curl -s 'http://localhost:8080/api/v1/usage/summary?from=2026-01-01T00:00:00Z&to
 ### 5.9 工具循环扩展与并行调度
 
 - 工具循环覆盖 `Order` / `Refund` / `Escalation`（统一由 `AGENT_TOOL_LOOP_ENABLED=true` 开启）：工具对象按请求在服务端绑定 `customerNo` / 工单 / 会话，模型无法伪造他人身份；退款工具只创建草稿与审批单，绝不直接执行退款；Escalation 未真正调用升级工具时自动回退确定性逻辑。
-- 同一轮模型返回多个工具调用时通过虚拟线程并发执行，结果按原请求顺序回填；单个工具调用保持内联执行。
-- 混合问题（如同时询问订单进度与退货政策）可并行调度只读专家 `ORDER` / `KNOWLEDGE`，主意图仍决定工单意图与审批护栏；`REFUND` / `ESCALATION` 永不作为并行副意图，写操作保持调用线程事务语义。响应按主意图优先合并答案、引用与 `toolsUsed`，轨迹记录 `parallel_agent` 与各 Agent 的 `tool_call`。可通过 `AGENT_PARALLEL_ENABLED`（默认 `true`）关闭，副 Agent 失败或超时（`AGENT_PARALLEL_AGENT_TIMEOUT`，默认 `30s`）时自动降级为主回复。
+- 同一轮模型返回多个工具调用时通过虚拟线程并发执行，结果按原请求顺序回填；单个工具调用保持内联执行。虚拟线程（并行 Agent、并发工具、SSE 流式服务）通过 `AsyncContextPropagation` 传递 MDC `traceId` 与 `SecurityContext`。
+- 混合问题（如同时询问订单进度与退货政策）可并行调度只读专家 `ORDER` / `KNOWLEDGE`，主意图仍决定工单意图与审批护栏；`REFUND` / `ESCALATION` 永不作为并行副意图，写操作保持调用线程事务语义。响应按主意图优先合并答案、引用与 `toolsUsed`，对重复段落去重，未命中知识库（无引用且为“暂无资料”话术）的 `KNOWLEDGE` 副回复不拼接到主答案；参与本轮的有效意图集合会传给 Reviewer，使知识引用护栏覆盖并行副意图。轨迹记录 `parallel_agent` 与各 Agent 的 `tool_call`。可通过 `AGENT_PARALLEL_ENABLED`（默认 `true`）关闭，副 Agent 失败或超时（`AGENT_PARALLEL_AGENT_TIMEOUT`，默认 `30s`）时自动降级为主回复。
 
 ## 6. 数据模型
 
@@ -312,13 +312,14 @@ mvn test
 6. `StreamingChatIntegrationTest`：SSE `meta`/`token`/`done` 事件、流式内容与最终答案一致、流式接口认证与客户隔离。
 7. `ToolLoopIntegrationTest`：Order / Refund / Escalation 工具循环、提示注入隔离、退款草稿护栏、失败降级与 Token 用量/成本落库。
 8. `ReviewerAgentTest`：退款措辞（含“退款成功”等变体）与知识引用护栏、LLM 修正调用、合法审批草稿不误伤。
-9. `ToolLoopParallelToolExecutionTest`：同一轮多工具请求并发执行、结果顺序与耗时验证。
-10. `ParallelAgentDispatcherTest`：并行 Agent 合并、失败/超时降级、禁用开关与敏感意图过滤。
-11. `ParallelAgentIntegrationTest`：混合订单 + 政策问题并行调度、答案/引用/工具合并与 `parallel_agent` 轨迹。
+9. `ToolLoopParallelToolExecutionTest`：同一轮多工具请求并发执行、结果顺序与耗时验证，以及并发工具线程的 MDC `traceId` 传播。
+10. `ParallelAgentDispatcherTest`：并行 Agent 合并（段落去重、未命中知识副回复过滤、有效意图集合）、失败/超时降级、禁用开关、敏感意图过滤与 MDC/SecurityContext 跨线程传播。
+11. `ParallelAgentIntegrationTest`：混合订单 + 政策问题并行调度、答案/引用/工具合并、未命中知识副回复不追加致歉/转人工提示与 `parallel_agent` 轨迹。
 12. `LlmUsageServiceParallelTest`：并行工作线程中的 Token 用量归集与落库。
 13. `AgentContractTest`：Knowledge / Order / Refund / Escalation 契约测试（引用、越权统一提示、只建草稿、实际升级）。
 14. `ApprovalAndTicketStateTest`：重复/并发审批幂等、未知审批动作 fail-closed、工单状态机校验与 `status_change` 轨迹。
 15. `MultiTurnConversationTest`：多轮槽位继承（退了吧/不想要了/那物流呢）、待补单号澄清承接、人工审批问句不误升级、UNKNOWN 澄清追问与重复意图复用同一工单。
+16. `AsyncContextPropagationTest`：虚拟线程 Runnable/Callable 的 MDC `traceId` 与 `SecurityContext` 传播，以及调用线程上下文保持不变。
 
 ### 配置组合与降级路径
 

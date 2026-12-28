@@ -229,6 +229,33 @@ class ReviewerAgentTest {
     }
 
     @Test
+    void knowledgeGuardrailAppliesToParallelKnowledgeIntent() {
+        AgentContext context = context(Intent.ORDER).withAdditionalIntents(List.of(Intent.KNOWLEDGE));
+        AgentResponse draft = AgentResponse.builder()
+                .agent(AgentType.ORDER)
+                .content("订单 ORD-2026001 当前状态：已签收\n\n退货政策：签收后 7 天内可申请退货退款。")
+                .build();
+
+        assertThat(reviewerAgent.violation(context, draft))
+                .isPresent()
+                .get().asString().contains("引用");
+        AgentResponse reviewed = reviewerAgent.review(context, draft);
+        assertThat(reviewed.content()).contains("转人工客服确认");
+    }
+
+    @Test
+    void primaryOrderWithoutKnowledgeIntentDoesNotRequireCitations() {
+        AgentContext context = context(Intent.ORDER);
+        AgentResponse draft = AgentResponse.builder()
+                .agent(AgentType.ORDER)
+                .content("订单 ORD-2026001 当前状态：已签收")
+                .build();
+
+        assertThat(reviewerAgent.violation(context, draft)).isEmpty();
+        assertThat(reviewerAgent.review(context, draft).content()).isEqualTo("订单 ORD-2026001 当前状态：已签收");
+    }
+
+    @Test
     void reviseDelegatesToLlmAndCanReturnCorrectedContent() {
         when(llmClient.available()).thenReturn(true);
         when(promptLoader.get("reviewer")).thenReturn("reviewer-prompt");

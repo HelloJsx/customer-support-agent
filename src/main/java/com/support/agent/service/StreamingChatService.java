@@ -3,6 +3,7 @@ package com.support.agent.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.support.agent.agent.AgentOrchestrator;
 import com.support.agent.agent.ChatStreamListener;
+import com.support.agent.common.async.AsyncContextPropagation;
 import com.support.agent.common.exception.BusinessException;
 import com.support.agent.common.exception.ErrorCode;
 import com.support.agent.config.AgentProperties;
@@ -37,7 +38,7 @@ public class StreamingChatService {
         SseEmitter emitter = new SseEmitter(agentProperties.getSseTimeout().toMillis());
         emitter.onTimeout(emitter::complete);
         emitter.onError(error -> log.debug("SSE connection error: {}", error.getMessage()));
-        executor.submit(() -> {
+        executor.submit(AsyncContextPropagation.wrap(() -> {
             try {
                 orchestrator.chatStreaming(request, new ChatStreamListener() {
                     @Override
@@ -74,7 +75,7 @@ public class StreamingChatService {
                 sendError(emitter, ErrorCode.INTERNAL_ERROR.code(), ErrorCode.INTERNAL_ERROR.defaultMessage());
                 emitter.complete();
             }
-        });
+        }));
         return emitter;
     }
 

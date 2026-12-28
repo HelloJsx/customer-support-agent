@@ -30,6 +30,7 @@ public class AgentContext {
     private final Consumer<String> tokenSink;
     private final Long streamDeadlineNanos;
     private final List<ToolInvocation> toolInvocationSink;
+    private final List<Intent> additionalIntents;
 
     /** Returns a copy with token streaming disabled, used by agents running in parallel workers. */
     public AgentContext withoutTokenSink() {
@@ -47,7 +48,42 @@ public class AgentContext {
                 .tokenSink(null)
                 .streamDeadlineNanos(streamDeadlineNanos)
                 .toolInvocationSink(toolInvocationSink)
+                .additionalIntents(additionalIntents)
                 .build();
+    }
+
+    /** Returns a copy carrying any additional intents that contributed to this turn's response. */
+    public AgentContext withAdditionalIntents(List<Intent> intents) {
+        if (intents == null || intents.isEmpty()) {
+            return this;
+        }
+        List<Intent> filtered = intents.stream()
+                .filter(candidate -> candidate != null && candidate != intent)
+                .distinct()
+                .toList();
+        if (filtered.isEmpty()) {
+            return this;
+        }
+        return AgentContext.builder()
+                .conversationId(conversationId)
+                .customerNo(customerNo)
+                .userMessage(userMessage)
+                .lastOrderNo(lastOrderNo)
+                .intent(intent)
+                .confidence(confidence)
+                .routingReason(routingReason)
+                .ticketId(ticketId)
+                .ticketNo(ticketNo)
+                .history(history)
+                .tokenSink(tokenSink)
+                .streamDeadlineNanos(streamDeadlineNanos)
+                .toolInvocationSink(toolInvocationSink)
+                .additionalIntents(filtered)
+                .build();
+    }
+
+    public boolean hasIntent(Intent target) {
+        return intent == target || (additionalIntents != null && additionalIntents.contains(target));
     }
 
     /** Tool invocations actually executed by any tool loop in this request. */

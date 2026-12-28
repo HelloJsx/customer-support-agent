@@ -1,5 +1,6 @@
 package com.support.agent.agent;
 
+import com.support.agent.common.async.AsyncContextPropagation;
 import com.support.agent.config.AgentProperties;
 import com.support.agent.model.dto.chat.Citation;
 import com.support.agent.model.enums.Intent;
@@ -8,6 +9,7 @@ import java.util.EnumSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
@@ -61,14 +63,16 @@ public class ParallelAgentDispatcher {
                 runs.add(runPrimary(primaryIntent, primaryAgent, workerContext));
                 runs.addAll(collectSecondaries(secondaries, secondaryFutures, deadlineNanos, timeoutNanos));
             } else {
-                Future<AgentRun> primaryFuture = executor.submit(
-                        () -> runPrimary(primaryIntent, primaryAgent, workerContext));
+                Future<AgentRun> primaryFuture = executor.submit(AsyncContextPropagation.wrap(() -> {
+                    return runPrimary(primaryIntent, primaryAgent, workerContext);
+                }));
                 List<Future<AgentRun>> secondaryFutures = submitSecondaries(
                         executor, secondaries, workerContext, agents);
                 runs.add(awaitPrimary(primaryFuture));
                 runs.addAll(collectSecondaries(secondaries, secondaryFutures, deadlineNanos, timeoutNanos));
             }
-            return new DispatchOutcome(merge(runs), List.copyOf(runs), true);
+            MergedResult merged = merge(runs);
+            return new DispatchOutcome(merged.response(), List.copyOf(runs), true, merged.effectiveIntents());
         } finally {
             executor.shutdownNow();
         }
@@ -108,7 +112,9 @@ public class ParallelAgentDispatcher {
         List<Future<AgentRun>> futures = new ArrayList<>(secondaries.size());
         for (Intent secondary : secondaries) {
             SupportAgent agent = resolve(agents, secondary);
-            futures.add(executor.submit(() -> runSecondary(secondary, agent, context)));
+            futures.add(executor.submit(AsyncContextPropagation.wrap(() -> {
+                return runSecondary(secondary, agent, context);
+            })));
         }
         return futures;
     }
@@ -182,30 +188,36 @@ public class ParallelAgentDispatcher {
         return runs;
     }
 
-    private AgentResponse merge(List<AgentRun> runs) {
-        AgentResponse primary = runs.get(0).response();
+    private MergedResult merge(List<AgentRun> runs) {
+        AgentRun primaryRun = runs.get(0);
+        AgentResponse primary = primaryRun.response();
         if (primary == null) {
             throw new IllegalStateException("Primary agent produced no response");
         }
-        StringBuilder content = new StringBuilder(primary.content() == null ? "" : primary.content().trim());
+        List<String> paragraphs = new ArrayList<>();
+        Set<String> seenParagraphs = new LinkedHashSet<>();
+        appendUniqueParagraphs(primary.content(), paragraphs, seenParagraphs);
+
         LinkedHashSet<Citation> citations = new LinkedHashSet<>(primary.citations());
         LinkedHashSet<String> toolsUsed = new LinkedHashSet<>(primary.toolsUsed());
         boolean requiresApproval = primary.requiresApproval();
         String approvalNo = primary.approvalNo();
         String refundNo = primary.refundNo();
         GuardrailFacts facts = primary.guardrailFacts();
+        LinkedHashSet<Intent> effectiveIntents = new LinkedHashSet<>();
+        if (primaryRun.intent() != null) {
+            effectiveIntents.add(primaryRun.intent());
+        }
 
         for (int i = 1; i < runs.size(); i++) {
-            AgentResponse extra = runs.get(i).response();
+            AgentRun run = runs.get(i);
+            AgentResponse extra = run.response();
             if (extra == null) {
                 continue;
             }
-            if (StringUtils.hasText(extra.content())) {
-                if (content.length() > 0) {
-                    content.append("\n\n");
-                }
-                content.append(extra.content());
-            }
+            boolean skipContent = run.intent() == Intent.KNOWLEDGE
+                    && extra.citations().isEmpty()
+                    && KnowledgeAnswerText.claimsNoKnowledge(extra.content());
             citations.addAll(extra.citations());
             toolsUsed.addAll(extra.toolsUsed());
             requiresApproval = requiresApproval || extra.requiresApproval();
@@ -216,11 +228,18 @@ public class ParallelAgentDispatcher {
                 refundNo = extra.refundNo();
             }
             facts = facts.merge(extra.guardrailFacts());
+            if (!skipContent) {
+                appendUniqueParagraphs(extra.content(), paragraphs, seenParagraphs);
+                if (run.intent() != null && (StringUtils.hasText(extra.content())
+                        || !extra.citations().isEmpty())) {
+                    effectiveIntents.add(run.intent());
+                }
+            }
         }
 
-        return AgentResponse.builder()
+        AgentResponse response = AgentResponse.builder()
                 .agent(primary.agent())
-                .content(content.toString())
+                .content(String.join("\n\n", paragraphs))
                 .citations(new ArrayList<>(citations))
                 .requiresApproval(requiresApproval)
                 .approvalNo(approvalNo)
@@ -228,12 +247,47 @@ public class ParallelAgentDispatcher {
                 .toolsUsed(new ArrayList<>(toolsUsed))
                 .guardrailFacts(facts)
                 .build();
+        return new MergedResult(response, List.copyOf(effectiveIntents));
     }
 
-    public record DispatchOutcome(AgentResponse response, List<AgentRun> runs, boolean parallel) {
+    /**
+     * Appends non-duplicate paragraphs from the response content, preserving the original order.
+     * Whitespace-normalized paragraph keys prevent the same text being repeated by multiple agents.
+     */
+    private void appendUniqueParagraphs(String content, List<String> paragraphs, Set<String> seen) {
+        if (!StringUtils.hasText(content)) {
+            return;
+        }
+        for (String raw : content.trim().split("\\n\\s*\\n")) {
+            String paragraph = raw.trim();
+            if (!StringUtils.hasText(paragraph)) {
+                continue;
+            }
+            String key = paragraph.replaceAll("\\s+", " ");
+            if (seen.add(key)) {
+                paragraphs.add(paragraph);
+            }
+        }
+    }
+
+    private record MergedResult(AgentResponse response, List<Intent> effectiveIntents) {
+    }
+
+    public record DispatchOutcome(AgentResponse response, List<AgentRun> runs, boolean parallel,
+                                  List<Intent> effectiveIntents) {
 
         public DispatchOutcome {
             runs = runs == null ? List.of() : List.copyOf(runs);
+            effectiveIntents = effectiveIntents == null ? List.of() : List.copyOf(effectiveIntents);
+        }
+
+        public DispatchOutcome(AgentResponse response, List<AgentRun> runs, boolean parallel) {
+            this(response, runs, parallel, runs == null ? List.of() : runs.stream()
+                    .filter(run -> run.response() != null)
+                    .map(AgentRun::intent)
+                    .filter(Objects::nonNull)
+                    .distinct()
+                    .toList());
         }
     }
 

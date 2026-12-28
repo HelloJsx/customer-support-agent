@@ -385,8 +385,9 @@ public class AgentOrchestrator {
 
         AgentResponse reviewed = draft;
         if (agentProperties.isReviewerEnabled()) {
+            AgentContext reviewContext = prepared.context().withAdditionalIntents(outcome.effectiveIntents());
             reviewed = reviewWithCorrection(
-                    ticket.getId(), conversationId, turnNo, prepared.context(), draft, steps, counter);
+                    ticket.getId(), conversationId, turnNo, reviewContext, draft, steps, counter);
         }
 
         ticketService.appendMessage(

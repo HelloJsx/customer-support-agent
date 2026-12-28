@@ -57,9 +57,11 @@ flowchart LR
    - `EscalationAgent`：标记工单升级到人工队列。
    - `ClarificationAgent`：处理 `UNKNOWN` 意图，输出澄清追问模板，不盲目升级人工、不编造知识回答；回复要求提供订单号时记录 `pendingClarification` 供下一轮承接。
    - 开启 `AGENT_TOOL_LOOP_ENABLED=true` 时，Order / Refund / Escalation 通过 LangChain4j 工具循环调用服务端绑定的 `@Tool`；同一轮多个工具请求并发执行、按请求顺序回填结果，失败或无有效业务结果时回退确定性逻辑。
-7. `ReviewerAgent` 做确定性护栏检查（敏感操作、退款措辞、引用缺失），可用 LLM 做有限轮修正。
+   并行结果合并时主意图答案优先，按空白段落归一化去重，未命中知识库（无引用且为“暂无资料”话术）的 `KNOWLEDGE` 副回复不会拼接进主答案；参与本轮且成功贡献内容/引用的有效意图集合会传给 Reviewer，使知识引用护栏同样覆盖并行副意图。
+7. `ReviewerAgent` 依据本轮有效意图（主意图 + 成功贡献的并行副意图）与合并后的 `GuardrailFacts` 做确定性护栏检查（敏感操作、退款措辞、引用缺失/越界），可用 LLM 做有限轮修正。
 8. 持久化 Agent 回复、更新工单状态、写入会话记忆，并在短事务提交后保存会话槽位（`lastOrderNo` / `lastIntent` / `pendingClarification` / `activeTicketIdByDomain`）。
 9. 返回 `ChatResponse`（或经 SSE 输出 `meta` / `token` / `done`，按需附带 `progress` / `replace` 事件），包含完整 `trace`。
+10. 并行 Agent、工具循环并发工具与 SSE 流式服务等虚拟线程任务统一通过 `AsyncContextPropagation` 传播 MDC `traceId` 与 Spring `SecurityContext`，任务结束后恢复/清理线程上下文。
 
 SSE 流式一致性策略：
 
@@ -169,7 +171,7 @@ stateDiagram-v2
 - **向量检索失败**：自动回退到关键词/bigram 检索。
 - **知识库无命中**：明确告知无资料并提示转人工，不编造。
 - **工具循环失败 / 超轮次**：回退确定性 Agent；退款工具未成功生成草稿时同样回退确定性草稿流程。工具执行异常对模型统一返回“工具暂时不可用，请稍后再试”，详细异常仅记录服务端日志（含 traceId）；当前用户消息只会在模型输入中出现一次。
-- **并行副 Agent 失败 / 超时**：只保留主回复，轨迹标记该副 Agent `failed`，不阻塞主流程。
+- **并行副 Agent 失败 / 超时**：只保留主回复，轨迹标记该副 Agent `failed`，不阻塞主流程；无引用且为“知识库暂无资料”话术的知识库副回复不会拼接到最终答案，也不纳入 Reviewer 的知识意图维度。
 - **审批动作未注册处理器 / 重复决策**：未知动作 fail-closed 并回滚事务；重复或并发决策被拒绝，敏感操作最多执行一次。
 
 ## 5.1 配置组合

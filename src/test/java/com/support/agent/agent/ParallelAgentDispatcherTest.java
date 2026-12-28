@@ -12,11 +12,16 @@ import java.time.Duration;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
+import org.slf4j.MDC;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
 
 class ParallelAgentDispatcherTest {
 
@@ -249,6 +254,133 @@ class ParallelAgentDispatcherTest {
         assertThat(outcome.parallel()).isTrue();
         assertThat(outcome.runs()).extracting(AgentRun::intent)
                 .containsExactly(Intent.ORDER, Intent.KNOWLEDGE);
+    }
+
+    @Test
+    void unmatchedKnowledgeSecondaryIsOmittedFromMergedAnswer() {
+        AgentProperties properties = new AgentProperties();
+        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties);
+
+        Map<Intent, SupportAgent> agents = new EnumMap<>(Intent.class);
+        agents.put(Intent.ORDER, context -> AgentResponse.builder()
+                .agent(AgentType.ORDER)
+                .content("订单 ORD-2026001 当前状态：已签收")
+                .toolsUsed(List.of("queryOrder(ORD-2026001)"))
+                .build());
+        agents.put(Intent.KNOWLEDGE, context -> AgentResponse.builder()
+                .agent(AgentType.KNOWLEDGE)
+                .content("抱歉，我暂时没有在知识库中找到与您问题直接相关的资料。"
+                        + "您可以补充更多细节，或回复“转人工”由人工客服协助。")
+                .toolsUsed(List.of("knowledgeSearch"))
+                .build());
+        AgentContext context = AgentContext.builder().userMessage("订单和规则").build();
+
+        DispatchOutcome outcome = dispatcher.dispatch(
+                Intent.ORDER, List.of(Intent.KNOWLEDGE), context, agents);
+
+        assertThat(outcome.parallel()).isTrue();
+        assertThat(outcome.response().content()).isEqualTo("订单 ORD-2026001 当前状态：已签收");
+        assertThat(outcome.response().toolsUsed())
+                .containsExactly("queryOrder(ORD-2026001)", "knowledgeSearch");
+        assertThat(outcome.effectiveIntents()).containsExactly(Intent.ORDER);
+    }
+
+    @Test
+    void duplicateParagraphsFromSecondaryAreMergedOnlyOnce() {
+        AgentProperties properties = new AgentProperties();
+        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties);
+        Citation citation = new Citation("refund-policy.md", "退款政策", "签收后 7 天内可申请退货退款。", 0.9);
+
+        Map<Intent, SupportAgent> agents = new EnumMap<>(Intent.class);
+        agents.put(Intent.ORDER, context -> AgentResponse.builder()
+                .agent(AgentType.ORDER)
+                .content("订单 ORD-2026001 当前状态：已签收\n\n共 1 件商品")
+                .build());
+        agents.put(Intent.KNOWLEDGE, context -> AgentResponse.builder()
+                .agent(AgentType.KNOWLEDGE)
+                .content("订单 ORD-2026001 当前状态：已签收\n\n退货政策：签收后 7 天内可申请。")
+                .citations(List.of(citation))
+                .build());
+        AgentContext context = AgentContext.builder().userMessage("订单和政策").build();
+
+        DispatchOutcome outcome = dispatcher.dispatch(
+                Intent.ORDER, List.of(Intent.KNOWLEDGE), context, agents);
+
+        assertThat(outcome.response().content()).isEqualTo(
+                "订单 ORD-2026001 当前状态：已签收\n\n共 1 件商品\n\n退货政策：签收后 7 天内可申请。");
+        assertThat(outcome.response().citations()).containsExactly(citation);
+        assertThat(outcome.effectiveIntents()).containsExactly(Intent.ORDER, Intent.KNOWLEDGE);
+    }
+
+    @Test
+    void workerThreadsInheritMdcTraceIdAndSecurityContext() {
+        AgentProperties properties = new AgentProperties();
+        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties);
+
+        Set<String> traceIds = ConcurrentHashMap.newKeySet();
+        Set<String> principals = ConcurrentHashMap.newKeySet();
+        Map<Intent, SupportAgent> agents = new EnumMap<>(Intent.class);
+        agents.put(Intent.ORDER, context -> {
+            traceIds.add(String.valueOf(MDC.get("traceId")));
+            var authentication = SecurityContextHolder.getContext().getAuthentication();
+            principals.add(authentication == null ? "<none>" : authentication.getName());
+            return AgentResponse.builder().agent(AgentType.ORDER).content("订单信息").build();
+        });
+        agents.put(Intent.KNOWLEDGE, context -> {
+            traceIds.add(String.valueOf(MDC.get("traceId")));
+            var authentication = SecurityContextHolder.getContext().getAuthentication();
+            principals.add(authentication == null ? "<none>" : authentication.getName());
+            return AgentResponse.builder().agent(AgentType.KNOWLEDGE).content("政策说明").build();
+        });
+        AgentContext context = AgentContext.builder().userMessage("订单和政策").build();
+
+        MDC.put("traceId", "trace-p12");
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken("customer", "n/a", List.of()));
+        try {
+            DispatchOutcome outcome = dispatcher.dispatch(
+                    Intent.ORDER, List.of(Intent.KNOWLEDGE), context, agents);
+
+            assertThat(outcome.parallel()).isTrue();
+            assertThat(traceIds).containsExactly("trace-p12");
+            assertThat(principals).containsExactly("customer");
+            assertThat(MDC.get("traceId")).isEqualTo("trace-p12");
+            assertThat(SecurityContextHolder.getContext().getAuthentication().getName()).isEqualTo("customer");
+        } finally {
+            MDC.clear();
+            SecurityContextHolder.clearContext();
+        }
+    }
+
+    @Test
+    void workerContextPreservesHistoryUserMessageAndSlots() {
+        AgentProperties properties = new AgentProperties();
+        ParallelAgentDispatcher dispatcher = new ParallelAgentDispatcher(properties);
+
+        Map<Intent, SupportAgent> agents = new EnumMap<>(Intent.class);
+        agents.put(Intent.ORDER, context -> AgentResponse.builder()
+                .agent(AgentType.ORDER)
+                .content("订单信息 | " + context.getUserMessage() + " | " + context.getLastOrderNo()
+                        + " | " + context.getHistory().size())
+                .build());
+        agents.put(Intent.KNOWLEDGE, context -> AgentResponse.builder()
+                .agent(AgentType.KNOWLEDGE)
+                .content("政策说明 | " + context.getUserMessage() + " | " + context.getLastOrderNo()
+                        + " | " + context.getHistory().size())
+                .citations(List.of(new Citation("faq.md", "FAQ", "snippet", 0.9)))
+                .build());
+        AgentContext context = AgentContext.builder()
+                .userMessage("订单和政策")
+                .lastOrderNo("ORD-2026001")
+                .history(List.of(dev.langchain4j.data.message.UserMessage.from("订单和政策")))
+                .build();
+
+        DispatchOutcome outcome = dispatcher.dispatch(
+                Intent.ORDER, List.of(Intent.KNOWLEDGE), context, agents);
+
+        assertThat(outcome.response().content())
+                .contains("订单信息 | 订单和政策 | ORD-2026001 | 1")
+                .contains("政策说明 | 订单和政策 | ORD-2026001 | 1");
     }
 
     private static void await(CyclicBarrier barrier) {

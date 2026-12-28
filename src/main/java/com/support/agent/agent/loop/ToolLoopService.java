@@ -3,6 +3,7 @@ package com.support.agent.agent.loop;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.support.agent.agent.AgentContext;
 import com.support.agent.agent.loop.ToolInvocationCollector.ToolInvocation;
+import com.support.agent.common.async.AsyncContextPropagation;
 import com.support.agent.common.exception.TicketTransitionException;
 import com.support.agent.config.AgentProperties;
 import com.support.agent.service.LlmUsageService;
@@ -146,7 +147,9 @@ public class ToolLoopService {
         try {
             List<Future<ToolExecutionOutcome>> futures = new ArrayList<>(requests.size());
             for (ToolExecutionRequest request : requests) {
-                futures.add(pool.submit(() -> executeTimed(executors, request)));
+                futures.add(pool.submit(AsyncContextPropagation.wrap(() -> {
+                    return executeTimed(executors, request);
+                })));
             }
             List<ToolExecutionOutcome> outcomes = new ArrayList<>(requests.size());
             for (Future<ToolExecutionOutcome> future : futures) {
