@@ -206,7 +206,10 @@ public class KnowledgeService {
         int limit = topK == null ? properties.getTopK() : Math.max(1, topK);
         List<KnowledgeChunk> active = activeChunks(snapshot.chunks(), reference);
         List<Candidate> keyword = keywordCandidates(query, active);
-        List<Candidate> vector = includeVector ? vectorCandidates(query, limit) : List.of();
+        Set<String> activeKeys = active.stream()
+                .map(chunk -> chunkKey(chunk.source(), chunk.headingPath(), chunk.chunkIndex()))
+                .collect(Collectors.toCollection(LinkedHashSet::new));
+        List<Candidate> vector = includeVector ? vectorCandidates(query, limit, activeKeys) : List.of();
         List<Candidate> ranked;
         if (vector.isEmpty()) {
             ranked = keyword;
@@ -347,6 +350,10 @@ public class KnowledgeService {
                     .put("chunkIndex", chunk.chunkIndex())
                     .put("docKey", chunk.source())
                     .put("docVersion", chunk.docVersion())
+                    .put("policyKey", chunk.policyKey())
+                    .put("effectiveFrom", chunk.effectiveFrom() == null ? "" : chunk.effectiveFrom().toString())
+                    .put("effectiveTo", chunk.effectiveTo() == null ? "" : chunk.effectiveTo().toString())
+                    .put("priority", Integer.toString(chunk.priority()))
                     .put(INDEX_BATCH_KEY, batchId);
             segments.add(TextSegment.from(chunk.text(), metadata));
         }
@@ -478,7 +485,7 @@ public class KnowledgeService {
         return score;
     }
 
-    private List<Candidate> vectorCandidates(String query, int limit) {
+    private List<Candidate> vectorCandidates(String query, int limit, Set<String> activeKeys) {
         EmbeddingModel embeddingModel = embeddingModelProvider.getIfAvailable();
         EmbeddingStore<TextSegment> embeddingStore = embeddingStoreProvider.getIfAvailable();
         if (embeddingModel == null || embeddingStore == null) {
@@ -490,7 +497,7 @@ public class KnowledgeService {
         tags.put("knowledge.vector.filtered_batch", Boolean.toString(StringUtils.hasText(activeBatch)));
         try {
             return traceSpans.observe("knowledge.vector_search", tags,
-                    () -> searchVectorStore(query, limit, embeddingModel, embeddingStore));
+                    () -> searchVectorStore(query, limit, embeddingModel, embeddingStore, activeKeys));
         } catch (Exception ex) {
             log.warn("Vector search failed, falling back to BM25 keyword search: {}", ex.getMessage());
             return List.of();
@@ -498,7 +505,7 @@ public class KnowledgeService {
     }
 
     private List<Candidate> searchVectorStore(String query, int limit, EmbeddingModel embeddingModel,
-                                              EmbeddingStore<TextSegment> embeddingStore) {
+                                              EmbeddingStore<TextSegment> embeddingStore, Set<String> activeKeys) {
         try {
             Embedding queryEmbedding = embeddingModel.embed(query).content();
             var requestBuilder = EmbeddingSearchRequest.builder()
@@ -531,6 +538,9 @@ public class KnowledgeService {
                         chunkIndex);
                 String key = chunkKey(citation.source(),
                         StringUtils.hasText(headingPath) ? headingPath : snippet, chunkIndex);
+                if (!activeKeys.contains(key)) {
+                    continue;
+                }
                 candidates.add(new Candidate(key, citation, match.score()));
             }
             candidates.sort(Comparator.comparingDouble(Candidate::score).reversed()

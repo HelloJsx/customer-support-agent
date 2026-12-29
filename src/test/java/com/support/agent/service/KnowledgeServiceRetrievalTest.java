@@ -28,7 +28,10 @@ import dev.langchain4j.store.embedding.EmbeddingSearchRequest;
 import dev.langchain4j.store.embedding.EmbeddingSearchResult;
 import dev.langchain4j.store.embedding.EmbeddingStore;
 import dev.langchain4j.store.embedding.filter.Filter;
+import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
@@ -350,6 +353,94 @@ class KnowledgeServiceRetrievalTest {
         assertThat(service.documentMetadata("meta.md")).contains(
                 new KnowledgeService.DocumentMetadata("qxfamily", 2, from, null, 5));
         assertThat(service.documentMetadata("missing.md")).isEmpty();
+    }
+
+    @Test
+    void reindexStoresVersionMetadataOnEveryChunk() throws Exception {
+        RagProperties properties = new RagProperties();
+        EmbeddingModel embeddingModel = mock(EmbeddingModel.class);
+        when(embeddingModel.embedAll(anyList())).thenAnswer(invocation -> {
+            List<TextSegment> segments = invocation.getArgument(0);
+            return Response.from(segments.stream().map(segment -> Embedding.from(new float[]{0.1f})).toList());
+        });
+        EmbeddingStore<TextSegment> embeddingStore = mock(EmbeddingStore.class);
+        KnowledgeService service = newService(properties, embeddingModel, embeddingStore);
+
+        service.reindex();
+
+        ArgumentCaptor<List<TextSegment>> captor = ArgumentCaptor.forClass(List.class);
+        verify(embeddingStore).addAll(anyList(), captor.capture());
+        assertThat(captor.getValue()).anySatisfy(segment -> {
+            Metadata metadata = segment.metadata();
+            assertThat(metadata.getString("policyKey")).isEqualTo("refund-policy.md");
+            assertThat(metadata.getString("effectiveFrom")).isEmpty();
+            assertThat(metadata.getString("effectiveTo")).isEmpty();
+            assertThat(metadata.getString("priority")).isEqualTo("0");
+        });
+    }
+
+    @Test
+    void vectorMatchesFromInactiveVersionAreFilteredOut() throws Exception {
+        RagProperties properties = new RagProperties();
+        properties.setVectorStore("pgvector");
+        EmbeddingModel embeddingModel = mock(EmbeddingModel.class);
+        when(embeddingModel.embed(anyString())).thenReturn(Response.from(Embedding.from(new float[]{0.1f})));
+        EmbeddingStore<TextSegment> embeddingStore = mock(EmbeddingStore.class);
+        TextSegment oldSegment = TextSegment.from("价格保护期限为 7 天。", new Metadata()
+                .put("source", "pp-old.md").put("title", "旧版").put("headingPath", "旧版 > 条款")
+                .put("chunkIndex", 0));
+        TextSegment newSegment = TextSegment.from("价格保护期限为 15 天。", new Metadata()
+                .put("source", "pp-new.md").put("title", "新版").put("headingPath", "新版 > 条款")
+                .put("chunkIndex", 0));
+        when(embeddingStore.search(any(EmbeddingSearchRequest.class))).thenReturn(new EmbeddingSearchResult<>(List.of(
+                new EmbeddingMatch<>(0.95, "id-old", Embedding.from(new float[]{0.1f}), oldSegment),
+                new EmbeddingMatch<>(0.85, "id-new", Embedding.from(new float[]{0.1f}), newSegment))));
+        KnowledgeService service = newService(properties, embeddingModel, embeddingStore,
+                Clock.fixed(Instant.parse("2026-12-29T00:00:00Z"), ZoneOffset.UTC));
+        service.refreshDocuments(List.of(
+                new KnowledgeService.KnowledgeSource("pp-old.md", "旧版",
+                        "# 旧版\n\n## 条款\n\n价格保护期限为 7 天。", 1, "price-protection", 1,
+                        LocalDate.of(2025, 1, 1), LocalDate.of(2026, 1, 1), 0),
+                new KnowledgeService.KnowledgeSource("pp-new.md", "新版",
+                        "# 新版\n\n## 条款\n\n价格保护期限为 15 天。", 1, "price-protection", 2,
+                        LocalDate.of(2026, 1, 1), null, 0)));
+
+        List<Citation> citations = service.search("价格保护期限", 4);
+
+        assertThat(citations).extracting(Citation::source).contains("pp-new.md").doesNotContain("pp-old.md");
+    }
+
+    @Test
+    void vectorMatchesWithoutChunkMetadataAreFilteredOut() throws Exception {
+        RagProperties properties = new RagProperties();
+        properties.setVectorStore("pgvector");
+        EmbeddingModel embeddingModel = mock(EmbeddingModel.class);
+        when(embeddingModel.embed(anyString())).thenReturn(Response.from(Embedding.from(new float[]{0.1f})));
+        EmbeddingStore<TextSegment> embeddingStore = mock(EmbeddingStore.class);
+        TextSegment stale = TextSegment.from("退款到账时间很长。", new Metadata()
+                .put("source", "refund-policy.md").put("title", "退款与退货政策"));
+        when(embeddingStore.search(any(EmbeddingSearchRequest.class)))
+                .thenReturn(new EmbeddingSearchResult<>(List.of(
+                        new EmbeddingMatch<>(0.99, "id-stale", Embedding.from(new float[]{0.1f}), stale))));
+        KnowledgeService service = newService(properties, embeddingModel, embeddingStore);
+
+        List<Citation> citations = service.search("退款多久到账", 4);
+
+        assertThat(citations).isNotEmpty().allSatisfy(citation ->
+                assertThat(citation.snippet()).doesNotContain("退款到账时间很长"));
+    }
+
+    private KnowledgeService newService(RagProperties properties, EmbeddingModel embeddingModel,
+                                        EmbeddingStore<TextSegment> embeddingStore, Clock clock) throws Exception {
+        ObjectProvider<EmbeddingModel> modelProvider = mock(ObjectProvider.class);
+        when(modelProvider.getIfAvailable()).thenReturn(embeddingModel);
+        ObjectProvider<EmbeddingStore<TextSegment>> storeProvider = mock(ObjectProvider.class);
+        when(storeProvider.getIfAvailable()).thenReturn(embeddingStore);
+        KnowledgeService service = new KnowledgeService(properties, modelProvider, storeProvider,
+                mock(KnowledgeIndexStateRepository.class),
+                com.support.agent.common.observability.TraceSpans.noop(), clock);
+        service.loadDocuments();
+        return service;
     }
 
     private KnowledgeService newService(RagProperties properties, EmbeddingModel embeddingModel,
