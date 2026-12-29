@@ -2,9 +2,12 @@ package com.support.agent.config;
 
 import com.support.agent.model.entity.Customer;
 import com.support.agent.model.entity.CustomerOrder;
+import com.support.agent.model.entity.StaffAccount;
 import com.support.agent.model.enums.OrderStatus;
 import com.support.agent.repository.CustomerOrderRepository;
 import com.support.agent.repository.CustomerRepository;
+import com.support.agent.repository.StaffAccountRepository;
+import com.support.agent.security.SecurityProperties;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
@@ -13,8 +16,10 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
 
 /**
  * Seeds a small demo dataset so the API and evaluation suite work out of the box.
@@ -27,16 +32,16 @@ public class DataSeeder implements ApplicationRunner {
 
     private final CustomerRepository customerRepository;
     private final CustomerOrderRepository orderRepository;
+    private final StaffAccountRepository staffAccountRepository;
+    private final SecurityProperties securityProperties;
+    private final PasswordEncoder passwordEncoder;
 
     @Override
     @Transactional
     public void run(ApplicationArguments args) {
-        if (!customerRepository.existsByCustomerNo("CUST-001")) {
-            customerRepository.save(customer("CUST-001", "张晓明", "zhang@example.com", "13800000001"));
-        }
-        if (!customerRepository.existsByCustomerNo("CUST-002")) {
-            customerRepository.save(customer("CUST-002", "李思远", "li@example.com", "13800000002"));
-        }
+        ensureCustomer("CUST-001", "张晓明", "zhang@example.com", "13800000001");
+        ensureCustomer("CUST-002", "李思远", "li@example.com", "13800000002");
+        seedStaffAccounts();
 
         if (orderRepository.count() == 0) {
             Instant now = Instant.now();
@@ -59,6 +64,40 @@ public class DataSeeder implements ApplicationRunner {
                     order("ORD-2026010", "CUST-002", OrderStatus.DELIVERED, "1099.00",
                             "Nimbus 智能手表 Pro x1", "JD5566778899", "京东物流",
                             now.minus(Duration.ofDays(6)), now.minus(Duration.ofDays(1)))));
+        }
+    }
+
+    private void ensureCustomer(String customerNo, String name, String email, String phone) {
+        Customer customer = customerRepository.findByCustomerNo(customerNo).orElse(null);
+        if (customer == null) {
+            customer = customer(customerNo, name, email, phone);
+        }
+        if (!StringUtils.hasText(customer.getPasswordHash())
+                && StringUtils.hasText(securityProperties.getDemoCustomerPassword())) {
+            customer.setPasswordHash(passwordEncoder.encode(securityProperties.getDemoCustomerPassword()));
+        }
+        customerRepository.save(customer);
+    }
+
+    private void seedStaffAccounts() {
+        String demoPassword = securityProperties.getDemoStaffPassword();
+        if (!StringUtils.hasText(demoPassword)) {
+            return;
+        }
+        ensureStaff("staff-agent", "客服专员", "AGENT", demoPassword);
+        ensureStaff("staff-admin", "平台管理员", "ADMIN", demoPassword);
+    }
+
+    private void ensureStaff(String username, String displayName, String role, String demoPassword) {
+        StaffAccount account = staffAccountRepository.findByUsername(username).orElse(null);
+        if (account == null) {
+            account = new StaffAccount();
+            account.setUsername(username);
+            account.setDisplayName(displayName);
+            account.setRole(role);
+            account.setEnabled(true);
+            account.setPasswordHash(passwordEncoder.encode(demoPassword));
+            staffAccountRepository.save(account);
         }
     }
 

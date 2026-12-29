@@ -21,11 +21,16 @@ app:
     vector-store: ${RAG_VECTOR_STORE:pgvector}
     dimension: ${RAG_DIMENSION:1536}
   security:
+    customer-auth:
+      mode: ${CUSTOMER_AUTH_MODE:local}
+    staff-auth:
+      mode: ${STAFF_AUTH_MODE:local}
+    token:
+      customer-secret: ${CUSTOMER_TOKEN_SECRET:}
+      staff-secret: ${STAFF_TOKEN_SECRET:}
+    demo-customer-password: ${CUSTOMER_DEMO_PASSWORD:}
+    demo-staff-password: ${STAFF_DEMO_PASSWORD:}
     api-clients:
-      - name: customer-api
-        key: ${CUSTOMER_API_KEY:}
-        roles: [CUSTOMER]
-        customer-no: ${CUSTOMER_NO:CUST-001}
       - name: support-agent
         key: ${AGENT_API_KEY:}
         roles: [AGENT]

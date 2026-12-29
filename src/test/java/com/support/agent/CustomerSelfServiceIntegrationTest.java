@@ -42,8 +42,8 @@ class CustomerSelfServiceIntegrationTest {
     @Test
     void customerCanQueryOwnTicketsAndApprovalsButNotOtherCustomers() throws Exception {
         String orderOne = createDeliveredOrder("CUST-001");
-        JsonNode chatOne = chat("X-API-Key", "demo-customer-key", "CUST-001",
-                "我要退款，订单 " + orderOne);
+        JsonNode chatOne = chat("Authorization", AuthTestSupport.customerAuthorization(mockMvc, "CUST-001"),
+                "CUST-001", "我要退款，订单 " + orderOne);
         String ticketNoOne = chatOne.get("ticketNo").asText();
         String approvalNoOne = chatOne.get("approvalNo").asText();
         assertThat(approvalNoOne).isNotBlank();
@@ -56,14 +56,14 @@ class CustomerSelfServiceIntegrationTest {
         assertThat(approvalNoTwo).isNotBlank();
 
         mockMvc.perform(get("/api/v1/tickets/my")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .param("size", "100"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.items[*].ticketNo", hasItem(ticketNoOne)))
                 .andExpect(jsonPath("$.data.items[*].ticketNo", not(hasItem(ticketNoTwo))));
 
         mockMvc.perform(get("/api/v1/tickets")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .param("customerNo", "CUST-002")
                         .param("size", "100"))
                 .andExpect(status().isOk())
@@ -71,67 +71,67 @@ class CustomerSelfServiceIntegrationTest {
                 .andExpect(jsonPath("$.data.items[*].ticketNo", not(hasItem(ticketNoTwo))));
 
         mockMvc.perform(get("/api/v1/tickets/my/" + ticketNoOne)
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.ticket.ticketNo").value(ticketNoOne))
                 .andExpect(jsonPath("$.data.approvals[?(@.approvalNo == '" + approvalNoOne + "')]").isNotEmpty());
 
         mockMvc.perform(get("/api/v1/tickets/" + ticketNoOne)
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.ticket.ticketNo").value(ticketNoOne));
 
         mockMvc.perform(get("/api/v1/tickets/my/" + ticketNoTwo)
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value(40300));
 
         mockMvc.perform(get("/api/v1/tickets/" + ticketNoTwo)
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value(40300));
 
         mockMvc.perform(get("/api/v1/approvals/my")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .param("size", "100"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.items[*].approvalNo", hasItem(approvalNoOne)))
                 .andExpect(jsonPath("$.data.items[*].approvalNo", not(hasItem(approvalNoTwo))));
 
         mockMvc.perform(get("/api/v1/approvals")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .param("size", "100"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.items[*].approvalNo", hasItem(approvalNoOne)))
                 .andExpect(jsonPath("$.data.items[*].approvalNo", not(hasItem(approvalNoTwo))));
 
         mockMvc.perform(get("/api/v1/approvals/my/" + approvalNoOne)
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.approvalNo").value(approvalNoOne))
                 .andExpect(jsonPath("$.data.status").value("PENDING"));
 
         mockMvc.perform(get("/api/v1/approvals/" + approvalNoOne)
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.approvalNo").value(approvalNoOne));
 
         mockMvc.perform(get("/api/v1/approvals/my/" + approvalNoTwo)
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value(40300));
 
         mockMvc.perform(get("/api/v1/approvals/" + approvalNoTwo)
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value(40300));
 
         mockMvc.perform(get("/api/v1/tickets/stats")
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(status().isForbidden());
 
         mockMvc.perform(get("/api/v1/tickets/my")
-                        .header("X-API-Key", "demo-agent-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc))))
                 .andExpect(status().isForbidden());
 
         mockMvc.perform(get("/api/v1/tickets/my"))

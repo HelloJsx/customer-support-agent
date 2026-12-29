@@ -48,15 +48,24 @@
   pre { background:#f9fafb; border:1px solid var(--border); border-radius:6px; padding:8px; overflow:auto; font-size:12px; }
   .empty { color:var(--muted); text-align:center; padding:40px 0; }
   .error { color:var(--danger); margin:8px 0; }
+  .login-bar { display:flex; gap:8px; align-items:center; }
   @media (max-width: 900px) { main { grid-template-columns: 1fr; height:auto; } }
 </style>
 </head>
 <body>
 <header>
   <h1>Nimbus 客服工作台</h1>
-  <input id="apiKey" type="password" placeholder="客服/管理员 API Key">
-  <button class="primary" onclick="saveKey()">连接</button>
-  <button onclick="loadStats(); loadTickets();">刷新</button>
+  <div id="loginBar" class="login-bar">
+    <input id="staffUsername" type="text" placeholder="员工账号" autocomplete="username">
+    <input id="staffPassword" type="password" placeholder="密码" autocomplete="current-password"
+           onkeydown="if(event.key==='Enter')staffLogin()">
+    <button class="primary" onclick="staffLogin()">登录</button>
+  </div>
+  <div id="userBar" style="display:none;align-items:center;gap:8px">
+    <span id="userInfo" class="muted" style="color:#9ca3af"></span>
+    <button onclick="loadStats(); loadTickets();">刷新</button>
+    <button onclick="staffLogout()">退出</button>
+  </div>
   <span id="keyState" class="muted" style="color:#9ca3af"></span>
 </header>
 <main>
@@ -75,43 +84,131 @@
       <input id="customerFilter" type="text" placeholder="客户编号" style="width:120px" onkeydown="if(event.key==='Enter')loadTickets()">
       <button onclick="loadTickets()">查询</button>
     </div>
-    <div id="ticketList"><div class="empty">输入 API Key 后加载工单</div></div>
+    <div id="ticketList"><div class="empty">请先登录员工账号</div></div>
   </section>
   <section class="card" id="detail">
     <div class="empty">选择左侧工单查看详情</div>
   </section>
 </main>
 <script>
-const state = { tickets: [], selected: null, detail: null, key: sessionStorage.getItem('nimbus_api_key') || '' };
+const state = { tickets: [], selected: null, detail: null, token: sessionStorage.getItem('nimbus_staff_token') || '', user: null };
 
-function apiKey() { return sessionStorage.getItem('nimbus_api_key') || ''; }
 function escapeHtml(value) {
   return String(value == null ? '' : value)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
+function hasRole(role) {
+  return !!(state.user && Array.isArray(state.user.roles) && state.user.roles.includes(role));
+}
+
+function apiHeaders(extra) {
+  return Object.assign(state.token ? { 'Authorization': 'Bearer ' + state.token } : {}, extra || {});
+}
+
 async function api(path, options = {}) {
-  const headers = Object.assign({ 'X-API-Key': apiKey() }, options.headers || {});
+  const headers = apiHeaders(options.headers || {});
   if (options.body) headers['Content-Type'] = 'application/json';
   const response = await fetch(path, Object.assign({}, options, { headers }));
   const body = await response.json().catch(() => null);
+  if (response.status === 401) {
+    clearAuth();
+    throw new Error('登录已过期，请重新登录');
+  }
   if (!response.ok || (body && body.code !== 0)) {
     throw new Error((body && body.message) || ('HTTP ' + response.status));
   }
   return body ? body.data : null;
 }
 
-function saveKey() {
-  const key = document.getElementById('apiKey').value.trim();
-  if (!key) return;
-  sessionStorage.setItem('nimbus_api_key', key);
-  document.getElementById('keyState').textContent = '已连接';
-  loadStats(); loadTickets();
+function saveSession(loginData) {
+  state.token = loginData.accessToken;
+  state.user = {
+    username: loginData.username,
+    displayName: loginData.displayName || loginData.username,
+    roles: loginData.roles || []
+  };
+  sessionStorage.setItem('nimbus_staff_token', state.token);
+  sessionStorage.setItem('nimbus_staff_user', JSON.stringify(state.user));
+  renderAuthState();
+}
+
+function clearAuth() {
+  state.token = '';
+  state.user = null;
+  state.tickets = [];
+  state.selected = null;
+  state.detail = null;
+  sessionStorage.removeItem('nimbus_staff_token');
+  sessionStorage.removeItem('nimbus_staff_user');
+  renderAuthState();
+}
+
+function renderAuthState() {
+  const loggedIn = !!state.token;
+  document.getElementById('loginBar').style.display = loggedIn ? 'none' : 'flex';
+  document.getElementById('userBar').style.display = loggedIn ? 'flex' : 'none';
+  if (loggedIn && state.user) {
+    document.getElementById('userInfo').textContent =
+      (state.user.displayName || state.user.username) + '（' + (state.user.roles || []).join('/') + '）';
+  } else {
+    document.getElementById('userInfo').textContent = '';
+    document.getElementById('stats').innerHTML = '';
+    document.getElementById('ticketList').innerHTML = '<div class="empty">请先登录员工账号</div>';
+    document.getElementById('detail').innerHTML = '<div class="empty">选择左侧工单查看详情</div>';
+  }
+}
+
+async function staffLogin() {
+  const username = document.getElementById('staffUsername').value.trim();
+  const password = document.getElementById('staffPassword').value;
+  if (!username || !password) return;
+  document.getElementById('keyState').textContent = '登录中...';
+  try {
+    const response = await fetch('/api/v1/auth/staff/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password })
+    });
+    const body = await response.json().catch(() => null);
+    if (!response.ok || !body || body.code !== 0) {
+      throw new Error((body && body.message) || ('HTTP ' + response.status));
+    }
+    document.getElementById('staffPassword').value = '';
+    document.getElementById('keyState').textContent = '';
+    saveSession(body.data);
+    loadStats();
+    loadTickets();
+  } catch (e) {
+    document.getElementById('keyState').textContent = e.message;
+  }
+}
+
+function staffLogout() {
+  document.getElementById('keyState').textContent = '';
+  clearAuth();
+}
+
+async function restoreSession() {
+  renderAuthState();
+  if (!state.token) return;
+  try {
+    const stored = sessionStorage.getItem('nimbus_staff_user');
+    if (stored) state.user = JSON.parse(stored);
+    const me = await api('/api/v1/auth/staff/me');
+    state.user = { username: me.username, displayName: me.displayName || me.username, roles: me.roles || [] };
+    sessionStorage.setItem('nimbus_staff_user', JSON.stringify(state.user));
+    renderAuthState();
+    loadStats();
+    loadTickets();
+  } catch (e) {
+    clearAuth();
+  }
 }
 
 async function loadStats() {
-  if (!apiKey()) return;
+  if (!state.token) return;
   try {
     const data = await api('/api/v1/tickets/stats');
     const labels = { PENDING:'待处理', IN_PROGRESS:'处理中', WAITING_APPROVAL:'待审批', ESCALATED:'已升级', RESOLVED:'已解决', CLOSED:'已关闭', TOTAL:'总计' };
@@ -123,7 +220,7 @@ async function loadStats() {
 }
 
 async function loadTickets() {
-  if (!apiKey()) return;
+  if (!state.token) return;
   const status = document.getElementById('statusFilter').value;
   const customerNo = document.getElementById('customerFilter').value.trim();
   const params = new URLSearchParams({ page: '0', size: '50' });
@@ -179,7 +276,7 @@ function renderDetail() {
     <div class="ticket">
       <div class="row"><b>${escapeHtml(a.approvalNo)}</b><span class="badge">${escapeHtml(a.status)}</span></div>
       <div class="muted">${escapeHtml(a.actionType)} · ${escapeHtml(a.summary)}</div>
-      ${a.status === 'PENDING' ? `<div class="actions" style="margin-top:8px">
+      ${a.status === 'PENDING' && hasRole('ADMIN') ? `<div class="actions" style="margin-top:8px">
         <button class="primary" onclick="decideApproval('${escapeHtml(a.approvalNo)}', true)">通过</button>
         <button class="danger" onclick="decideApproval('${escapeHtml(a.approvalNo)}', false)">驳回</button>
       </div>` : ''}
@@ -199,7 +296,7 @@ function renderDetail() {
             `<option value="${s}" ${s === t.status ? 'selected' : ''}>${s}</option>`).join('')}
         </select>
         <button onclick="updateStatus('${escapeHtml(t.ticketNo)}')">更新状态</button>
-        <button onclick="convertToEval('${escapeHtml(t.ticketNo)}')">转为评测用例</button>
+        ${hasRole('ADMIN') ? `<button onclick="convertToEval('${escapeHtml(t.ticketNo)}')">转为评测用例</button>` : ''}
       </div>
     </div>
     <div class="muted" style="margin-top:6px">主题：${escapeHtml(t.subject)} · 处理人：${escapeHtml(t.assignee || '-')} ${t.humanHandled ? '（人工接管）' : ''}</div>
@@ -257,8 +354,9 @@ async function convertToEval(ticketNo) {
   } catch (e) { alert(e.message); }
 }
 async function decideApproval(approvalNo, approved) {
+  if (!state.user) return;
   const comment = prompt(approved ? '通过意见（可选）' : '驳回原因（可选）') || undefined;
-  const decidedBy = prompt('审批人', 'admin') || 'admin';
+  const decidedBy = state.user.username;
   try {
     await api('/api/v1/approvals/' + encodeURIComponent(approvalNo) + '/decision', {
       method: 'POST', body: JSON.stringify({ approved, decidedBy, comment })
@@ -271,11 +369,7 @@ async function reload(ticketNo) {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
-  if (apiKey()) {
-    document.getElementById('apiKey').value = apiKey();
-    document.getElementById('keyState').textContent = '已连接';
-    loadStats(); loadTickets();
-  }
+  restoreSession();
 });
 </script>
 </body>

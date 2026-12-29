@@ -44,9 +44,9 @@ class SecurityIntegrationTest {
     }
 
     @Test
-    void customerApiKeyCanChatButCannotAccessOtherCustomerData() throws Exception {
+    void customerTokenCanChatButCannotAccessOtherCustomerData() throws Exception {
         mockMvc.perform(post("/api/v1/chat")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"customerNo":"CUST-001","message":"我的订单 ORD-2026001 到哪了？"}
@@ -55,34 +55,54 @@ class SecurityIntegrationTest {
                 .andExpect(jsonPath("$.code").value(0));
 
         mockMvc.perform(get("/api/v1/customers/CUST-001/orders")
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(0));
 
         mockMvc.perform(get("/api/v1/customers/CUST-002/orders")
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value(40300));
 
-        mockMvc.perform(post("/api/v1/chat")
-                        .header("Authorization", "Bearer demo-customer-key")
+        // Spoofed body customerNo is ignored: the server always resolves identity from the token.
+        String spoofed = mockMvc.perform(post("/api/v1/chat")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"customerNo":"CUST-002","message":"查一下订单"}
                                 """))
-                .andExpect(status().isForbidden())
-                .andExpect(jsonPath("$.code").value(40300));
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(0))
+                .andReturn().getResponse().getContentAsString();
+        String spoofedTicketNo = com.jayway.jsonpath.JsonPath.read(spoofed, "$.data.ticketNo");
+        mockMvc.perform(get("/api/v1/tickets/" + spoofedTicketNo)
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.ticket.customerNo").value("CUST-001"));
 
         mockMvc.perform(get("/api/v1/tickets")
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(0))
                 .andExpect(jsonPath("$.data.items").isArray());
 
         mockMvc.perform(get("/api/v1/tickets/stats")
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value(40300));
+
+        mockMvc.perform(get("/api/v1/customers/CUST-001/orders")
+                        .header("X-API-Key", "demo-customer-key"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value(40100));
+        mockMvc.perform(post("/api/v1/chat")
+                        .header("Authorization", "Bearer demo-customer-key")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"customerNo":"CUST-001","message":"查一下订单"}
+                                """))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value(40100));
     }
 
     @Test
@@ -113,12 +133,12 @@ class SecurityIntegrationTest {
                 .andExpect(jsonPath("$.code").value(40100));
 
         mockMvc.perform(get("/api/v1/usage/summary")
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value(40300));
 
         mockMvc.perform(get("/api/v1/usage/summary")
-                        .header("X-API-Key", "demo-agent-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(0))
                 .andExpect(jsonPath("$.data.byAgent").isArray());
@@ -131,14 +151,14 @@ class SecurityIntegrationTest {
                 """;
 
         mockMvc.perform(post("/api/v1/approvals/APPROVAL-NONE/decision")
-                        .header("X-API-Key", "demo-admin-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.adminToken(mockMvc)))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(body))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.code").value(40400));
 
         mockMvc.perform(post("/api/v1/approvals/APPROVAL-NONE/decision")
-                        .header("X-API-Key", "demo-agent-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc)))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(body))
                 .andExpect(status().isForbidden())

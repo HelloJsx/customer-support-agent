@@ -69,7 +69,7 @@ class KnowledgeAdminIntegrationTest {
         assertThat(documentRepository.count()).isGreaterThanOrEqualTo(4);
 
         mockMvc.perform(post("/api/v1/knowledge/search")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"query\":\"退款多久到账？\",\"topK\":3}"))
                 .andExpect(status().isOk())
@@ -89,14 +89,14 @@ class KnowledgeAdminIntegrationTest {
                 .andExpect(jsonPath("$.data.docKey").value(docKey));
 
         mockMvc.perform(post("/api/v1/knowledge/documents")
-                        .header("X-API-Key", "demo-admin-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.adminToken(mockMvc)))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(payload))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value(40000));
 
         mockMvc.perform(post("/api/v1/knowledge/search")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"query\":\"麒麟量子协议编号\",\"topK\":3}"))
                 .andExpect(status().isOk())
@@ -104,7 +104,7 @@ class KnowledgeAdminIntegrationTest {
 
         String updated = "# 测试政策\n\n## 麒麟协议\n\n升级版麒麟量子协议编号调整为 QX-9900，仅限测试文档使用。";
         mockMvc.perform(put("/api/v1/knowledge/documents/" + docKey)
-                        .header("X-API-Key", "demo-admin-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.adminToken(mockMvc)))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of(
                                 "title", "测试政策 V2", "contentMd", updated))))
@@ -113,13 +113,13 @@ class KnowledgeAdminIntegrationTest {
                 .andExpect(jsonPath("$.data.version").value(org.hamcrest.Matchers.greaterThan(0)));
 
         mockMvc.perform(post("/api/v1/knowledge/documents/" + docKey + "/publish")
-                        .header("X-API-Key", "demo-admin-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.adminToken(mockMvc))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.status").value("PUBLISHED"))
                 .andExpect(jsonPath("$.data.publishedAt").isNotEmpty());
 
         mockMvc.perform(post("/api/v1/knowledge/search")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"query\":\"升级版麒麟量子协议编号\",\"topK\":3}"))
                 .andExpect(status().isOk())
@@ -128,7 +128,7 @@ class KnowledgeAdminIntegrationTest {
                 .andExpect(jsonPath("$.data[0].snippet").value(containsString("QX-9900")));
 
         mockMvc.perform(put("/api/v1/knowledge/documents/" + docKey)
-                        .header("X-API-Key", "demo-admin-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.adminToken(mockMvc)))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of(
                                 "title", "测试政策 V3", "contentMd", initial))))
@@ -136,12 +136,12 @@ class KnowledgeAdminIntegrationTest {
                 .andExpect(jsonPath("$.code").value(40900));
 
         mockMvc.perform(post("/api/v1/knowledge/documents/" + docKey + "/archive")
-                        .header("X-API-Key", "demo-admin-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.adminToken(mockMvc))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.status").value("ARCHIVED"));
 
         mockMvc.perform(post("/api/v1/knowledge/search")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"query\":\"升级版麒麟量子协议编号\",\"topK\":3}"))
                 .andExpect(status().isOk())
@@ -156,7 +156,7 @@ class KnowledgeAdminIntegrationTest {
         createDocument(docKey, "预览政策", content).andExpect(status().isOk());
 
         mockMvc.perform(post("/api/v1/knowledge/documents/" + docKey + "/preview")
-                        .header("X-API-Key", "demo-agent-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc)))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"query\":\"饕餮量子校验编号\",\"topK\":3}"))
                 .andExpect(status().isOk())
@@ -164,7 +164,7 @@ class KnowledgeAdminIntegrationTest {
                 .andExpect(jsonPath("$.data[0].snippet").value(containsString("饕餮量子校验")));
 
         mockMvc.perform(post("/api/v1/knowledge/search")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"query\":\"饕餮量子校验编号\",\"topK\":3}"))
                 .andExpect(status().isOk())
@@ -176,10 +176,10 @@ class KnowledgeAdminIntegrationTest {
         mockMvc.perform(get("/api/v1/knowledge/documents"))
                 .andExpect(status().isUnauthorized());
         mockMvc.perform(get("/api/v1/knowledge/documents")
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(status().isForbidden());
         mockMvc.perform(get("/api/v1/knowledge/documents")
-                        .header("X-API-Key", "demo-agent-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data").isArray());
 
@@ -189,7 +189,7 @@ class KnowledgeAdminIntegrationTest {
                 "docKey", docKey, "title", "权限测试", "contentMd", content));
 
         mockMvc.perform(post("/api/v1/knowledge/documents")
-                        .header("X-API-Key", "demo-agent-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc)))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(payload))
                 .andExpect(status().isForbidden());
@@ -199,7 +199,7 @@ class KnowledgeAdminIntegrationTest {
                         .content(payload))
                 .andExpect(status().isForbidden());
         mockMvc.perform(post("/api/v1/knowledge/documents")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(payload))
                 .andExpect(status().isForbidden());
@@ -207,22 +207,22 @@ class KnowledgeAdminIntegrationTest {
         createDocument(docKey, "权限测试", content).andExpect(status().isOk());
 
         mockMvc.perform(put("/api/v1/knowledge/documents/" + docKey)
-                        .header("X-API-Key", "demo-agent-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc)))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of(
                                 "title", "改名", "contentMd", content))))
                 .andExpect(status().isForbidden());
         mockMvc.perform(post("/api/v1/knowledge/documents/" + docKey + "/publish")
-                        .header("X-API-Key", "demo-agent-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc))))
                 .andExpect(status().isForbidden());
         mockMvc.perform(post("/api/v1/knowledge/documents/" + docKey + "/publish")
                         .header("X-Service-Key", "demo-service-key"))
                 .andExpect(status().isForbidden());
         mockMvc.perform(post("/api/v1/knowledge/documents/" + docKey + "/archive")
-                        .header("X-API-Key", "demo-agent-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc))))
                 .andExpect(status().isForbidden());
         mockMvc.perform(get("/api/v1/knowledge/documents/" + docKey)
-                        .header("X-API-Key", "demo-agent-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.status").value("DRAFT"));
     }
@@ -230,7 +230,7 @@ class KnowledgeAdminIntegrationTest {
     @Test
     void reindexWithoutEmbeddingModelReturnsFriendlyError() throws Exception {
         mockMvc.perform(post("/api/v1/knowledge/reindex")
-                        .header("X-API-Key", "demo-admin-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.adminToken(mockMvc))))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value(40900))
                 .andExpect(jsonPath("$.message").value(containsString("AI_ENABLED=true")))
@@ -241,7 +241,7 @@ class KnowledgeAdminIntegrationTest {
     private ResultActions createDocument(String docKey, String title, String content) throws Exception {
         createdDocKeys.add(docKey);
         return mockMvc.perform(post("/api/v1/knowledge/documents")
-                .header("X-API-Key", "demo-admin-key")
+                .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.adminToken(mockMvc)))
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(objectMapper.writeValueAsString(Map.of(
                         "docKey", docKey, "title", title, "contentMd", content))));

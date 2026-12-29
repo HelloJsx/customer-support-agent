@@ -3,9 +3,11 @@ package com.support.agent.config;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.support.agent.security.ClientAuthenticationFilter;
 import com.support.agent.security.ClientCredentialRegistry;
+import com.support.agent.security.CustomerIdentityVerifier;
 import com.support.agent.security.RestAccessDeniedHandler;
 import com.support.agent.security.RestAuthenticationEntryPoint;
 import com.support.agent.security.SecurityProperties;
+import com.support.agent.security.StaffIdentityVerifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -30,6 +32,8 @@ public class SecurityConfig {
             HttpSecurity http,
             SecurityProperties properties,
             ClientCredentialRegistry registry,
+            CustomerIdentityVerifier customerIdentityVerifier,
+            StaffIdentityVerifier staffIdentityVerifier,
             ObjectMapper objectMapper) throws Exception {
         http.csrf(AbstractHttpConfigurer::disable)
                 .cors(Customizer.withDefaults())
@@ -55,6 +59,9 @@ public class SecurityConfig {
                                 "/h2-console/**", "/error").permitAll()
                         // Static admin workbench shell; all data APIs remain authenticated.
                         .requestMatchers(HttpMethod.GET, "/admin", "/admin/", "/admin/**").permitAll()
+                        // Customer/staff login endpoints (controller decides whether local login is enabled).
+                        .requestMatchers(HttpMethod.POST, "/api/v1/auth/customer/login", "/api/v1/auth/staff/login")
+                        .permitAll()
                         // Approval decision is admin-only; customers may read their own approvals.
                         .requestMatchers(HttpMethod.POST, "/api/v1/approvals/*/decision").hasRole("ADMIN")
                         .requestMatchers(HttpMethod.GET, "/api/v1/approvals/my", "/api/v1/approvals/my/**")
@@ -97,7 +104,8 @@ public class SecurityConfig {
                         .hasAnyRole("AGENT", "ADMIN", "SERVICE")
                         .requestMatchers("/actuator/**").hasAnyRole("ADMIN", "SERVICE")
                         .anyRequest().authenticated())
-                .addFilterBefore(new ClientAuthenticationFilter(registry), UsernamePasswordAuthenticationFilter.class);
+                .addFilterBefore(new ClientAuthenticationFilter(registry, customerIdentityVerifier,
+                        staffIdentityVerifier), UsernamePasswordAuthenticationFilter.class);
         return http.build();
     }
 }

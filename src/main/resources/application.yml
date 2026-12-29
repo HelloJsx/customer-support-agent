@@ -92,6 +92,27 @@ app:
     provider: ${LOGISTICS_PROVIDER:local}
   security:
     enabled: ${SECURITY_ENABLED:true}
+    customer-auth:
+      mode: ${CUSTOMER_AUTH_MODE:local}
+    staff-auth:
+      mode: ${STAFF_AUTH_MODE:local}
+    token:
+      issuer: ${TOKEN_ISSUER:customer-support-agent}
+      customer-secret: ${CUSTOMER_TOKEN_SECRET:}
+      staff-secret: ${STAFF_TOKEN_SECRET:}
+      customer-ttl: ${CUSTOMER_TOKEN_TTL:2h}
+      staff-ttl: ${STAFF_TOKEN_TTL:8h}
+    sso:
+      issuer-uri: ${SSO_ISSUER_URI:}
+      jwks-uri: ${SSO_JWKS_URI:}
+      customer-audience: ${SSO_CUSTOMER_AUDIENCE:}
+      staff-audience: ${SSO_STAFF_AUDIENCE:}
+      customer-no-claim: ${SSO_CUSTOMER_NO_CLAIM:customer_no}
+      staff-roles-claim: ${SSO_STAFF_ROLES_CLAIM:roles}
+      staff-username-claim: ${SSO_STAFF_USERNAME_CLAIM:preferred_username}
+      provider: ${SSO_PROVIDER:sso}
+    demo-customer-password: ${CUSTOMER_DEMO_PASSWORD:}
+    demo-staff-password: ${STAFF_DEMO_PASSWORD:}
   evaluation:
     dataset: ${EVALUATION_DATASET:classpath:evaluation/cases.jsonl}
     customer-no: ${EVALUATION_CUSTOMER_NO:CUST-001}

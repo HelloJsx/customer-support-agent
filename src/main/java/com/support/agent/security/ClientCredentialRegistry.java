@@ -18,11 +18,23 @@ public class ClientCredentialRegistry {
     private final SecurityProperties properties;
 
     public Optional<SecurityProperties.ClientCredential> findApiClient(String presentedKey) {
-        return find(properties.getApiClients(), presentedKey);
+        return find(properties.getApiClients(), presentedKey)
+                .filter(credential -> !hasCustomerRole(credential));
     }
 
     public Optional<SecurityProperties.ClientCredential> findServiceClient(String presentedKey) {
         return find(properties.getServiceClients(), presentedKey);
+    }
+
+    private boolean hasCustomerRole(SecurityProperties.ClientCredential credential) {
+        if (credential.getRoles() == null) {
+            return false;
+        }
+        return credential.getRoles().stream()
+                .filter(StringUtils::hasText)
+                .map(role -> role.trim().toUpperCase(java.util.Locale.ROOT))
+                .map(role -> role.startsWith("ROLE_") ? role.substring("ROLE_".length()) : role)
+                .anyMatch("CUSTOMER"::equals);
     }
 
     private Optional<SecurityProperties.ClientCredential> find(

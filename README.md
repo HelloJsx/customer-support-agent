@@ -98,14 +98,18 @@ mvn spring-boot:run
 
 本地 `local` profile 默认启用鉴权，并内置以下演示凭证（可通过环境变量覆盖）：
 
-| 身份 | 角色 | 请求头 | 本地默认密钥 |
-|------|------|--------|--------------|
-| 客户 API | `CUSTOMER`（绑定 `CUST-001`） | `X-API-Key` 或 `Authorization: Bearer` | `demo-customer-key` |
-| 客服 Agent | `AGENT` | `X-API-Key` 或 `Authorization: Bearer` | `demo-agent-key` |
-| 管理员 | `ADMIN` | `X-API-Key` 或 `Authorization: Bearer` | `demo-admin-key` |
-| 内部服务 | `SERVICE` | `X-Service-Key` | `demo-service-key` |
+| 身份 | 认证方式 | 本地演示账号/凭证 |
+|------|----------|-------------------|
+| 客户 `CUST-001` / `CUST-002` | `POST /api/v1/auth/customer/login`（`customerNo` + 密码）签发 JWT | 密码 `demo123456` |
+| 客服 Agent | `POST /api/v1/auth/staff/login` 签发 JWT；或可选集成 API Key | 账号 `staff-agent` / 密码 `demo123456`；Key `demo-agent-key` |
+| 管理员 | `POST /api/v1/auth/staff/login` 签发 JWT；或可选集成 API Key | 账号 `staff-admin` / 密码 `demo123456`；Key `demo-admin-key` |
+| 内部服务 | `X-Service-Key` | `demo-service-key` |
 
-> 本地仅用于演示。`docker` profile 默认不内置任何密钥，需在 `.env` 中配置 `CUSTOMER_API_KEY`、`AGENT_API_KEY`、`ADMIN_API_KEY`、`SERVICE_API_KEY`，未配置的凭证会被忽略（默认拒绝）。本地排障可临时设置 `SECURITY_ENABLED=false` 关闭鉴权。
+客户身份只从 `Authorization: Bearer <customer token>` 解析；请求体/查询参数里的 `customerNo` 对客户令牌无效。员工 token 与客户 token 使用不同签名密钥、`aud` 与角色集合，不能互相冒用。`CUSTOMER_API_KEY` 已移除；`AGENT`/`ADMIN` 静态 Key 仅保留为可配置的集成凭证，管理后台默认使用员工登录令牌。
+
+支持可插拔 SSO：设置 `CUSTOMER_AUTH_MODE=sso|both`、`STAFF_AUTH_MODE=sso|both`，并配置 `SSO_ISSUER_URI`、`SSO_JWKS_URI`、`SSO_CUSTOMER_AUDIENCE`、`SSO_STAFF_AUDIENCE` 等，即可校验外部 SSO 签发的 JWT（客户可用 `customer_no` claim 或 `customer_identity_bindings` 映射，员工角色由 IdP roles/groups claim 映射为 `AGENT`/`ADMIN`）。
+
+> 本地仅用于演示。`docker` profile 默认不内置任何密钥，需在 `.env` 中配置 `CUSTOMER_TOKEN_SECRET`、`STAFF_TOKEN_SECRET`、`AGENT_API_KEY`、`ADMIN_API_KEY`、`SERVICE_API_KEY`（或 SSO 相关变量），未配置的凭证会被忽略（默认拒绝）。本地排障可临时设置 `SECURITY_ENABLED=false` 关闭鉴权。
 
 ### 4.2 Docker 一键启动（PostgreSQL + pgvector + Redis）
 
@@ -147,27 +151,44 @@ curl -X POST http://localhost:8080/api/v1/knowledge/reindex \
 
 ## 5. API 示例
 
-所有业务接口默认要求认证：外部/前端 API 使用 `X-API-Key`（或 `Authorization: Bearer <key>`），内部服务间调用使用 `X-Service-Key`。未认证返回 HTTP 401 + 业务码 `40100`，无权限返回 HTTP 403 + 业务码 `40300`。`/actuator/health`、`/actuator/info`、Swagger 文档与本地 H2 Console 保持公开。
+所有业务接口默认要求认证：客户与员工使用登录签发的 JWT（或 SSO token）通过 `Authorization: Bearer <token>` 访问；`AGENT`/`ADMIN` 可选用 `X-API-Key` 集成凭证；内部服务间调用使用 `X-Service-Key`。未认证返回 HTTP 401 + 业务码 `40100`，无权限返回 HTTP 403 + 业务码 `40300`。`/api/v1/auth/customer/login`、`/api/v1/auth/staff/login`、`/actuator/health`、`/actuator/info`、Swagger 文档、`/admin/**` 静态页与本地 H2 Console 保持公开。
 
 角色权限约定：
 
 | 角色 | 权限 |
 |------|------|
-| `CUSTOMER` | 对话、会话消息/记忆（仅限绑定 `customerNo`）、查询本客户订单、只读查询自有工单与审批（`/tickets/my`、`/approvals/my` 及受归属校验的列表/详情） |
+| `CUSTOMER` | 令牌绑定的 `customerNo` 对话、会话消息/记忆、查询本客户订单、只读查询自有工单与审批（`/tickets/my`、`/approvals/my` 及受归属校验的列表/详情）；请求体/查询参数 `customerNo` 被忽略 |
 | `AGENT` | 客户侧能力 + 工单列表/详情/创建/状态流转、审批单查询、知识检索 |
 | `ADMIN` | 全部管理能力，包括审批决策、知识重建索引、评估回归 |
 | `SERVICE` | 服务间调用：对话、订单、工单、知识检索/重建索引、评估；不能做审批决策 |
+
+### 5.0 登录获取令牌
+
+客户登录（`CUST-001` / `CUST-002`，默认密码 `demo123456`）：
+
+```bash
+curl -s -X POST http://localhost:8080/api/v1/auth/customer/login \
+  -H 'Content-Type: application/json' \
+  -d '{"customerNo":"CUST-001","password":"demo123456"}'
+# 记下 data.accessToken，后续客户接口使用 -H "Authorization: Bearer $CUSTOMER_TOKEN"
+```
+
+员工登录（`staff-agent` / `staff-admin`，默认密码 `demo123456`）：
+
+```bash
+curl -s -X POST http://localhost:8080/api/v1/auth/staff/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"staff-agent","password":"demo123456"}'
+curl -s http://localhost:8080/api/v1/auth/staff/me -H "Authorization: Bearer $STAFF_TOKEN"
+```
 
 ### 5.1 多轮对话
 
 ```bash
 curl -s -X POST http://localhost:8080/api/v1/chat \
   -H 'Content-Type: application/json' \
-  -H 'X-API-Key: demo-customer-key' \
-  -d '{
-    "customerNo": "CUST-001",
-    "message": "我的订单 ORD-2026001 到哪了？"
-  }'
+  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+  -d '{"message":"我的订单 ORD-2026001 到哪了？"}'
 ```
 
 返回包含 `conversationId`、`ticketNo`、`intent`、`answer`、`citations`、`toolsUsed` 与 `trace`。后续对话带上 `conversationId` 即可延续记忆。
@@ -177,8 +198,8 @@ curl -s -X POST http://localhost:8080/api/v1/chat \
 ```bash
 curl -s -X POST http://localhost:8080/api/v1/chat \
   -H 'Content-Type: application/json' \
-  -H 'X-API-Key: demo-customer-key' \
-  -d '{"customerNo":"CUST-001","message":"我要退款，订单 ORD-2026001"}'
+  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+  -d '{"message":"我要退款，订单 ORD-2026001"}'
 ```
 
 响应中 `requiresApproval=true`，并返回 `approvalNo`。审批列表与决策：
@@ -210,7 +231,7 @@ curl -s http://localhost:8080/api/v1/tickets/stats -H 'X-API-Key: demo-agent-key
 ```bash
 curl -s -X POST http://localhost:8080/api/v1/knowledge/search \
   -H 'Content-Type: application/json' \
-  -H 'X-API-Key: demo-customer-key' \
+  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
   -d '{"query":"退款多久到账？","topK":3}'
 ```
 
@@ -278,15 +299,15 @@ AI_API_KEY=sk-... AGENT_TOOL_LOOP_ENABLED=true mvn -Pai-evaluation -Dtest=AiEval
 ```bash
 curl -N -X POST http://localhost:8080/api/v1/chat/stream \
   -H 'Content-Type: application/json' \
-  -H 'X-API-Key: demo-customer-key' \
-  -d '{"customerNo":"CUST-001","message":"我的订单 ORD-2026001 到哪了？"}'
+  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+  -d '{"message":"我的订单 ORD-2026001 到哪了？"}'
 ```
 
 事件序列：`meta`（会话/工单/意图）→ 多个 `token`（`{"delta":"..."}`）→ `done`（完整 `ChatResponse`）；异常时返回 `error` 事件。配置 `AI_ENABLED=true` 且模型支持流式时逐 token 输出，确定性模式下按模板答案分段输出，事件格式一致。认证、客户隔离与同步 `/api/v1/chat` 相同。
 
 ### 5.7 客服工作台与人工接管
 
-浏览器打开 <http://localhost:8080/admin/>，输入客服或管理员 API Key 后即可查看工单列表、详情（消息 / Agent 轨迹 / 审批单），执行人工接管、人工回复、交还 AI、状态流转与审批决策。
+浏览器打开 <http://localhost:8080/admin/>，使用员工账号（`staff-agent` / `staff-admin`，默认密码 `demo123456`）登录获取 JWT 后即可查看工单列表、详情（消息 / Agent 轨迹 / 审批单），执行人工接管、人工回复、交还 AI、状态流转与审批决策；`AGENT` 角色看不到管理员审批/评测按钮（后端仍按角色校验）。
 
 对应接口（`AGENT` / `ADMIN`，服务密钥不可调用接管/回复）：
 
@@ -304,19 +325,19 @@ curl -X POST http://localhost:8080/api/v1/tickets/{ticketNo}/release -H 'X-API-K
 
 ```bash
 # SSE 订阅（先收到 connected 事件，后续推 message 事件，data 为 MessageView JSON）
-curl -N http://localhost:8080/api/v1/chat/{conversationId}/events -H 'X-API-Key: demo-customer-key'
+curl -N http://localhost:8080/api/v1/chat/{conversationId}/events -H "Authorization: Bearer $CUSTOMER_TOKEN"
 
 # 断线重连补偿：按消息游标或时间增量拉取
 curl -s 'http://localhost:8080/api/v1/chat/{conversationId}/messages?afterId={messageId}&limit=100' \
-  -H 'X-API-Key: demo-customer-key'
+  -H "Authorization: Bearer $CUSTOMER_TOKEN"
 curl -s 'http://localhost:8080/api/v1/chat/{conversationId}/messages?since=2026-01-01T00:00:00Z' \
-  -H 'X-API-Key: demo-customer-key'
+  -H "Authorization: Bearer $CUSTOMER_TOKEN"
 
 # 客户查询自身工单与审批进度
-curl -s 'http://localhost:8080/api/v1/tickets/my?size=20' -H 'X-API-Key: demo-customer-key'
-curl -s http://localhost:8080/api/v1/tickets/my/{ticketNo} -H 'X-API-Key: demo-customer-key'
-curl -s 'http://localhost:8080/api/v1/approvals/my?size=20' -H 'X-API-Key: demo-customer-key'
-curl -s http://localhost:8080/api/v1/approvals/my/{approvalNo} -H 'X-API-Key: demo-customer-key'
+curl -s 'http://localhost:8080/api/v1/tickets/my?size=20' -H "Authorization: Bearer $CUSTOMER_TOKEN"
+curl -s http://localhost:8080/api/v1/tickets/my/{ticketNo} -H "Authorization: Bearer $CUSTOMER_TOKEN"
+curl -s 'http://localhost:8080/api/v1/approvals/my?size=20' -H "Authorization: Bearer $CUSTOMER_TOKEN"
+curl -s http://localhost:8080/api/v1/approvals/my/{approvalNo} -H "Authorization: Bearer $CUSTOMER_TOKEN"
 ```
 
 ### 5.8 Token 与成本统计

@@ -5,6 +5,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.support.agent.AuthTestSupport;
 import com.support.agent.repository.EvaluationFeedbackCaseRepository;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -33,15 +34,15 @@ class EvaluationFeedbackSecurityIntegrationTest {
     @Test
     void feedbackCaseEndpointsAreRestrictedToAdminAndServiceRoles() throws Exception {
         mockMvc.perform(get("/api/v1/evaluation/cases")
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value(40300));
         mockMvc.perform(get("/api/v1/evaluation/cases")
-                        .header("X-API-Key", "demo-agent-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc))))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value(40300));
         mockMvc.perform(get("/api/v1/evaluation/cases")
-                        .header("X-API-Key", "demo-admin-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.adminToken(mockMvc))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(0))
                 .andExpect(jsonPath("$.data").isArray());
@@ -50,13 +51,13 @@ class EvaluationFeedbackSecurityIntegrationTest {
                 .andExpect(status().isOk());
 
         mockMvc.perform(post("/api/v1/evaluation/cases/from-ticket/T-NONE")
-                        .header("X-API-Key", "demo-agent-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc)))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value(40300));
         mockMvc.perform(post("/api/v1/evaluation/cases/from-ticket/T-NONE")
-                        .header("X-API-Key", "demo-admin-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.adminToken(mockMvc)))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))
                 .andExpect(status().isNotFound())

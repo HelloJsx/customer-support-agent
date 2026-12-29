@@ -3,6 +3,7 @@ package com.support.agent.controller;
 import com.support.agent.agent.AgentOrchestrator;
 import com.support.agent.common.api.ApiResponse;
 import com.support.agent.common.exception.BusinessException;
+import com.support.agent.model.dto.chat.ChatMessageRequest;
 import com.support.agent.model.dto.chat.ChatRequest;
 import com.support.agent.model.dto.chat.ChatResponse;
 import com.support.agent.model.dto.chat.MessageView;
@@ -50,15 +51,18 @@ public class ChatController {
     private final ConversationEventService conversationEventService;
 
     @PostMapping
-    public ApiResponse<ChatResponse> chat(@Valid @RequestBody ChatRequest request) {
-        accessGuard.requireCustomerAccess(request.customerNo());
-        return ApiResponse.ok(orchestrator.chat(request));
+    public ApiResponse<ChatResponse> chat(@Valid @RequestBody ChatMessageRequest request) {
+        return ApiResponse.ok(orchestrator.chat(toCommand(request)));
     }
 
     @PostMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter chatStream(@Valid @RequestBody ChatRequest request) {
-        accessGuard.requireCustomerAccess(request.customerNo());
-        return streamingChatService.stream(request);
+    public SseEmitter chatStream(@Valid @RequestBody ChatMessageRequest request) {
+        return streamingChatService.stream(toCommand(request));
+    }
+
+    private ChatRequest toCommand(ChatMessageRequest request) {
+        String customerNo = accessGuard.resolveCustomerNo(request.customerNo());
+        return new ChatRequest(customerNo, request.conversationId(), request.message());
     }
 
     @GetMapping("/{conversationId}/messages")

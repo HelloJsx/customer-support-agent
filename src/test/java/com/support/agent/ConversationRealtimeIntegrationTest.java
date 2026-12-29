@@ -47,23 +47,23 @@ class ConversationRealtimeIntegrationTest {
 
     @Test
     void humanReplyPushesSseEventAndSupportsIncrementalHistoryPull() throws Exception {
-        JsonNode chat = chat("X-API-Key", "demo-customer-key", "CUST-001",
-                null, "我的订单 ORD-2026001 到哪了？");
+        JsonNode chat = chat("Authorization", AuthTestSupport.customerAuthorization(mockMvc, "CUST-001"),
+                "CUST-001", null, "我的订单 ORD-2026001 到哪了？");
         String conversationId = chat.get("conversationId").asText();
         String ticketNo = chat.get("ticketNo").asText();
 
         mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/takeover")
-                        .header("X-API-Key", "demo-agent-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc))))
                 .andExpect(status().isOk());
 
         MvcResult sseResult = mockMvc.perform(get("/api/v1/chat/" + conversationId + "/events")
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(request().asyncStarted())
                 .andReturn();
 
         String replyContent = "人工客服回复：您的包裹正在派送中，请留意快递员电话。";
         mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/messages")
-                        .header("X-API-Key", "demo-agent-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc)))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of("content", replyContent))))
                 .andExpect(status().isOk())
@@ -80,7 +80,7 @@ class ConversationRealtimeIntegrationTest {
         String firstMessageId = allMessages.get(0).get("id").asText();
 
         JsonNode afterFirst = readJson(mockMvc.perform(get("/api/v1/chat/" + conversationId + "/messages")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .param("afterId", firstMessageId)
                         .param("limit", "10"))
                 .andExpect(status().isOk())
@@ -90,7 +90,7 @@ class ConversationRealtimeIntegrationTest {
         assertThat(afterFirst.findValuesAsText("content")).contains(replyContent);
 
         JsonNode limited = readJson(mockMvc.perform(get("/api/v1/chat/" + conversationId + "/messages")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .param("afterId", firstMessageId)
                         .param("limit", "1"))
                 .andExpect(status().isOk())
@@ -98,14 +98,14 @@ class ConversationRealtimeIntegrationTest {
         assertThat(limited.size()).isEqualTo(1);
 
         JsonNode future = readJson(mockMvc.perform(get("/api/v1/chat/" + conversationId + "/messages")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .param("since", Instant.now().plusSeconds(3600).toString()))
                 .andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8)).get("data");
         assertThat(future.size()).isZero();
 
         JsonNode past = readJson(mockMvc.perform(get("/api/v1/chat/" + conversationId + "/messages")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .param("since", Instant.now().minus(Duration.ofMinutes(5)).toString()))
                 .andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8)).get("data");
@@ -115,19 +115,19 @@ class ConversationRealtimeIntegrationTest {
     @Test
     void approvalDecisionPushesSystemMessageEventToCustomer() throws Exception {
         String orderNo = createDeliveredOrder("CUST-001");
-        JsonNode chat = chat("X-API-Key", "demo-customer-key", "CUST-001",
-                null, "我要退款，订单 " + orderNo);
+        JsonNode chat = chat("Authorization", AuthTestSupport.customerAuthorization(mockMvc, "CUST-001"),
+                "CUST-001", null, "我要退款，订单 " + orderNo);
         String conversationId = chat.get("conversationId").asText();
         String approvalNo = chat.get("approvalNo").asText();
         assertThat(approvalNo).isNotBlank();
 
         MvcResult sseResult = mockMvc.perform(get("/api/v1/chat/" + conversationId + "/events")
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(request().asyncStarted())
                 .andReturn();
 
         mockMvc.perform(post("/api/v1/approvals/" + approvalNo + "/decision")
-                        .header("X-API-Key", "demo-admin-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.adminToken(mockMvc)))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"approved":true,"decidedBy":"test-admin","comment":"符合退款条件"}
@@ -169,7 +169,7 @@ class ConversationRealtimeIntegrationTest {
 
     private JsonNode history(String conversationId) throws Exception {
         return readJson(mockMvc.perform(get("/api/v1/chat/" + conversationId + "/messages")
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8));
     }

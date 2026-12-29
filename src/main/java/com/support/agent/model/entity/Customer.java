@@ -25,4 +25,7 @@ public class Customer extends BaseEntity {
 
     @Column(name = "phone", length = 32)
     private String phone;
+
+    @Column(name = "password_hash", length = 255)
+    private String passwordHash;
 }

@@ -19,11 +19,16 @@ app:
   rag:
     vector-store: none
   security:
+    customer-auth:
+      mode: ${CUSTOMER_AUTH_MODE:local}
+    staff-auth:
+      mode: ${STAFF_AUTH_MODE:local}
+    token:
+      customer-secret: ${CUSTOMER_TOKEN_SECRET:local-customer-token-secret-please-change-32bytes}
+      staff-secret: ${STAFF_TOKEN_SECRET:local-staff-token-secret-please-change-32bytes}
+    demo-customer-password: ${CUSTOMER_DEMO_PASSWORD:demo123456}
+    demo-staff-password: ${STAFF_DEMO_PASSWORD:demo123456}
     api-clients:
-      - name: local-customer
-        key: ${CUSTOMER_API_KEY:demo-customer-key}
-        roles: [CUSTOMER]
-        customer-no: CUST-001
       - name: local-agent
         key: ${AGENT_API_KEY:demo-agent-key}
         roles: [AGENT]

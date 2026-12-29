@@ -2,6 +2,7 @@ package com.support.agent;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
@@ -37,7 +38,7 @@ class StreamingChatIntegrationTest {
     @Test
     void streamEndpointEmitsMetaTokenAndDoneEvents() throws Exception {
         MvcResult result = mockMvc.perform(post("/api/v1/chat/stream")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"customerNo":"CUST-001","message":"我的订单 ORD-2026001 到哪了？"}
@@ -78,14 +79,25 @@ class StreamingChatIntegrationTest {
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.code").value(40100));
 
-        mockMvc.perform(post("/api/v1/chat/stream")
-                        .header("X-API-Key", "demo-customer-key")
+        MvcResult spoofed = mockMvc.perform(post("/api/v1/chat/stream")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"customerNo":"CUST-002","message":"你好"}
                                 """))
-                .andExpect(status().isForbidden())
-                .andExpect(jsonPath("$.code").value(40300));
+                .andExpect(request().asyncStarted())
+                .andReturn();
+        String spoofedBody = mockMvc.perform(asyncDispatch(spoofed))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        Map<String, List<String>> spoofedEvents = parseSse(spoofedBody);
+        assertThat(spoofedEvents.get("done")).hasSize(1);
+        JsonNode done = objectMapper.readTree(spoofedEvents.get("done").get(0));
+        String ticketNo = done.get("ticketNo").asText();
+        mockMvc.perform(get("/api/v1/tickets/" + ticketNo)
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.ticket.customerNo").value("CUST-001"));
     }
 
     private Map<String, List<String>> parseSse(String body) {

@@ -26,17 +26,17 @@ public class OrderController {
     @GetMapping("/orders/{orderNo}")
     public ApiResponse<OrderView> getOrder(
             @PathVariable String orderNo,
-            @RequestParam String customerNo) {
-        accessGuard.requireCustomerAccess(customerNo);
-        return ApiResponse.ok(orderService.getOrderView(orderNo, customerNo));
+            @RequestParam(required = false) String customerNo) {
+        String effectiveCustomerNo = accessGuard.resolveCustomerNo(customerNo);
+        return ApiResponse.ok(orderService.getOrderView(orderNo, effectiveCustomerNo));
     }
 
     @GetMapping("/orders/{orderNo}/logistics")
     public ApiResponse<LogisticsView> getLogistics(
             @PathVariable String orderNo,
-            @RequestParam String customerNo) {
-        accessGuard.requireCustomerAccess(customerNo);
-        return ApiResponse.ok(orderService.getLogistics(orderNo, customerNo));
+            @RequestParam(required = false) String customerNo) {
+        String effectiveCustomerNo = accessGuard.resolveCustomerNo(customerNo);
+        return ApiResponse.ok(orderService.getLogistics(orderNo, effectiveCustomerNo));
     }
 
     @GetMapping("/customers/{customerNo}/orders")

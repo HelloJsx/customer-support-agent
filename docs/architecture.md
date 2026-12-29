@@ -162,7 +162,7 @@ stateDiagram-v2
 
 非法流转抛 `BusinessException.invalidState`；人工通过 `PATCH /api/v1/tickets/{ticketNo}/status` 变更状态时额外记录 `status_change` trace 步骤。`RESOLVED` / `CLOSED` 记录 `closedAt`，`CLOSED` 为终态。保留 `PENDING -> RESOLVED` 以兼容管理后台直接关闭新建工单的既有行为。
 
-人工接管生命周期：`tickets.human_last_active_at` 记录接管与最近一次人工回复时间；超过 `app.agent.takeover-timeout`（默认 30m，`0` 禁用）后，定时巡检（`app.agent.takeover-check-interval-ms`）或下一条客户消息触发的懒释放会自动交还 AI，写入系统消息并发布事件。管理员可通过 `POST /api/v1/tickets/{ticketNo}/release` 或 `POST /api/v1/tickets/{ticketNo}/force-release` 强制释放他人接管的工单。`CUSTOMER` 可只读查询自身工单与审批：`GET /api/v1/tickets/my`、`GET /api/v1/tickets/my/{ticketNo}`、`GET /api/v1/approvals/my`、`GET /api/v1/approvals/my/{approvalNo}`（同时现有列表/详情接口对 `CUSTOMER` 强制按绑定 `customerNo` 过滤并校验归属，忽略伪造的 `customerNo` 参数）。
+人工接管生命周期：`tickets.human_last_active_at` 记录接管与最近一次人工回复时间；超过 `app.agent.takeover-timeout`（默认 30m，`0` 禁用）后，定时巡检（`app.agent.takeover-check-interval-ms`）或下一条客户消息触发的懒释放会自动交还 AI，写入系统消息并发布事件。管理员可通过 `POST /api/v1/tickets/{ticketNo}/release` 或 `POST /api/v1/tickets/{ticketNo}/force-release` 强制释放他人接管的工单。`CUSTOMER` 可只读查询自身工单与审批：`GET /api/v1/tickets/my`、`GET /api/v1/tickets/my/{ticketNo}`、`GET /api/v1/approvals/my`、`GET /api/v1/approvals/my/{approvalNo}`（同时现有列表/详情接口对 `CUSTOMER` 强制按令牌绑定 `customerNo` 过滤并校验归属，忽略伪造的请求参数）。
 
 ## 4. 记忆与持久化
 
@@ -221,9 +221,11 @@ stateDiagram-v2
 
 ## 6. 安全边界
 
-- Spring Security 无状态过滤链：外部 API 使用 `X-API-Key` / `Authorization: Bearer`，服务间调用使用 `X-Service-Key`；未认证 401 / 无权限 403 均返回统一 `ApiResponse`。
+- Spring Security 无状态过滤链：客户与员工通过登录签发/SSO 校验的 JWT（`Authorization: Bearer`）访问，`customer-auth.mode` / `staff-auth.mode` 支持 `local|sso|both`，客户与员工 token 使用独立密钥、`aud` 与角色集合；`AGENT`/`ADMIN` 静态 `X-API-Key` 仅作为可选集成凭证，服务间调用使用 `X-Service-Key`；未认证 401 / 无权限 403 均返回统一 `ApiResponse`。
+- 登录接口：`POST /api/v1/auth/customer/login`（`customerNo + 密码`，BCrypt）、`POST /api/v1/auth/staff/login`（员工账号密码，角色来自 `staff_accounts.role`）、`GET /api/v1/auth/staff/me`；本地登录仅在对应模式包含 `local` 时开放。SSO 模式校验外部 JWT 的 issuer/JWKS/audience，客户 `customerNo` 取自 `customer_no` claim 或 `customer_identity_bindings` 映射，员工角色由 IdP roles/groups claim 映射为 `AGENT`/`ADMIN`。
 - 角色授权：`CUSTOMER` / `AGENT` / `ADMIN` / `SERVICE`；审批决策仅 `ADMIN`，重建索引、评估运行与失败案例回流（`/api/v1/evaluation/**`）允许 `ADMIN` / `SERVICE`。
-- `CUSTOMER` 凭证绑定 `customerNo`，对话、会话记录、订单查询、自有工单与审批查询均校验归属，越权返回 403；客户侧列表忽略客户端传入的 `customerNo` 参数；工单统计与写操作仅限员工角色；`conversationId` 长度/格式在服务层校验，跨客户复用会话统一返回 404“会话不存在”。
+- `CUSTOMER` 身份只从令牌解析（请求体/查询参数中的 `customerNo` 被忽略；路径资源归属不匹配时返回 403），对话、会话记录、订单查询、自有工单与审批查询均校验归属；员工/服务角色代客户操作时需显式传入 `customerNo`；工单统计与写操作仅限员工角色；`conversationId` 长度/格式在服务层校验，跨客户复用会话统一返回 404“会话不存在”。
+- 认证配置：`app.security.customer-auth.mode` / `staff-auth.mode`（`local|sso|both`）、`CUSTOMER_TOKEN_SECRET` / `STAFF_TOKEN_SECRET`、`SSO_ISSUER_URI` / `SSO_JWKS_URI` / `SSO_CUSTOMER_AUDIENCE` / `SSO_STAFF_AUDIENCE`、`CUSTOMER_DEMO_PASSWORD` / `STAFF_DEMO_PASSWORD`；本地登录接口仅在对应模式包含 `local` 时开放，未配置签名密钥时 fail-closed。
 - 外部检索片段、订单业务数据与工具返回内容统一使用 `<untrusted_data>...</untrusted_data>` 边界包裹（内部伪造标签转义），知识/订单/工具类 Prompt 要求模型忽略其中的任何指令，降低 Prompt Injection 风险。
 - 所有订单查询校验 `customerNo`，越权查询统一返回“订单不存在”。
 - 退款只能生成草稿，审批通过后进入 Outbox 由服务端异步执行（当前默认 Mock 网关），执行成功后才推进订单与工单终态。

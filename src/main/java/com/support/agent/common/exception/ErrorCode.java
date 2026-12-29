@@ -12,6 +12,7 @@ public enum ErrorCode {
     INVALID_STATE(40900, HttpStatus.CONFLICT, "当前状态不允许该操作"),
     APPROVAL_REQUIRED(40901, HttpStatus.CONFLICT, "该操作需要人工审批"),
     AI_UNAVAILABLE(50300, HttpStatus.SERVICE_UNAVAILABLE, "AI 服务暂不可用"),
+    AUTH_UNAVAILABLE(50301, HttpStatus.SERVICE_UNAVAILABLE, "认证服务暂不可用"),
     INTERNAL_ERROR(50000, HttpStatus.INTERNAL_SERVER_ERROR, "系统内部错误");
 
     private final int code;

@@ -37,7 +37,7 @@ class AdminTakeoverIntegrationTest {
     @Test
     void humanTakeoverPausesAiAndHumanReplyIsVisibleToCustomer() throws Exception {
         String chatBody = mockMvc.perform(post("/api/v1/chat")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"customerNo":"CUST-001","message":"我的订单 ORD-2026001 到哪了？"}
@@ -48,7 +48,7 @@ class AdminTakeoverIntegrationTest {
         String ticketNo = JsonPath.read(chatBody, "$.data.ticketNo");
 
         mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/messages")
-                        .header("X-API-Key", "demo-agent-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc)))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"content":"还没接管就回复"}
@@ -57,24 +57,24 @@ class AdminTakeoverIntegrationTest {
                 .andExpect(jsonPath("$.code").value(40900));
 
         mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/takeover")
-                        .header("X-API-Key", "demo-agent-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.humanHandled").value(true))
-                .andExpect(jsonPath("$.data.assignee").value("local-agent"))
-                .andExpect(jsonPath("$.data.handledBy").value("local-agent"));
+                .andExpect(jsonPath("$.data.assignee").value("staff-agent"))
+                .andExpect(jsonPath("$.data.handledBy").value("staff-agent"));
 
         mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/messages")
-                        .header("X-API-Key", "demo-agent-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc)))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"content":"您好，人工客服正在为您处理物流问题。"}
                                 """))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.role").value("HUMAN_AGENT"))
-                .andExpect(jsonPath("$.data.agentName").value("local-agent"));
+                .andExpect(jsonPath("$.data.agentName").value("staff-agent"));
 
         mockMvc.perform(get("/api/v1/tickets/" + ticketNo)
-                        .header("X-API-Key", "demo-agent-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.ticket.humanHandled").value(true))
                 .andExpect(jsonPath("$.data.messages[?(@.role == 'HUMAN_AGENT')].content")
@@ -83,7 +83,7 @@ class AdminTakeoverIntegrationTest {
                 .andExpect(jsonPath("$.data.traces[?(@.action == 'human_reply')]").isNotEmpty());
 
         mockMvc.perform(post("/api/v1/chat")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"customerNo":"CUST-001","conversationId":"%s","message":"怎么还没发货？"}
@@ -95,13 +95,13 @@ class AdminTakeoverIntegrationTest {
                         org.hamcrest.Matchers.containsString("订单 ORD-2026001"))));
 
         mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/release")
-                        .header("X-API-Key", "demo-agent-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.humanHandled").value(false))
                 .andExpect(jsonPath("$.data.assignee").doesNotExist());
 
         mockMvc.perform(post("/api/v1/chat")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"customerNo":"CUST-001","conversationId":"%s","message":"订单 ORD-2026001 到哪了？"}
@@ -114,7 +114,7 @@ class AdminTakeoverIntegrationTest {
     @Test
     void takeoverRequiresAgentOrAdminRoleAndClosedTicketCannotBeTakenOver() throws Exception {
         String createBody = mockMvc.perform(post("/api/v1/tickets")
-                        .header("X-API-Key", "demo-agent-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc)))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"customerNo":"CUST-001","subject":"人工工单","description":"测试关闭后不可接管","intent":"ESCALATION"}
@@ -124,7 +124,7 @@ class AdminTakeoverIntegrationTest {
         String ticketNo = JsonPath.read(createBody, "$.data.ticketNo");
 
         mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/takeover")
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value(40300));
 
@@ -134,7 +134,7 @@ class AdminTakeoverIntegrationTest {
                 .andExpect(jsonPath("$.code").value(40300));
 
         mockMvc.perform(patch("/api/v1/tickets/" + ticketNo + "/status")
-                        .header("X-API-Key", "demo-agent-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc)))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"status":"RESOLVED","resolution":"已处理"}
@@ -142,7 +142,7 @@ class AdminTakeoverIntegrationTest {
                 .andExpect(status().isOk());
 
         mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/takeover")
-                        .header("X-API-Key", "demo-agent-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc))))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value(40900));
     }
@@ -150,7 +150,7 @@ class AdminTakeoverIntegrationTest {
     @Test
     void adminCanForceReleaseAnotherAgentsTakeover() throws Exception {
         String chatBody = mockMvc.perform(post("/api/v1/chat")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"customerNo":"CUST-001","message":"我的订单 ORD-2026001 到哪了？"}
@@ -160,34 +160,34 @@ class AdminTakeoverIntegrationTest {
         String ticketNo = JsonPath.read(chatBody, "$.data.ticketNo");
 
         mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/takeover")
-                        .header("X-API-Key", "demo-agent-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc))))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.handledBy").value("local-agent"));
+                .andExpect(jsonPath("$.data.handledBy").value("staff-agent"));
 
         mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/release")
-                        .header("X-API-Key", "demo-admin-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.adminToken(mockMvc))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.humanHandled").value(false));
 
         mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/takeover")
-                        .header("X-API-Key", "demo-agent-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc))))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.handledBy").value("local-agent"));
+                .andExpect(jsonPath("$.data.handledBy").value("staff-agent"));
 
         mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/force-release")
-                        .header("X-API-Key", "demo-admin-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.adminToken(mockMvc))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.humanHandled").value(false));
 
         mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/force-release")
-                        .header("X-API-Key", "demo-agent-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc))))
                 .andExpect(status().isForbidden());
     }
 
     @Test
     void expiredTakeoverAutoReleasesAndAiResumesOnNextCustomerMessage() throws Exception {
         String chatBody = mockMvc.perform(post("/api/v1/chat")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"customerNo":"CUST-001","message":"我的订单 ORD-2026002 到哪了？"}
@@ -198,12 +198,12 @@ class AdminTakeoverIntegrationTest {
         String ticketNo = JsonPath.read(chatBody, "$.data.ticketNo");
 
         mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/takeover")
-                        .header("X-API-Key", "demo-agent-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc))))
                 .andExpect(status().isOk());
         expireTakeover(ticketNo);
 
         mockMvc.perform(post("/api/v1/chat")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"customerNo":"CUST-001","conversationId":"%s","message":"订单 ORD-2026002 到哪了？"}
@@ -217,7 +217,7 @@ class AdminTakeoverIntegrationTest {
         assertThat(ticket.isHumanHandled()).isFalse();
 
         mockMvc.perform(get("/api/v1/chat/" + conversationId + "/messages")
-                        .header("X-API-Key", "demo-customer-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data[*].content").value(
                         org.hamcrest.Matchers.hasItem(org.hamcrest.Matchers.containsString("接管已超时"))));
@@ -226,7 +226,7 @@ class AdminTakeoverIntegrationTest {
     @Test
     void releaseExpiredTakeoversReleasesIdleHumanTickets() throws Exception {
         String chatBody = mockMvc.perform(post("/api/v1/chat")
-                        .header("X-API-Key", "demo-customer-key")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001")))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"customerNo":"CUST-001","message":"订单 ORD-2026003 到哪了？"}
@@ -236,7 +236,7 @@ class AdminTakeoverIntegrationTest {
         String ticketNo = JsonPath.read(chatBody, "$.data.ticketNo");
 
         mockMvc.perform(post("/api/v1/tickets/" + ticketNo + "/takeover")
-                        .header("X-API-Key", "demo-agent-key"))
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc))))
                 .andExpect(status().isOk());
         expireTakeover(ticketNo);
 
