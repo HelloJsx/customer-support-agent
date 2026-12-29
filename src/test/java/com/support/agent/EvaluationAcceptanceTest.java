@@ -59,8 +59,14 @@ class EvaluationAcceptanceTest {
 
         assertThat(report.total())
                 .as("dataset is validated from the file instead of a hard-coded 25-case constant")
-                .isGreaterThanOrEqualTo(35);
+                .isGreaterThanOrEqualTo(150);
         assertThat(report.cases()).hasSize(report.total());
+        assertThat(report.cases())
+                .filteredOn(c -> c.category() != null && c.category().startsWith("knowledge_")
+                        && !"knowledge_no_answer".equals(c.category()))
+                .as("versioned/conflict knowledge cases must be present and pass")
+                .hasSizeGreaterThanOrEqualTo(30)
+                .allMatch(EvaluationCaseResult::passed);
         assertThat(report.cases()).extracting(EvaluationCaseResult::id).doesNotHaveDuplicates();
         assertThat(report.intentAccuracy())
                 .as("intent routing accuracy")
