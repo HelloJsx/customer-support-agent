@@ -145,7 +145,9 @@ class AuthIntegrationTest {
     @Test
     void tamperedOrMissingTokensAreRejected() throws Exception {
         String token = AuthTestSupport.customerToken(mockMvc, "CUST-001");
-        String tampered = token.substring(0, token.length() - 1) + (token.endsWith("a") ? "b" : "a");
+        int payloadIndex = token.indexOf('.') + 2;
+        char replacement = token.charAt(payloadIndex) == 'A' ? 'B' : 'A';
+        String tampered = token.substring(0, payloadIndex) + replacement + token.substring(payloadIndex + 1);
 
         mockMvc.perform(get("/api/v1/tickets/my"))
                 .andExpect(status().isUnauthorized())

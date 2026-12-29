@@ -57,8 +57,9 @@ class AuthTokenServiceTest {
         LocalJwtTokenService service = service("customer-secret-for-tests-0123456789abcdef",
                 "staff-secret-for-tests-0123456789abcdef");
         String token = service.issueCustomerToken("CUST-001", "张晓明").token();
-        String tampered = token.substring(0, token.length() - 1)
-                + (token.endsWith("a") ? "b" : "a");
+        int payloadIndex = token.indexOf('.') + 2;
+        char replacement = token.charAt(payloadIndex) == 'A' ? 'B' : 'A';
+        String tampered = token.substring(0, payloadIndex) + replacement + token.substring(payloadIndex + 1);
 
         assertThat(service.decodeCustomerToken(tampered)).isEmpty();
 

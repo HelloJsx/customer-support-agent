@@ -303,7 +303,7 @@ curl -N -X POST http://localhost:8080/api/v1/chat/stream \
   -d '{"message":"我的订单 ORD-2026001 到哪了？"}'
 ```
 
-事件序列：`meta`（会话/工单/意图）→ 多个 `token`（`{"delta":"..."}`）→ `done`（完整 `ChatResponse`）；异常时返回 `error` 事件。配置 `AI_ENABLED=true` 且模型支持流式时逐 token 输出，确定性模式下按模板答案分段输出，事件格式一致。认证、客户隔离与同步 `/api/v1/chat` 相同。
+事件序列：`meta`（会话/工单/意图）→ 多个 `token`（`{"delta":"..."}`）→ `done`（完整 `ChatResponse`）；异常时返回 `error` 事件。配置 `AI_ENABLED=true` 且模型支持流式时逐 token 输出，确定性模式下按模板答案分段输出，事件格式一致。认证、客户隔离、按客户限流/并发控制与同步 `/api/v1/chat` 相同；限流/并发超限在建立 SSE 前直接返回 HTTP 429 JSON（`42900` / `42901`）。
 
 ### 5.7 工单处理与人工接管（管理后台 API）
 
@@ -454,6 +454,9 @@ mvn test
 | `AGENT_MAX_REVIEW_ROUNDS` | `1` | Reviewer 对违规措辞（未授权退款表述、知识引用缺失）回传修正的最大轮数；确定性护栏始终生效 |
 | `RAG_VECTOR_STORE` | `none` | 可选 `pgvector`（docker）；需同时 `AI_ENABLED=true` 才会创建 EmbeddingModel；未启用/向量失败时回退 BM25 检索，`reindex` 原子切换向量批次 |
 | `MEMORY_STORE` | `in-memory` | `docker` 使用 `redis`；Redis 不可用时记忆读写降级为空、会话槽位降级为实例内存，消息仍落库 |
+| `CHAT_LIMITS_ENABLED` | `true` | 对话入口（`/chat`、`/chat/stream`）按有效 `customerNo` 启用限流与并发控制；`false` 关闭 |
+| `CHAT_MAX_REQUESTS_PER_WINDOW` / `CHAT_RATE_LIMIT_WINDOW` | `30` / `1m` | 每个客户在滑动窗口内的最大对话请求数；超限返回 HTTP 429 / `42900` |
+| `CHAT_MAX_CONCURRENT_PER_CUSTOMER` | `2` | 每个客户同时进行的对话请求上限，含流式请求整个管道生命周期；超限返回 HTTP 429 / `42901`（`<=0` 表示不启用该项） |
 | `AGENT_TAKEOVER_TIMEOUT` | `30m` | 人工接管空闲超时自动交还 AI（`0` 禁用）；下一条客户消息会触发懒释放 |
 | `AGENT_TAKEOVER_CHECK_INTERVAL_MS` | `300000` | 接管超时定时巡检间隔 |
 | `LOGISTICS_PROVIDER` | `local` | 物流提供方实现；默认 `LocalLogisticsProvider` 根据订单状态输出确定性进度，真实承运商通过 `LogisticsProvider` 适配器接入 |

@@ -4,6 +4,7 @@ import com.support.agent.common.api.ApiResponse;
 import jakarta.validation.ConstraintViolationException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.validation.FieldError;
@@ -19,7 +20,9 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(BusinessException.class)
     public ResponseEntity<ApiResponse<Void>> handleBusiness(BusinessException ex) {
         ErrorCode code = ex.errorCode();
+        // Always write JSON errors, even for SSE endpoints whose clients send Accept: text/event-stream.
         return ResponseEntity.status(code.httpStatus())
+                .contentType(MediaType.APPLICATION_JSON)
                 .body(ApiResponse.error(code.code(), ex.getMessage()));
     }
 

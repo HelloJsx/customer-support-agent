@@ -8,6 +8,7 @@ import com.support.agent.model.dto.chat.ChatRequest;
 import com.support.agent.model.dto.chat.ChatResponse;
 import com.support.agent.model.dto.chat.MessageView;
 import com.support.agent.security.ClientAccessGuard;
+import com.support.agent.service.ChatAdmissionService;
 import com.support.agent.service.ConversationEventService;
 import com.support.agent.service.ConversationMemoryService;
 import com.support.agent.service.ConversationService;
@@ -47,12 +48,16 @@ public class ChatController {
     private final ConversationService conversationService;
     private final ConversationMemoryService memoryService;
     private final ClientAccessGuard accessGuard;
+    private final ChatAdmissionService chatAdmissionService;
     private final StreamingChatService streamingChatService;
     private final ConversationEventService conversationEventService;
 
     @PostMapping
     public ApiResponse<ChatResponse> chat(@Valid @RequestBody ChatMessageRequest request) {
-        return ApiResponse.ok(orchestrator.chat(toCommand(request)));
+        ChatRequest command = toCommand(request);
+        try (ChatAdmissionService.Permit ignored = chatAdmissionService.acquire(command.customerNo())) {
+            return ApiResponse.ok(orchestrator.chat(command));
+        }
     }
 
     @PostMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)

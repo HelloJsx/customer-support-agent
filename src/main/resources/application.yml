@@ -75,6 +75,12 @@ app:
     # Auto-release human takeover after this idle duration; 0s disables automatic timeout.
     takeover-timeout: ${AGENT_TAKEOVER_TIMEOUT:30m}
     takeover-check-interval-ms: ${AGENT_TAKEOVER_CHECK_INTERVAL_MS:300000}
+  chat:
+    limits:
+      enabled: ${CHAT_LIMITS_ENABLED:true}
+      max-requests-per-window: ${CHAT_MAX_REQUESTS_PER_WINDOW:30}
+      window: ${CHAT_RATE_LIMIT_WINDOW:1m}
+      max-concurrent-per-customer: ${CHAT_MAX_CONCURRENT_PER_CUSTOMER:2}
   memory:
     store: ${MEMORY_STORE:in-memory}
     max-messages: 20

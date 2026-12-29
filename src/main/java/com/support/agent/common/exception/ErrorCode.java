@@ -11,6 +11,8 @@ public enum ErrorCode {
     NOT_FOUND(40400, HttpStatus.NOT_FOUND, "资源不存在"),
     INVALID_STATE(40900, HttpStatus.CONFLICT, "当前状态不允许该操作"),
     APPROVAL_REQUIRED(40901, HttpStatus.CONFLICT, "该操作需要人工审批"),
+    CHAT_RATE_LIMITED(42900, HttpStatus.TOO_MANY_REQUESTS, "对话请求过于频繁，请稍后再试"),
+    CHAT_CONCURRENCY_LIMITED(42901, HttpStatus.TOO_MANY_REQUESTS, "当前客户对话并发数已达上限，请稍后再试"),
     AI_UNAVAILABLE(50300, HttpStatus.SERVICE_UNAVAILABLE, "AI 服务暂不可用"),
     AUTH_UNAVAILABLE(50301, HttpStatus.SERVICE_UNAVAILABLE, "认证服务暂不可用"),
     INTERNAL_ERROR(50000, HttpStatus.INTERNAL_SERVER_ERROR, "系统内部错误");

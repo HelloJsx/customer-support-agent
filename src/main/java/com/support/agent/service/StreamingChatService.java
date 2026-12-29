@@ -33,50 +33,57 @@ public class StreamingChatService {
     private final ObjectMapper objectMapper;
     private final AgentProperties agentProperties;
     private final TraceSpans traceSpans;
+    private final ChatAdmissionService chatAdmissionService;
     private final ExecutorService executor = AsyncContextPropagation.newVirtualThreadExecutor();
 
     public SseEmitter stream(ChatRequest request) {
+        ChatAdmissionService.Permit permit = chatAdmissionService.acquire(request.customerNo());
         SseEmitter emitter = new SseEmitter(agentProperties.getSseTimeout().toMillis());
         emitter.onTimeout(emitter::complete);
         emitter.onError(error -> log.debug("SSE connection error: {}", error.getMessage()));
-        executor.submit(traceSpans.wrapContext(() -> {
-            try {
-                orchestrator.chatStreaming(request, new ChatStreamListener() {
-                    @Override
-                    public void onMeta(StreamMeta meta) {
-                        send(emitter, "meta", meta);
-                    }
+        try {
+            executor.submit(traceSpans.wrapContext(() -> {
+                try {
+                    orchestrator.chatStreaming(request, new ChatStreamListener() {
+                        @Override
+                        public void onMeta(StreamMeta meta) {
+                            send(emitter, "meta", meta);
+                        }
 
-                    @Override
-                    public void onToken(String delta) {
-                        send(emitter, "token", Map.of("delta", delta));
-                    }
+                        @Override
+                        public void onToken(String delta) {
+                            send(emitter, "token", Map.of("delta", delta));
+                        }
 
-                    @Override
-                    public void onProgress(String message) {
-                        send(emitter, "progress", Map.of("message", message == null ? "" : message));
-                    }
+                        @Override
+                        public void onProgress(String message) {
+                            send(emitter, "progress", Map.of("message", message == null ? "" : message));
+                        }
 
-                    @Override
-                    public void onReplace(String finalAnswer) {
-                        send(emitter, "replace", Map.of("content", finalAnswer == null ? "" : finalAnswer));
-                    }
+                        @Override
+                        public void onReplace(String finalAnswer) {
+                            send(emitter, "replace", Map.of("content", finalAnswer == null ? "" : finalAnswer));
+                        }
 
-                    @Override
-                    public void onDone(ChatResponse response) {
-                        send(emitter, "done", response);
-                    }
-                });
-                emitter.complete();
-            } catch (BusinessException ex) {
-                sendError(emitter, ex.errorCode().code(), ex.getMessage());
-                emitter.complete();
-            } catch (Exception ex) {
-                log.error("Streaming chat failed", ex);
-                sendError(emitter, ErrorCode.INTERNAL_ERROR.code(), ErrorCode.INTERNAL_ERROR.defaultMessage());
-                emitter.complete();
-            }
-        }));
+                        @Override
+                        public void onDone(ChatResponse response) {
+                            send(emitter, "done", response);
+                        }
+                    });
+                } catch (BusinessException ex) {
+                    sendError(emitter, ex.errorCode().code(), ex.getMessage());
+                } catch (Exception ex) {
+                    log.error("Streaming chat failed", ex);
+                    sendError(emitter, ErrorCode.INTERNAL_ERROR.code(), ErrorCode.INTERNAL_ERROR.defaultMessage());
+                } finally {
+                    permit.close();
+                    emitter.complete();
+                }
+            }));
+        } catch (RuntimeException ex) {
+            permit.close();
+            throw ex;
+        }
         return emitter;
     }
 

@@ -225,6 +225,7 @@ stateDiagram-v2
 - 登录接口：`POST /api/v1/auth/customer/login`（`customerNo + 密码`，BCrypt）、`POST /api/v1/auth/staff/login`（员工账号密码，角色来自 `staff_accounts.role`）、`GET /api/v1/auth/staff/me`；本地登录仅在对应模式包含 `local` 时开放。SSO 模式校验外部 JWT 的 issuer/JWKS/audience，客户 `customerNo` 取自 `customer_no` claim 或 `customer_identity_bindings` 映射，员工角色由 IdP roles/groups claim 映射为 `AGENT`/`ADMIN`。
 - 角色授权：`CUSTOMER` / `AGENT` / `ADMIN` / `SERVICE`；审批决策仅 `ADMIN`，重建索引、评估运行与失败案例回流（`/api/v1/evaluation/**`）允许 `ADMIN` / `SERVICE`。
 - `CUSTOMER` 身份只从令牌解析（请求体/查询参数中的 `customerNo` 被忽略；路径资源归属不匹配时返回 403），对话、会话记录、订单查询、自有工单与审批查询均校验归属；员工/服务角色代客户操作时需显式传入 `customerNo`；工单统计与写操作仅限员工角色；`conversationId` 长度/格式在服务层校验，跨客户复用会话统一返回 404“会话不存在”。
+- 对话入口准入控制（`ChatAdmissionService`，`app.chat.limits.*`）：`POST /api/v1/chat` 与 `/api/v1/chat/stream` 按服务端解析后的有效 `customerNo` 共享滑动窗口限流（默认 30 次/分钟）与按客户并发上限（默认 2 个在途请求）；超限分别返回 HTTP 429 / 业务码 `42900`（限流）与 `42901`（并发上限）。同步请求在 `try-with-resources` 中释放许可，流式请求持有许可直到异步管道结束（含异常/超时）再释放，避免泄漏槽位。当前为单实例内存计数（与事件总线/内存降级相同的单实例假设）。
 - 认证配置：`app.security.customer-auth.mode` / `staff-auth.mode`（`local|sso|both`）、`CUSTOMER_TOKEN_SECRET` / `STAFF_TOKEN_SECRET`、`SSO_ISSUER_URI` / `SSO_JWKS_URI` / `SSO_CUSTOMER_AUDIENCE` / `SSO_STAFF_AUDIENCE`、`CUSTOMER_DEMO_PASSWORD` / `STAFF_DEMO_PASSWORD`；本地登录接口仅在对应模式包含 `local` 时开放，未配置签名密钥时 fail-closed。
 - 外部检索片段、订单业务数据与工具返回内容统一使用 `<untrusted_data>...</untrusted_data>` 边界包裹（内部伪造标签转义），知识/订单/工具类 Prompt 要求模型忽略其中的任何指令，降低 Prompt Injection 风险。
 - 所有订单查询校验 `customerNo`，越权查询统一返回“订单不存在”。
