@@ -58,6 +58,19 @@ class KnowledgeVersionCatalogIntegrationTest {
     }
 
     @Test
+    void seedsStandaloneTopicDocumentsAndFindsThem() {
+        assertThat(documentRepository.count()).isGreaterThanOrEqualTo(39);
+        KnowledgeDocument standalone = documentRepository.findByDocKey("recycling-program.md").orElseThrow();
+        assertThat(standalone.getPolicyKey()).isEqualTo("recycling-program.md");
+        assertThat(standalone.getDocVersion()).isEqualTo(1);
+
+        assertThat(knowledgeService.search("环保回收旧机补贴是什么", 4))
+                .extracting(Citation::source).contains("recycling-program.md");
+        assertThat(knowledgeService.search("账户注销冷静期是多久", 4))
+                .extracting(Citation::source).contains("account-deletion.md");
+    }
+
+    @Test
     void priorityConflictSelectsHigherPriorityDocument() {
         List<Citation> citations = knowledgeService.search("上门安装收费标准是什么", 4);
 

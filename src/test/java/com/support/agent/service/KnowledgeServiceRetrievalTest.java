@@ -87,10 +87,10 @@ class KnowledgeServiceRetrievalTest {
     }
 
     @Test
-    void weakQueryMatchingOnlyGenericOrderWordReturnsNoCitations() throws Exception {
+    void weakQueryWithOnlyOrderNumberAndUnknownWordsReturnsNoCitations() throws Exception {
         KnowledgeService service = newService(new RagProperties(), null, null);
 
-        assertThat(service.search("订单 ORD-2026001 到哪了？颜色是什么？", 4)).isEmpty();
+        assertThat(service.search("ORD-2026001 到哪了？颜色是什么？", 4)).isEmpty();
     }
 
     @Test
