@@ -27,7 +27,7 @@ import org.springframework.beans.factory.ObjectProvider;
 class KnowledgeServiceTracingTest {
 
     @Test
-    void vectorRetrievalCreatesSpanWithResultCount() {
+    void vectorRetrievalCreatesSpanWithResultCount() throws Exception {
         RagProperties properties = new RagProperties();
         properties.setVectorStore("pgvector");
         EmbeddingModel embeddingModel = mock(EmbeddingModel.class);
@@ -39,8 +39,8 @@ class KnowledgeServiceTracingTest {
                 new Metadata()
                         .put("source", "refund-policy.md")
                         .put("title", "退款政策")
-                        .put("headingPath", "退款政策 > 到账时间")
-                        .put("chunkIndex", 0));
+                        .put("headingPath", "退款与退货政策 > 退款到账时间")
+                        .put("chunkIndex", 2));
         when(embeddingStore.search(any(EmbeddingSearchRequest.class))).thenReturn(
                 new EmbeddingSearchResult<>(List.of(
                         new EmbeddingMatch<>(0.93, "id-1", Embedding.from(new float[]{0.1f}), segment))));
@@ -51,6 +51,7 @@ class KnowledgeServiceTracingTest {
         SimpleTracer tracer = new SimpleTracer();
         KnowledgeService service = new KnowledgeService(properties, modelProvider, storeProvider,
                 mock(KnowledgeIndexStateRepository.class), new TraceSpans(tracer));
+        service.loadDocuments();
 
         service.search("退款多久到账", 4);
 

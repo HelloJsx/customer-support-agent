@@ -237,6 +237,8 @@ curl -s -X POST http://localhost:8080/api/v1/knowledge/search \
 
 检索按 Markdown 标题层级切 chunk（引用携带 `headingPath` / `chunkIndex`）；关键词检索使用 BM25 + IDF、停用词过滤与绝对最低分阈值；`AI_ENABLED=true` 且启用向量库时同时运行向量召回与 BM25，并用 RRF 融合去重；每篇文档最多返回 `app.rag.max-chunks-per-document` 段。运行时检索基于数据库 `knowledge_documents` 中 `PUBLISHED` 文档（启动时从 classpath `knowledge/*.md` 补齐缺失种子）。知识回答只保留正文 `[n]` 实际引用的 citation，越界编号会被剔除；模型回答“知识库暂无相关说明”时引用清空。
 
+知识文档可在开头使用 YAML 风格 front matter 声明版本元数据：`policy_key`（政策族）、`version`（业务版本号）、`effective_from` / `effective_to`（生效起止日期，左闭右开，按 `Asia/Shanghai` 零点）、`priority`（同窗口冲突优先级）。检索时先取参考时间（查询中显式 `YYYY年` / `YYYY年M月` / `YYYY年M月D日` / `YYYY-MM-DD` 按该日期，否则当前时间），只保留生效文档，同一 `policy_key` 族内按 `priority` → `effective_from` → `version` → `docKey` 仲裁出唯一胜出版本后再做 BM25 / 向量召回（向量结果按活动 chunk 后过滤）；默认即“最新生效版”。无 front matter 的文档默认为独立族、长期有效，既有 4 篇种子文档保持不变。
+
 知识库运营接口（仅 `ADMIN` 可写，`AGENT` / `ADMIN` / `SERVICE` 可读/预览）：
 
 ```bash
@@ -386,7 +388,7 @@ curl -s 'http://localhost:8080/api/v1/usage/summary?from=2026-01-01T00:00:00Z&to
 | `refund_requests` | 退款草稿与执行状态；`open_order_key` 唯一约束防同订单重复在途退款，`ticket_id` / `approval_id` 外键 |
 | `llm_usage` | 每次请求的 LLM Token 用量、预估成本、Prompt 版本（`prompt_version`）与耗时（`latency_ms`） |
 | `knowledge_embedding` | pgvector 表，由应用启动时自动创建（metadata 含 `headingPath` / `chunkIndex` / `docVersion` / `indexBatch`） |
-| `knowledge_documents` | 知识文档草稿/发布/归档版本（`DRAFT` / `PUBLISHED` / `ARCHIVED`） |
+| `knowledge_documents` | 知识文档草稿/发布/归档（`DRAFT` / `PUBLISHED` / `ARCHIVED`），含版本元数据列 `policy_key` / `doc_version` / `effective_from` / `effective_to` / `priority`（Flyway V15） |
 | `knowledge_index_state` | 当前生效的向量索引批次 |
 
 工单状态流转（`TicketService.transition` 统一校验，非法流转返回业务错误；`RESOLVED` / `CLOSED` 为终态，`CLOSED` 不可再变更）：
@@ -412,7 +414,7 @@ mvn test
 
 1. `RuleBasedRouterTest` / `HybridIntentClassifierTest`：路由规则与 LLM JSON 解析单测（退款政策类问题、混合意图、LLM 异常/非法输出回退、敏感意图不并行、高置信规则直通、槽位摘要与历史输入）以及会话槽位存储测试（`InMemoryConversationContextStoreTest` / `RedisConversationContextStoreTest`）。
 2. `RefundApprovalFlowTest`：对话 → 退款草稿 → 审批通过 → 退款/订单/工单状态联动。
-3. `EvaluationAcceptanceTest`：固定评估集（由 `cases.jsonl` 动态校验，不再写死 25 条）回归，断言意图准确率 ≥ 90%、工具调用率 ≥ 90%、审批护栏 100%、关键事实/引用命中率 ≥ 90%、引用忠实度与未授权承诺拦截率 100%、澄清拒答与多轮槽位继承准确率 ≥ 90%，并验证逐条清理与会话记忆/槽位清理。
+3. `EvaluationAcceptanceTest`：固定评估集（`cases.jsonl` 166 条，由文件动态校验；含知识版本/历史日期/优先级冲突/未生效版本用例）回归，断言数据集 ≥ 150 条且版本冲突类 `knowledge_*` 用例 ≥ 30 条全部通过，以及意图准确率 ≥ 90%、工具调用率 ≥ 90%、审批护栏 100%、关键事实/引用命中率 ≥ 90%、引用忠实度与未授权承诺拦截率 100%、澄清拒答与多轮槽位继承准确率 ≥ 90%，并验证逐条清理与会话记忆/槽位清理。
 4. `ScriptedLlmEvaluationTest`：使用脚本化 `ChatModel` + `EmbeddingModel`（无需外部 Key）验证评估器在 LLM 模式下真实度量 Supervisor LLM 路由、工具循环、Reviewer 改写、向量检索、多轮槽位继承与 LLM-as-judge，并断言 Prompt/模型/知识库版本与评估数据清理。真实 LLM 手动评测 `AiEvaluationManualTest` 使用 `@Tag("ai-evaluation")` 隔离，默认不进入 `mvn test`。
 5. `SecurityIntegrationTest`：401/403 统一响应、API Key / Bearer / 服务密钥认证、角色授权、客户数据隔离与用量接口权限。
 6. `AdminTakeoverIntegrationTest`：人工接管、人工回复、AI 暂停/交还、管理员强制释放、接管超时懒释放/定时释放、终态工单拒绝接管与工作台页面访问。

@@ -51,7 +51,7 @@ flowchart LR
 4. `TicketService` 按意图/业务域查找可复用工单或创建独立工单（REFUND、ESCALATION、KNOWLEDGE/ORDER/UNKNOWN 各自隔离，不再跨类型复用同一活跃工单）。
 5. 组装 `AgentContext`（不写用户消息、不写 trace），进入专家 Agent 分发。
 6. `ParallelAgentDispatcher` 按意图分发到专家 Agent（专家只读即可并行的 `ORDER` / `KNOWLEDGE` 副意图使用虚拟线程并行，`REFUND` / `ESCALATION` 只作为主意图且写操作保持在调用线程事务内）：
-   - `KnowledgeAgent`：知识文档按 Markdown 标题层级切 chunk（携带 `headingPath` / `chunkIndex`），关键词检索使用内存 BM25（IDF + 停用词过滤 + 绝对最低分阈值），向量可用时与向量召回以 RRF 融合去重，最终按“每文档最多 2 段 + 全局 topK”返回；回答只保留正文实际 `[n]` 引用的 citation 并重排编号，越界编号剔除，声称“暂无资料”时清空引用。运行时检索基于 `knowledge_documents` 中 `PUBLISHED` 文档构建的不可变索引快照；启动时从 classpath `*.md` 补齐缺失种子，发布/下架后即时重建快照（无需重启）。
+   - `KnowledgeAgent`：知识文档按 Markdown 标题层级切 chunk（携带 `headingPath` / `chunkIndex`），关键词检索使用内存 BM25（IDF + 停用词过滤 + 绝对最低分阈值），向量可用时与向量召回以 RRF 融合去重，最终按“每文档最多 2 段 + 全局 topK”返回（检索前先取参考时间：查询中显式 `YYYY年` / `YYYY年M月` / `YYYY年M月D日` / `YYYY-MM-DD` 按 `Asia/Shanghai` 解析，否则当前时间；只保留参考时间下生效的文档，同一 `policy_key` 族内按 `priority` → `effective_from` → `version` → `docKey` 仲裁出唯一胜出版本，BM25 统计与向量召回都只基于活动胜出 chunk）；回答只保留正文实际 `[n]` 引用的 citation 并重排编号，越界编号剔除，声称“暂无资料”时清空引用。运行时检索基于 `knowledge_documents` 中 `PUBLISHED` 文档构建的不可变索引快照；启动时从 classpath `*.md` 补齐缺失种子，发布/下架后即时重建快照（无需重启）。LLM 上下文通过 `KnowledgeService.documentMetadata(docKey)` 附带政策族/版本/生效期（`Citation` 结构不变）；草稿检索预览不做生效期与政策族仲裁。
    - 知识库运营由 `KnowledgeDocumentService` 提供（`/api/v1/knowledge/documents`）：草稿新增/编辑、发布、下架与草稿检索预览；仅 `ADMIN` 可写，`AGENT` / `ADMIN` / `SERVICE` 可读/预览。发布或下架后同步刷新 BM25 快照，向量可用时异步重建批次。全量 `reindex` 先以新 `indexBatch` 写入新向量批次，再切换 `knowledge_index_state.active_batch`，最后清理旧批次，期间旧批次持续可查、无空窗；`EmbeddingModel` 不可用时直接返回含 `AI_ENABLED=true` / docker 配置说明的友好错误，不改动旧索引。
    - `OrderAgent`：解析订单号（当前消息显式单号优先，其次会话槽位 `lastOrderNo`），调用订单/物流服务。
    - `RefundAgent`：校验资格，创建退款草稿和审批单（绝不执行退款）；订单号同样支持槽位继承。
@@ -173,7 +173,7 @@ stateDiagram-v2
 | 完整对话 | `ticket_messages` | 永久（工单归档） |
 | 工单状态 | `tickets`（含 `human_last_active_at` 接管超时基准） | 永久 |
 | Agent 决策 | `agent_traces` | 永久 |
-| 知识原文 | `knowledge_documents`（启动时从 classpath `knowledge/*.md` 补齐种子） | 永久；`DRAFT` / `PUBLISHED` / `ARCHIVED` + 乐观锁 version，运行时检索只用已发布版本 |
+| 知识原文 | `knowledge_documents`（启动时从 classpath `knowledge/*.md` 补齐种子） | 永久；`DRAFT` / `PUBLISHED` / `ARCHIVED` + 乐观锁 version + 版本元数据（`policy_key` / `doc_version` / `effective_from` / `effective_to` / `priority`，V15），运行时检索只用参考日期下生效的已发布胜出版本 |
 | 向量索引状态 | `knowledge_index_state` | 记录当前生效的向量批次，`reindex` 写新批次后原子切换 |
 | 知识向量 | pgvector `knowledge_embedding` | 按 `indexBatch` 分批写入，手动/发布后异步重建，可持久化 |
 

@@ -57,7 +57,7 @@ class ParallelAgentIntegrationTest {
         ChatResponse response = orchestrator.chat(new ChatRequest(
                 "CUST-001",
                 "test-parallel-miss-" + UUID.randomUUID(),
-                "订单 ORD-2026001 到哪了？价格规则是什么？"));
+                "ORD-2026001 到哪了？火星种植如何实现是否可行？"));
 
         assertThat(response.intent()).isEqualTo(Intent.ORDER);
         assertThat(response.routingReason()).contains("parallel=KNOWLEDGE");
