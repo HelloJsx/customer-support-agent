@@ -25,7 +25,8 @@ final class ClasspathKnowledgeDocuments {
             try (InputStream in = resource.getInputStream()) {
                 String content = new String(in.readAllBytes(), StandardCharsets.UTF_8);
                 String filename = resource.getFilename() == null ? "unknown.md" : resource.getFilename();
-                seeds.add(new Seed(filename, extractTitle(content, filename), content));
+                KnowledgeMarkdown.Parsed parsed = KnowledgeMarkdown.parse(filename, content);
+                seeds.add(new Seed(filename, extractTitle(parsed.body(), filename), content, parsed.metadata()));
             }
         }
         return seeds;
@@ -41,6 +42,6 @@ final class ClasspathKnowledgeDocuments {
         return filename.replace(".md", "");
     }
 
-    record Seed(String docKey, String title, String contentMd) {
+    record Seed(String docKey, String title, String contentMd, KnowledgeMarkdown.Metadata metadata) {
     }
 }

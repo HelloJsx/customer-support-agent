@@ -8,6 +8,7 @@ import jakarta.persistence.Enumerated;
 import jakarta.persistence.Table;
 import jakarta.persistence.Version;
 import java.time.Instant;
+import java.time.LocalDate;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
@@ -38,4 +39,19 @@ public class KnowledgeDocument extends BaseEntity {
 
     @Column(name = "published_at")
     private Instant publishedAt;
+
+    @Column(name = "policy_key", nullable = false, length = 128)
+    private String policyKey;
+
+    @Column(name = "doc_version", nullable = false)
+    private int docVersion = 1;
+
+    @Column(name = "effective_from")
+    private LocalDate effectiveFrom;
+
+    @Column(name = "effective_to")
+    private LocalDate effectiveTo;
+
+    @Column(name = "priority", nullable = false)
+    private int priority = 0;
 }

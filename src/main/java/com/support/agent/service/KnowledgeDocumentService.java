@@ -52,11 +52,13 @@ public class KnowledgeDocumentService {
         if (documentRepository.existsByDocKey(request.docKey())) {
             throw BusinessException.badRequest("知识文档已存在: " + request.docKey());
         }
+        KnowledgeMarkdown.Metadata metadata = parseOrBadRequest(request.docKey(), request.contentMd());
         KnowledgeDocument document = new KnowledgeDocument();
         document.setDocKey(request.docKey());
         document.setTitle(request.title());
         document.setContentMd(request.contentMd());
         document.setStatus(KnowledgeDocumentStatus.DRAFT);
+        applyMetadata(document, metadata);
         return KnowledgeDocumentView.from(documentRepository.saveAndFlush(document));
     }
 
@@ -66,8 +68,10 @@ public class KnowledgeDocumentService {
         if (document.getStatus() == KnowledgeDocumentStatus.PUBLISHED) {
             throw BusinessException.invalidState("已发布文档不可直接编辑，请先下架归档: " + docKey);
         }
+        KnowledgeMarkdown.Metadata metadata = parseOrBadRequest(docKey, request.contentMd());
         document.setTitle(request.title());
         document.setContentMd(request.contentMd());
+        applyMetadata(document, metadata);
         if (document.getStatus() == KnowledgeDocumentStatus.ARCHIVED) {
             document.setStatus(KnowledgeDocumentStatus.DRAFT);
             document.setPublishedAt(null);
@@ -131,6 +135,7 @@ public class KnowledgeDocumentService {
             document.setContentMd(seed.contentMd());
             document.setStatus(KnowledgeDocumentStatus.PUBLISHED);
             document.setPublishedAt(Instant.now());
+            applyMetadata(document, seed.metadata());
             documentRepository.saveAndFlush(document);
             imported++;
         }
@@ -168,6 +173,22 @@ public class KnowledgeDocumentService {
     private KnowledgeService.KnowledgeSource toSource(KnowledgeDocument document) {
         return new KnowledgeService.KnowledgeSource(
                 document.getDocKey(), document.getTitle(), document.getContentMd(), document.getVersion());
+    }
+
+    private KnowledgeMarkdown.Metadata parseOrBadRequest(String docKey, String contentMd) {
+        try {
+            return KnowledgeMarkdown.parse(docKey, contentMd).metadata();
+        } catch (IllegalArgumentException ex) {
+            throw BusinessException.badRequest(ex.getMessage());
+        }
+    }
+
+    private void applyMetadata(KnowledgeDocument document, KnowledgeMarkdown.Metadata metadata) {
+        document.setPolicyKey(metadata.policyKey());
+        document.setDocVersion(metadata.version());
+        document.setEffectiveFrom(metadata.effectiveFrom());
+        document.setEffectiveTo(metadata.effectiveTo());
+        document.setPriority(metadata.priority());
     }
 
     private KnowledgeDocument require(String docKey) {

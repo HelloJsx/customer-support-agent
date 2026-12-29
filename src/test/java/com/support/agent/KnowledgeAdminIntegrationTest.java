@@ -238,6 +238,70 @@ class KnowledgeAdminIntegrationTest {
                 .andExpect(jsonPath("$.message").value(containsString("BM25")));
     }
 
+    @Test
+    void seededDocumentsExposeDefaultVersionMetadata() throws Exception {
+        mockMvc.perform(get("/api/v1/knowledge/documents/refund-policy.md")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.agentToken(mockMvc))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.policyKey").value("refund-policy.md"))
+                .andExpect(jsonPath("$.data.docVersion").value(1))
+                .andExpect(jsonPath("$.data.priority").value(0))
+                .andExpect(jsonPath("$.data.effectiveFrom").doesNotExist())
+                .andExpect(jsonPath("$.data.effectiveTo").doesNotExist());
+    }
+
+    @Test
+    void createAndUpdateParseFrontMatterMetadataAndRejectInvalid() throws Exception {
+        String docKey = "test-meta-" + UUID.randomUUID() + ".md";
+        String content = """
+                ---
+                policy_key: qa-family
+                version: 3
+                effective_from: 2026-01-01
+                effective_to: 2027-01-01
+                priority: 5
+                ---
+                # 版本元数据测试
+
+                ## 元数据条款
+
+                版本元数据测试文档内容需要足够长以生成知识分块。
+                """;
+        createDocument(docKey, "版本元数据测试", content)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.policyKey").value("qa-family"))
+                .andExpect(jsonPath("$.data.docVersion").value(3))
+                .andExpect(jsonPath("$.data.effectiveFrom").value("2026-01-01"))
+                .andExpect(jsonPath("$.data.effectiveTo").value("2027-01-01"))
+                .andExpect(jsonPath("$.data.priority").value(5));
+
+        String badKey = "test-badmeta-" + UUID.randomUUID() + ".md";
+        String bad = "---\nversion: abc\n---\n# 坏文档\n\n内容足够长足够长。";
+        mockMvc.perform(post("/api/v1/knowledge/documents")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.adminToken(mockMvc)))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "docKey", badKey, "title", "坏文档", "contentMd", bad))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(40000));
+
+        mockMvc.perform(put("/api/v1/knowledge/documents/" + docKey)
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.adminToken(mockMvc)))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("title", "改名", "contentMd", bad))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(40000));
+    }
+
+    @Test
+    void seedingIsIdempotentAndDoesNotOverwriteExistingRows() {
+        assertThat(documentRepository.count()).isGreaterThanOrEqualTo(4);
+        assertThat(documentService.seedFromClasspathIfMissing()).isZero();
+        KnowledgeDocument seeded = documentRepository.findByDocKey("refund-policy.md").orElseThrow();
+        assertThat(seeded.getPolicyKey()).isEqualTo("refund-policy.md");
+        assertThat(seeded.getDocVersion()).isEqualTo(1);
+    }
+
     private ResultActions createDocument(String docKey, String title, String content) throws Exception {
         createdDocKeys.add(docKey);
         return mockMvc.perform(post("/api/v1/knowledge/documents")
