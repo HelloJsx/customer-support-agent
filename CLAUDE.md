@@ -5,17 +5,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ```bash
-mvn spring-boot:run              # local app: H2 in-memory, in-memory chat memory, deterministic AI
-mvn test                         # full test suite
-mvn -Dtest=RuleBasedRouterTest test
-mvn -Dtest=RefundApprovalFlowTest test
+./mvnw spring-boot:run          # local app: H2 in-memory, in-memory chat memory, deterministic AI
+./mvnw test                     # full test suite
+./mvnw -Dtest=RuleBasedRouterTest test
+./mvnw -Dtest=RefundApprovalFlowTest test
 docker compose up --build        # PostgreSQL+pgvector, Redis, app on SPRING_PROFILES_ACTIVE=docker
 ```
+
+(Windows use `mvnw.cmd`; system `mvn` works as well.)
 
 - API base path `/api/v1`; Swagger at `/swagger-ui.html`; H2 console at `/h2-console` (`jdbc:h2:mem:customer_support`, user `sa`, empty password). This service has no bundled frontend (the management UI is a separate Vue project; CORS allows `http://localhost:3000` / `http://localhost:5173`).
 - `docker compose` reads `.env` (not Spring). The `docker` profile has no credentials/secrets by default (empty keys are ignored, fail-closed). The `local` profile seeds demo accounts: customers `CUST-001`/`CUST-002` (password `demo123456`, login `POST /api/v1/auth/customer/login`) and staff `staff-agent`/`staff-admin` (password `demo123456`, login `POST /api/v1/auth/staff/login`); `demo-agent-key` (AGENT), `demo-admin-key` (ADMIN) via `X-API-Key`/Bearer and `demo-service-key` (SERVICE) via `X-Service-Key` remain as optional integration credentials.
 - Manual vector reindex needs PostgreSQL + `AI_ENABLED=true` + `RAG_VECTOR_STORE=pgvector`: `POST /api/v1/knowledge/reindex` with an ADMIN or SERVICE credential.
-- No Maven wrapper, lint config, formatter, or CI. JDK 21+, Maven 3.9+.
+- Maven Wrapper (`./mvnw` / `mvnw.cmd`, Maven 3.9.16) and `maven-enforcer-plugin` (JDK >= 21, Maven >= 3.9, no duplicate dependency versions) are configured; GitHub Actions CI (`.github/workflows/ci.yml`) runs `bash ./mvnw -B -ntp verify` on push/PR and uploads surefire reports. No lint config or formatter.
 
 `DataSeeder` (always on unless `app.agent.seed-demo-data=false`) seeds customers `CUST-001`/`CUST-002`, orders `ORD-2026001`..`ORD-2026005` (CUST-001) and `ORD-2026010` (CUST-002).
 

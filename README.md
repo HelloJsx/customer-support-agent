@@ -81,10 +81,11 @@ docs/                 # 架构说明、决策轨迹示例
 
 ### 4.1 本地零依赖启动（H2 + 内存记忆）
 
-要求：**JDK 21+**（编译目标为 21）、Maven 3.9+。
+要求：**JDK 21+**（编译目标为 21）、Maven 3.9+。推荐使用仓库自带的 Maven Wrapper（Linux/macOS：`./mvnw`，Windows：`mvnw.cmd`；首次运行会下载 Maven 3.9.16），Enforcer 会在 `validate` 阶段校验 JDK >= 21、Maven >= 3.9；CI 配置见 `.github/workflows/ci.yml`（push / PR 时执行 `bash ./mvnw -B -ntp verify`）。
 
 ```bash
-mvn spring-boot:run
+./mvnw spring-boot:run
+# Windows: mvnw.cmd spring-boot:run
 ```
 
 - API：<http://localhost:8080>

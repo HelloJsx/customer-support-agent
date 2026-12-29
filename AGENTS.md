@@ -9,13 +9,13 @@
 
 ## Commands
 
-- Run app locally (no external services): `mvn spring-boot:run`
-- Run all tests: `mvn test`
-- Single test: `mvn -Dtest=RuleBasedRouterTest test` (or `-Dtest=RefundApprovalFlowTest`)
+- Run app locally (no external services): `./mvnw spring-boot:run`
+- Run all tests: `./mvnw test`
+- Single test: `./mvnw -Dtest=RuleBasedRouterTest test` (or `-Dtest=RefundApprovalFlowTest`)
 - Docker stack: `docker compose up --build` (PostgreSQL+pgvector, Redis, app on `SPRING_PROFILES_ACTIVE=docker`; `.env` is read by Docker Compose, not Spring)
 - Manual vector reindex (requires PostgreSQL + `AI_ENABLED=true` + `RAG_VECTOR_STORE=pgvector`): `POST /api/v1/knowledge/reindex`
 
-There is no Maven wrapper, lint config, formatter, or CI workflow in this repo.
+Maven Wrapper (`./mvnw` / `mvnw.cmd`, Maven 3.9.16) and `maven-enforcer-plugin` (JDK >= 21, Maven >= 3.9) enforce the build baseline; GitHub Actions CI (`.github/workflows/ci.yml`) runs `bash ./mvnw -B -ntp verify` on push/PR. There is no lint config or formatter in this repo.
 
 ## Critical invariants
 
