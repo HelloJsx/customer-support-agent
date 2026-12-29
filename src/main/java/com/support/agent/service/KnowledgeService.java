@@ -22,6 +22,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -102,7 +103,10 @@ public class KnowledgeService {
     @PostConstruct
     void loadDocuments() throws IOException {
         List<KnowledgeSource> sources = ClasspathKnowledgeDocuments.load(properties.getKnowledgePath()).stream()
-                .map(seed -> new KnowledgeSource(seed.docKey(), seed.title(), seed.contentMd(), 1))
+                .map(seed -> new KnowledgeSource(seed.docKey(), seed.title(), seed.contentMd(), 1,
+                        seed.metadata().policyKey(), seed.metadata().version(),
+                        seed.metadata().effectiveFrom(), seed.metadata().effectiveTo(),
+                        seed.metadata().priority()))
                 .toList();
         refreshDocuments(sources);
         loadActiveBatch();
@@ -143,7 +147,8 @@ public class KnowledgeService {
         int totalLength = 0;
         for (KnowledgeSource source : ordered) {
             String title = StringUtils.hasText(source.title()) ? source.title() : source.docKey();
-            for (KnowledgeChunker.Chunk chunk : KnowledgeChunker.chunk(source.docKey(), title, source.contentMd())) {
+            String body = KnowledgeMarkdown.parse(source.docKey(), source.contentMd()).body();
+            for (KnowledgeChunker.Chunk chunk : KnowledgeChunker.chunk(source.docKey(), title, body)) {
                 List<String> tokens = tokenize(chunk.headingPath() + " " + chunk.text());
                 Map<String, Integer> termFrequencies = new LinkedHashMap<>();
                 for (String token : tokens) {
@@ -151,7 +156,8 @@ public class KnowledgeService {
                 }
                 indexedChunks.add(new KnowledgeChunk(
                         chunk.source(), chunk.title(), chunk.headingPath(), chunk.chunkIndex(),
-                        chunk.text(), Map.copyOf(termFrequencies), tokens.size(), source.version()));
+                        chunk.text(), Map.copyOf(termFrequencies), tokens.size(), source.docVersion(),
+                        source.policyKey(), source.effectiveFrom(), source.effectiveTo(), source.priority()));
                 for (String token : termFrequencies.keySet()) {
                     documentFrequency.merge(token, 1, Integer::sum);
                 }
@@ -213,6 +219,16 @@ public class KnowledgeService {
                 digest.update((byte) 0);
                 digest.update(Integer.toString(source.version()).getBytes(StandardCharsets.UTF_8));
                 digest.update((byte) 0);
+                digest.update(Integer.toString(source.docVersion()).getBytes(StandardCharsets.UTF_8));
+                digest.update((byte) 0);
+                digest.update(source.policyKey().getBytes(StandardCharsets.UTF_8));
+                digest.update((byte) 0);
+                digest.update(String.valueOf(source.effectiveFrom()).getBytes(StandardCharsets.UTF_8));
+                digest.update((byte) 0);
+                digest.update(String.valueOf(source.effectiveTo()).getBytes(StandardCharsets.UTF_8));
+                digest.update((byte) 0);
+                digest.update(Integer.toString(source.priority()).getBytes(StandardCharsets.UTF_8));
+                digest.update((byte) 0);
                 digest.update(source.contentMd().getBytes(StandardCharsets.UTF_8));
                 digest.update((byte) 0);
             }
@@ -230,6 +246,18 @@ public class KnowledgeService {
         return index.get().documents().stream()
                 .map(KnowledgeSource::docKey)
                 .collect(Collectors.toUnmodifiableSet());
+    }
+
+    /** Version metadata of a published document in the current snapshot, if present. */
+    public Optional<DocumentMetadata> documentMetadata(String docKey) {
+        if (!StringUtils.hasText(docKey)) {
+            return Optional.empty();
+        }
+        return index.get().documents().stream()
+                .filter(source -> source.docKey().equals(docKey))
+                .findFirst()
+                .map(source -> new DocumentMetadata(source.policyKey(), source.docVersion(),
+                        source.effectiveFrom(), source.effectiveTo(), source.priority()));
     }
 
     public ReindexResult reindex() {
@@ -570,12 +598,23 @@ public class KnowledgeService {
         return Math.round(value * 1000.0) / 1000.0;
     }
 
-    public record KnowledgeSource(String docKey, String title, String contentMd, int version) {
+    public record KnowledgeSource(String docKey, String title, String contentMd, int version,
+                                  String policyKey, int docVersion, LocalDate effectiveFrom,
+                                  LocalDate effectiveTo, int priority) {
+
+        public KnowledgeSource(String docKey, String title, String contentMd, int version) {
+            this(docKey, title, contentMd, version, docKey, 1, null, null, 0);
+        }
+    }
+
+    public record DocumentMetadata(String policyKey, int docVersion, LocalDate effectiveFrom,
+                                   LocalDate effectiveTo, int priority) {
     }
 
     private record KnowledgeChunk(String source, String title, String headingPath, int chunkIndex,
                                   String text, Map<String, Integer> termFrequencies, int tokenCount,
-                                  int docVersion) {
+                                  int docVersion, String policyKey, LocalDate effectiveFrom,
+                                  LocalDate effectiveTo, int priority) {
     }
 
     private record IndexSnapshot(List<KnowledgeSource> documents, List<KnowledgeChunk> chunks,

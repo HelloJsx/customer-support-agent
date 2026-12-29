@@ -172,7 +172,9 @@ public class KnowledgeDocumentService {
 
     private KnowledgeService.KnowledgeSource toSource(KnowledgeDocument document) {
         return new KnowledgeService.KnowledgeSource(
-                document.getDocKey(), document.getTitle(), document.getContentMd(), document.getVersion());
+                document.getDocKey(), document.getTitle(), document.getContentMd(), document.getVersion(),
+                document.getPolicyKey(), document.getDocVersion(), document.getEffectiveFrom(),
+                document.getEffectiveTo(), document.getPriority());
     }
 
     private KnowledgeMarkdown.Metadata parseOrBadRequest(String docKey, String contentMd) {

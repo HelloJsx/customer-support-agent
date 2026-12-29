@@ -28,6 +28,7 @@ import dev.langchain4j.store.embedding.EmbeddingSearchRequest;
 import dev.langchain4j.store.embedding.EmbeddingSearchResult;
 import dev.langchain4j.store.embedding.EmbeddingStore;
 import dev.langchain4j.store.embedding.filter.Filter;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
@@ -306,6 +307,49 @@ class KnowledgeServiceRetrievalTest {
 
         assertThat(service.version()).isNotEqualTo(initial).startsWith("sha256:");
         assertThat(service.publishedSources()).containsExactly("custom.md");
+    }
+
+    @Test
+    void frontMatterIsStrippedFromIndexedChunks() throws Exception {
+        RagProperties properties = new RagProperties();
+        KnowledgeService service = newService(properties, null, null);
+        String content = "---\npolicy_key: qxfamily\nversion: 2\n---\n# 元数据测试\n\n## 条款\n\n麒麟元数据条款编号 QX-4321。";
+        service.refreshDocuments(List.of(new KnowledgeService.KnowledgeSource(
+                "meta.md", "元数据测试", content, 1, "qxfamily", 2, null, null, 0)));
+
+        assertThat(service.search("qxfamily", 3)).isEmpty();
+        List<Citation> citations = service.search("麒麟元数据条款编号", 3);
+        assertThat(citations).isNotEmpty();
+        assertThat(citations.get(0).snippet()).contains("QX-4321").doesNotContain("---").doesNotContain("policy_key");
+    }
+
+    @Test
+    void versionHashChangesWhenMetadataChanges() throws Exception {
+        KnowledgeService service = newService(new RagProperties(), null, null);
+        String content = "# 标题\n\n## 条款\n\n同一份正文内容足够长用于哈希比较。";
+        service.refreshDocuments(List.of(new KnowledgeService.KnowledgeSource(
+                "m.md", "标题", content, 1, "fam", 1, null, null, 0)));
+        String first = service.version();
+        service.refreshDocuments(List.of(new KnowledgeService.KnowledgeSource(
+                "m.md", "标题", content, 1, "fam", 1, LocalDate.of(2026, 1, 1), null, 0)));
+        String second = service.version();
+        service.refreshDocuments(List.of(new KnowledgeService.KnowledgeSource(
+                "m.md", "标题", content, 1, "fam", 1, LocalDate.of(2026, 1, 1), null, 5)));
+        assertThat(second).isNotEqualTo(first);
+        assertThat(service.version()).isNotEqualTo(second);
+    }
+
+    @Test
+    void documentMetadataExposesResolvedMetadata() throws Exception {
+        KnowledgeService service = newService(new RagProperties(), null, null);
+        LocalDate from = LocalDate.of(2026, 1, 1);
+        service.refreshDocuments(List.of(new KnowledgeService.KnowledgeSource(
+                "meta.md", "元数据", "# 元数据\n\n## 条款\n\n元数据测试正文内容足够长。", 1,
+                "qxfamily", 2, from, null, 5)));
+
+        assertThat(service.documentMetadata("meta.md")).contains(
+                new KnowledgeService.DocumentMetadata("qxfamily", 2, from, null, 5));
+        assertThat(service.documentMetadata("missing.md")).isEmpty();
     }
 
     private KnowledgeService newService(RagProperties properties, EmbeddingModel embeddingModel,
