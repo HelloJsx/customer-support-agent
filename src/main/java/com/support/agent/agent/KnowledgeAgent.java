@@ -159,10 +159,29 @@ public class KnowledgeAgent implements SupportAgent {
             if (StringUtils.hasText(citation.headingPath())) {
                 context.append("，章节：").append(citation.headingPath());
             }
-            context.append("，来源：").append(citation.source()).append("\n")
-                    .append(citation.snippet()).append("\n\n");
+            context.append("，来源：").append(citation.source());
+            knowledgeService.documentMetadata(citation.source()).ifPresent(metadata -> context
+                    .append("，政策族：").append(metadata.policyKey())
+                    .append("，版本：").append(metadata.docVersion())
+                    .append("，生效期：").append(formatEffectivePeriod(metadata)));
+            context.append("\n").append(citation.snippet()).append("\n\n");
         }
         return context.toString();
+    }
+
+    private String formatEffectivePeriod(KnowledgeService.DocumentMetadata metadata) {
+        java.time.LocalDate from = metadata.effectiveFrom();
+        java.time.LocalDate to = metadata.effectiveTo();
+        if (from == null && to == null) {
+            return "长期有效";
+        }
+        if (from == null) {
+            return "至 " + to;
+        }
+        if (to == null) {
+            return from + " 起";
+        }
+        return from + " 至 " + to;
     }
 
     private String referenceLabel(Citation citation) {

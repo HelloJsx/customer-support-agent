@@ -18,6 +18,7 @@ import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
@@ -101,6 +102,29 @@ class KnowledgeAgentCitationTest {
 
         assertThat(response.citations()).containsExactly(first, second);
         assertThat(response.content()).contains("参考资料：[1]").contains("[2]");
+    }
+
+    @Test
+    void includesDocumentVersionMetadataInLlmContext() {
+        Citation first = citation("price-protection-2026.md", "价格保护期限为 15 天", 0.9,
+                "价格保护政策 > 价保期限", 1);
+        when(knowledgeService.search("价格保护期限是多久", 4)).thenReturn(List.of(first));
+        when(knowledgeService.documentMetadata("price-protection-2026.md")).thenReturn(Optional.of(
+                new KnowledgeService.DocumentMetadata("price-protection", 2,
+                        java.time.LocalDate.of(2026, 1, 1), null, 0)));
+        when(llmClient.available()).thenReturn(true);
+        when(promptLoader.get("knowledge")).thenReturn("knowledge-prompt");
+        ArgumentCaptor<String> systemPrompt = ArgumentCaptor.forClass(String.class);
+        when(llmClient.complete(eq("KNOWLEDGE"), systemPrompt.capture(), anyList()))
+                .thenReturn(Optional.of("价格保护期限为 15 天[1]。"));
+
+        AgentResponse response = agent.handle(context("价格保护期限是多久"));
+
+        assertThat(response.content()).contains("[1]");
+        assertThat(systemPrompt.getValue())
+                .contains("政策族：price-protection")
+                .contains("版本：2")
+                .contains("生效期：2026-01-01 起");
     }
 
     private void stubLlmAnswer(String question, List<Citation> citations, String answer) {
