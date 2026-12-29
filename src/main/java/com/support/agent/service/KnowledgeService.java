@@ -157,7 +157,7 @@ public class KnowledgeService {
         int totalLength = 0;
         for (KnowledgeSource source : ordered) {
             String title = StringUtils.hasText(source.title()) ? source.title() : source.docKey();
-            String body = KnowledgeMarkdown.parse(source.docKey(), source.contentMd()).body();
+            String body = indexableBody(source);
             for (KnowledgeChunker.Chunk chunk : KnowledgeChunker.chunk(source.docKey(), title, body)) {
                 List<String> tokens = tokenize(chunk.headingPath() + " " + chunk.text());
                 Map<String, Integer> termFrequencies = new LinkedHashMap<>();
@@ -180,6 +180,22 @@ public class KnowledgeService {
                 List.copyOf(indexedChunks),
                 Map.copyOf(documentFrequency),
                 averageLength);
+    }
+
+    /**
+     * Returns the markdown body to index. Classpath seeds and admin writes are validated before
+     * reaching the index, but legacy database rows created before front matter existed may start
+     * with {@code ---} as plain markdown; those fall back to the raw content instead of breaking
+     * startup or the publish/archive path.
+     */
+    private String indexableBody(KnowledgeSource source) {
+        try {
+            return KnowledgeMarkdown.parse(source.docKey(), source.contentMd()).body();
+        } catch (IllegalArgumentException ex) {
+            log.warn("Failed to parse front matter for knowledge document {}, indexing raw content: {}",
+                    source.docKey(), ex.getMessage());
+            return source.contentMd();
+        }
     }
 
     public List<Citation> search(String query, Integer topK) {

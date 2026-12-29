@@ -430,6 +430,19 @@ class KnowledgeServiceRetrievalTest {
                 assertThat(citation.snippet()).doesNotContain("退款到账时间很长"));
     }
 
+    @Test
+    void legacyDatabaseContentStartingWithHorizontalRuleStillIndexes() throws Exception {
+        KnowledgeService service = newService(new RagProperties(), null, null);
+        String legacy = "---\n\n## 历史章节\n\n麒麟遗留条款编号 QX-7788。";
+        service.refreshDocuments(List.of(new KnowledgeService.KnowledgeSource(
+                "legacy.md", "历史文档", legacy, 1)));
+
+        List<Citation> citations = service.search("麒麟遗留条款编号", 3);
+
+        assertThat(citations).isNotEmpty();
+        assertThat(citations.get(0).snippet()).contains("QX-7788");
+    }
+
     private KnowledgeService newService(RagProperties properties, EmbeddingModel embeddingModel,
                                         EmbeddingStore<TextSegment> embeddingStore, Clock clock) throws Exception {
         ObjectProvider<EmbeddingModel> modelProvider = mock(ObjectProvider.class);
