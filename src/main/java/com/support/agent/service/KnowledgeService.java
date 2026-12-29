@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -78,6 +79,7 @@ public class KnowledgeService {
     private final ObjectProvider<EmbeddingStore<TextSegment>> embeddingStoreProvider;
     private final KnowledgeIndexStateRepository indexStateRepository;
     private final TraceSpans traceSpans;
+    private final Clock clock;
     private final AtomicReference<IndexSnapshot> index = new AtomicReference<>(IndexSnapshot.empty());
     private volatile String activeBatch;
 
@@ -85,11 +87,19 @@ public class KnowledgeService {
     public KnowledgeService(RagProperties properties, ObjectProvider<EmbeddingModel> embeddingModelProvider,
                             ObjectProvider<EmbeddingStore<TextSegment>> embeddingStoreProvider,
                             KnowledgeIndexStateRepository indexStateRepository, TraceSpans traceSpans) {
+        this(properties, embeddingModelProvider, embeddingStoreProvider, indexStateRepository, traceSpans,
+                Clock.systemUTC());
+    }
+
+    public KnowledgeService(RagProperties properties, ObjectProvider<EmbeddingModel> embeddingModelProvider,
+                            ObjectProvider<EmbeddingStore<TextSegment>> embeddingStoreProvider,
+                            KnowledgeIndexStateRepository indexStateRepository, TraceSpans traceSpans, Clock clock) {
         this.properties = properties;
         this.embeddingModelProvider = embeddingModelProvider;
         this.embeddingStoreProvider = embeddingStoreProvider;
         this.indexStateRepository = indexStateRepository;
         this.traceSpans = traceSpans;
+        this.clock = clock;
     }
 
     /** Convenience constructor for tests and direct instantiation (tracing disabled). */
@@ -176,23 +186,26 @@ public class KnowledgeService {
         if (!StringUtils.hasText(query)) {
             return List.of();
         }
-        return searchSnapshot(index.get(), query, topK, true);
+        Instant reference = KnowledgeReferenceDate.resolve(query, Instant.now(clock));
+        return searchSnapshot(index.get(), query, topK, true, reference);
     }
 
     /**
      * Searches an explicit document set without mutating the active index; used for draft preview.
+     * Preview does not apply effective-window or policy-family arbitration.
      */
     public List<Citation> searchDocuments(List<KnowledgeSource> documents, String query, Integer topK) {
         if (!StringUtils.hasText(query)) {
             return List.of();
         }
-        return searchSnapshot(buildSnapshot(documents), query, topK, false);
+        return searchSnapshot(buildSnapshot(documents), query, topK, false, null);
     }
 
     private List<Citation> searchSnapshot(IndexSnapshot snapshot, String query, Integer topK,
-                                          boolean includeVector) {
+                                          boolean includeVector, Instant reference) {
         int limit = topK == null ? properties.getTopK() : Math.max(1, topK);
-        List<Candidate> keyword = keywordCandidates(query, snapshot);
+        List<KnowledgeChunk> active = activeChunks(snapshot.chunks(), reference);
+        List<Candidate> keyword = keywordCandidates(query, active);
         List<Candidate> vector = includeVector ? vectorCandidates(query, limit) : List.of();
         List<Candidate> ranked;
         if (vector.isEmpty()) {
@@ -203,6 +216,54 @@ public class KnowledgeService {
             ranked = fuseRrf(keyword, vector);
         }
         return selectWithinBudget(ranked, limit);
+    }
+
+    private List<KnowledgeChunk> activeChunks(List<KnowledgeChunk> chunks, Instant reference) {
+        if (reference == null) {
+            return chunks;
+        }
+        List<KnowledgeChunk> effective = chunks.stream()
+                .filter(chunk -> isEffective(chunk, reference))
+                .toList();
+        if (effective.isEmpty()) {
+            return effective;
+        }
+        Map<String, KnowledgeChunk> winners = new LinkedHashMap<>();
+        for (KnowledgeChunk chunk : effective) {
+            winners.merge(chunk.policyKey(), chunk,
+                    (current, candidate) -> WINNER_ORDER.compare(candidate, current) < 0 ? candidate : current);
+        }
+        Set<String> winningSources = new LinkedHashSet<>();
+        for (KnowledgeChunk winner : winners.values()) {
+            winningSources.add(winner.source());
+        }
+        return effective.stream().filter(chunk -> winningSources.contains(chunk.source())).toList();
+    }
+
+    private static final java.util.Comparator<KnowledgeChunk> WINNER_ORDER = (a, b) -> {
+        int result = Integer.compare(b.priority(), a.priority());
+        if (result != 0) {
+            return result;
+        }
+        LocalDate aFrom = a.effectiveFrom() == null ? LocalDate.MIN : a.effectiveFrom();
+        LocalDate bFrom = b.effectiveFrom() == null ? LocalDate.MIN : b.effectiveFrom();
+        result = bFrom.compareTo(aFrom);
+        if (result != 0) {
+            return result;
+        }
+        result = Integer.compare(b.docVersion(), a.docVersion());
+        if (result != 0) {
+            return result;
+        }
+        return a.source().compareTo(b.source());
+    };
+
+    private boolean isEffective(KnowledgeChunk chunk, Instant reference) {
+        boolean started = chunk.effectiveFrom() == null
+                || !reference.isBefore(KnowledgeReferenceDate.startOfDay(chunk.effectiveFrom()));
+        boolean notEnded = chunk.effectiveTo() == null
+                || reference.isBefore(KnowledgeReferenceDate.startOfDay(chunk.effectiveTo()));
+        return started && notEnded;
     }
 
     public boolean isVectorSearchAvailable() {
@@ -354,15 +415,24 @@ public class KnowledgeService {
         }
     }
 
-    private List<Candidate> keywordCandidates(String query, IndexSnapshot snapshot) {
+    private List<Candidate> keywordCandidates(String query, List<KnowledgeChunk> activeChunks) {
         Set<String> queryTokens = new LinkedHashSet<>(tokenize(query));
-        if (queryTokens.isEmpty() || snapshot.chunks().isEmpty()) {
+        if (queryTokens.isEmpty() || activeChunks.isEmpty()) {
             return List.of();
         }
+        Map<String, Integer> documentFrequency = new HashMap<>();
+        int totalLength = 0;
+        for (KnowledgeChunk chunk : activeChunks) {
+            for (String token : chunk.termFrequencies().keySet()) {
+                documentFrequency.merge(token, 1, Integer::sum);
+            }
+            totalLength += chunk.tokenCount();
+        }
+        double averageChunkLength = (double) totalLength / activeChunks.size();
         double minScore = properties.getKeywordMinScore();
         List<Candidate> candidates = new ArrayList<>();
-        for (KnowledgeChunk chunk : snapshot.chunks()) {
-            double score = bm25(queryTokens, chunk, snapshot);
+        for (KnowledgeChunk chunk : activeChunks) {
+            double score = bm25(queryTokens, chunk, documentFrequency, activeChunks.size(), averageChunkLength);
             if (score <= 0 || score < minScore) {
                 continue;
             }
@@ -386,21 +456,21 @@ public class KnowledgeService {
                 .toList();
     }
 
-    private double bm25(Set<String> queryTokens, KnowledgeChunk chunk, IndexSnapshot snapshot) {
-        if (chunk.tokenCount() == 0 || snapshot.chunks().isEmpty()) {
+    private double bm25(Set<String> queryTokens, KnowledgeChunk chunk, Map<String, Integer> documentFrequency,
+                        int corpusSize, double averageChunkLength) {
+        if (chunk.tokenCount() == 0 || corpusSize == 0) {
             return 0;
         }
         double k1 = 1.2;
         double b = 0.75;
-        double avgLength = Math.max(1.0, snapshot.averageChunkLength());
-        int corpusSize = snapshot.chunks().size();
+        double avgLength = Math.max(1.0, averageChunkLength);
         double score = 0;
         for (String token : queryTokens) {
             Integer termFrequency = chunk.termFrequencies().get(token);
             if (termFrequency == null || termFrequency <= 0) {
                 continue;
             }
-            int frequency = snapshot.documentFrequency().getOrDefault(token, 0);
+            int frequency = documentFrequency.getOrDefault(token, 0);
             double idf = Math.log(1.0 + (corpusSize - frequency + 0.5) / (frequency + 0.5));
             double denominator = termFrequency + k1 * (1.0 - b + b * chunk.tokenCount() / avgLength);
             score += idf * (termFrequency * (k1 + 1.0)) / denominator;
