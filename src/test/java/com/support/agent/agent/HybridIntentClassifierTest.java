@@ -147,6 +147,47 @@ class HybridIntentClassifierTest {
     }
 
     @Test
+    void directRuleDecisionUsesStructuredScoresInsteadOfReasonText() {
+        RuleBasedRouter mockedRouter = org.mockito.Mockito.mock(RuleBasedRouter.class);
+        when(mockedRouter.route(anyString(), org.mockito.ArgumentMatchers.any()))
+                .thenReturn(new RoutingDecision(
+                        Intent.KNOWLEDGE, 0.95,
+                        "rule:escalation=1,refund=1,order=1,knowledge=1",
+                        List.of(),
+                        new RoutingDecision.DomainScores(0, 0, 0, 1),
+                        false,
+                        RoutingDecision.Source.RULE));
+        HybridIntentClassifier structured =
+                new HybridIntentClassifier(llmClient, mockedRouter, promptLoader, new ObjectMapper());
+
+        RoutingDecision decision = structured.classify("这个多少钱？");
+
+        assertThat(decision.intent()).isEqualTo(Intent.KNOWLEDGE);
+        verifyNoInteractions(llmClient);
+    }
+
+    @Test
+    void mixedStructuredScoresSendDecisionToLlmEvenWhenReasonTextLooksSingleDomain() {
+        RuleBasedRouter mockedRouter = org.mockito.Mockito.mock(RuleBasedRouter.class);
+        when(mockedRouter.route(anyString(), org.mockito.ArgumentMatchers.any()))
+                .thenReturn(new RoutingDecision(
+                        Intent.KNOWLEDGE, 0.95,
+                        "rule:knowledge=1",
+                        List.of(),
+                        new RoutingDecision.DomainScores(0, 0, 1, 1),
+                        false,
+                        RoutingDecision.Source.RULE));
+        when(llmClient.available()).thenReturn(false);
+        HybridIntentClassifier structured =
+                new HybridIntentClassifier(llmClient, mockedRouter, promptLoader, new ObjectMapper());
+
+        RoutingDecision decision = structured.classify("订单和政策一起问");
+
+        assertThat(decision.intent()).isEqualTo(Intent.KNOWLEDGE);
+        verify(llmClient).available();
+    }
+
+    @Test
     void includesSlotSummaryAndRecentHistoryInSupervisorInput() {
         when(llmClient.available()).thenReturn(true);
         when(promptLoader.get("supervisor")).thenReturn("supervisor-prompt");

@@ -2,6 +2,7 @@ package com.support.agent.agent;
 
 import com.support.agent.model.dto.chat.Citation;
 import com.support.agent.model.enums.AgentType;
+import com.support.agent.model.enums.PendingClarification;
 import java.util.List;
 import lombok.Builder;
 
@@ -14,7 +15,8 @@ public record AgentResponse(
         String approvalNo,
         String refundNo,
         List<String> toolsUsed,
-        GuardrailFacts guardrailFacts) {
+        GuardrailFacts guardrailFacts,
+        PendingClarification pendingClarification) {
 
     public AgentResponse {
         citations = citations == null ? List.of() : List.copyOf(citations);

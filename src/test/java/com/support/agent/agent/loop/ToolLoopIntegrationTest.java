@@ -145,6 +145,26 @@ class ToolLoopIntegrationTest {
     }
 
     @Test
+    void rewordedOrderNumberPromptStillCarriesPendingClarification() {
+        chatModel.enqueue(AiMessage.from("方便说下您的单号吗？我马上帮您查。"));
+        String conversationId = "test-tool-loop-pending-" + UUID.randomUUID();
+
+        ChatResponse first = orchestrator.chat(new ChatRequest("CUST-001", conversationId, "帮我查一下订单"));
+
+        assertThat(first.intent()).isEqualTo(Intent.ORDER);
+        assertThat(conversationContextStore.get(conversationId).pendingClarification())
+                .isEqualTo(com.support.agent.model.enums.PendingClarification.AWAITING_ORDER_NO);
+
+        chatModel.enqueue(AiMessage.from(toolRequest("call-1", "listCustomerOrders", "{}")));
+        chatModel.enqueue(AiMessage.from("您最近的订单是 ORD-2026001。"));
+        ChatResponse second = orchestrator.chat(new ChatRequest("CUST-001", conversationId, "到哪了？"));
+
+        assertThat(second.intent()).isEqualTo(Intent.ORDER);
+        assertThat(second.ticketNo()).isEqualTo(first.ticketNo());
+        assertThat(second.toolsUsed()).contains("listCustomerOrders()");
+    }
+
+    @Test
     void refundToolLoopDraftUpdatesConversationOrderSlot() {
         String orderNo = createDeliveredOrder();
         chatModel.enqueue(AiMessage.from(toolRequest(

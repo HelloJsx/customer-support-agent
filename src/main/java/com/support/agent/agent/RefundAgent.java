@@ -11,6 +11,7 @@ import com.support.agent.config.PromptLoader;
 import com.support.agent.model.dto.refund.RefundDraftView;
 import com.support.agent.model.dto.refund.RefundEligibilityView;
 import com.support.agent.model.enums.AgentType;
+import com.support.agent.model.enums.PendingClarification;
 import com.support.agent.model.enums.RefundStatus;
 import com.support.agent.service.RefundService;
 import com.support.agent.tool.RefundTool;
@@ -104,6 +105,7 @@ public class RefundAgent implements SupportAgent {
             return AgentResponse.builder()
                     .agent(AgentType.REFUND)
                     .content("请提供需要退款的订单号（形如 ORD-2026001），我先为您判断退款资格。")
+                    .pendingClarification(PendingClarification.AWAITING_REFUND_ORDER_NO)
                     .build();
         }
 

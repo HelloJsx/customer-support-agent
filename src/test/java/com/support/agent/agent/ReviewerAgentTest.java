@@ -37,6 +37,21 @@ class ReviewerAgentTest {
     }
 
     @Test
+    void reviewPreservesPendingClarificationFromDraft() {
+        AgentContext context = context(Intent.ORDER);
+        AgentResponse draft = AgentResponse.builder()
+                .agent(AgentType.ORDER)
+                .content("方便说下您的单号吗？")
+                .pendingClarification(com.support.agent.model.enums.PendingClarification.AWAITING_ORDER_NO)
+                .build();
+
+        AgentResponse reviewed = reviewerAgent.review(context, draft);
+
+        assertThat(reviewed.pendingClarification())
+                .isEqualTo(com.support.agent.model.enums.PendingClarification.AWAITING_ORDER_NO);
+    }
+
+    @Test
     void violationDetectsRefundClaimedAsExecuted() {
         AgentContext context = context(Intent.REFUND);
         AgentResponse draft = AgentResponse.builder()

@@ -14,8 +14,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -35,7 +33,6 @@ public class HybridIntentClassifier implements IntentClassifier {
 
     private static final double DIRECT_RULE_CONFIDENCE = 0.9;
     private static final int MAX_HISTORY_MESSAGES = 6;
-    private static final Pattern DOMAIN_COUNT = Pattern.compile("(?:escalation|refund|order|knowledge)=(\\d+)");
     private static final Set<Intent> PARALLEL_ALLOWED = EnumSet.of(Intent.ORDER, Intent.KNOWLEDGE);
 
     private final LlmClient llmClient;
@@ -65,28 +62,19 @@ public class HybridIntentClassifier implements IntentClassifier {
     }
 
     private boolean isDirectRule(RoutingDecision decision) {
+        if (decision.source() != RoutingDecision.Source.RULE) {
+            return false;
+        }
         if (decision.intent() == Intent.UNKNOWN || decision.confidence() < DIRECT_RULE_CONFIDENCE) {
             return false;
         }
         if (!decision.parallelIntents().isEmpty()) {
             return false;
         }
-        String reason = decision.reason() == null ? "" : decision.reason();
-        if (reason.contains("context=")) {
+        if (decision.contextCarried()) {
             return false;
         }
-        return positiveDomains(reason) <= 1;
-    }
-
-    private int positiveDomains(String reason) {
-        Matcher matcher = DOMAIN_COUNT.matcher(reason);
-        int count = 0;
-        while (matcher.find()) {
-            if (Integer.parseInt(matcher.group(1)) > 0) {
-                count++;
-            }
-        }
-        return count;
+        return decision.domainScores().positiveDomains() <= 1;
     }
 
     private String supervisorInput(String message, ConversationContextState state, List<ChatMessage> history) {
@@ -128,7 +116,8 @@ public class HybridIntentClassifier implements IntentClassifier {
             double confidence = Math.max(0.0, Math.min(1.0, node.path("confidence").asDouble(0.85)));
             String reason = node.path("reason").asText("llm");
             List<Intent> parallel = parseParallel(node.path("parallelIntents"), intent);
-            return Optional.of(new RoutingDecision(intent, confidence, "llm:" + reason, parallel));
+            return Optional.of(new RoutingDecision(intent, confidence, "llm:" + reason, parallel,
+                    RoutingDecision.DomainScores.none(), false, RoutingDecision.Source.LLM));
         } catch (Exception ex) {
             log.debug("Invalid supervisor JSON: {}", ex.getMessage());
             return Optional.empty();

@@ -118,6 +118,7 @@ public class ReviewerAgent {
                 .refundNo(draft.refundNo())
                 .toolsUsed(draft.toolsUsed())
                 .guardrailFacts(draft.guardrailFacts())
+                .pendingClarification(draft.pendingClarification())
                 .build();
     }
 

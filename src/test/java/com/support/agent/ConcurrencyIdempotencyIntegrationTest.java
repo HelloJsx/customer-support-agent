@@ -162,6 +162,48 @@ class ConcurrencyIdempotencyIntegrationTest {
     }
 
     @Test
+    void concurrentTurnsOnSameTicketGetUniqueSequentialTraceNumbers() throws Exception {
+        String conversationId = "conv-trace-" + UUID.randomUUID();
+        conversationService.getOrCreate(conversationId, "CUST-001");
+        int workers = 4;
+
+        ExecutorService executor = Executors.newFixedThreadPool(workers);
+        CountDownLatch start = new CountDownLatch(1);
+        List<ChatResponse> responses = new ArrayList<>();
+        try {
+            List<Future<ChatResponse>> futures = new ArrayList<>();
+            for (int i = 0; i < workers; i++) {
+                futures.add(executor.submit(() -> {
+                    start.await();
+                    return orchestrator.chat(new ChatRequest(
+                            "CUST-001", conversationId, "订单 ORD-2026001 到哪了？"));
+                }));
+            }
+            start.countDown();
+            for (Future<ChatResponse> future : futures) {
+                responses.add(future.get(20, TimeUnit.SECONDS));
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+
+        String ticketNo = responses.get(0).ticketNo();
+        assertThat(responses).extracting(ChatResponse::ticketNo).containsOnly(ticketNo);
+        List<com.support.agent.model.dto.chat.AgentStepView> traces = ticketService.detail(ticketNo).traces();
+        List<Integer> stepNos = traces.stream()
+                .map(com.support.agent.model.dto.chat.AgentStepView::stepNo)
+                .sorted()
+                .toList();
+        assertThat(stepNos).doesNotHaveDuplicates();
+        assertThat(stepNos).containsExactlyElementsOf(
+                java.util.stream.IntStream.rangeClosed(1, stepNos.size()).boxed().toList());
+        assertThat(traces.stream()
+                .map(com.support.agent.model.dto.chat.AgentStepView::turnNo)
+                .distinct()
+                .count()).isEqualTo(workers);
+    }
+
+    @Test
     void concurrentRefundDraftsAcrossTicketsForSameOrderShareSingleOpenDraft() throws Exception {
         String orderNo = createDeliveredOrder();
         String convA = "conv-refund-a-" + UUID.randomUUID();

@@ -44,23 +44,23 @@ flowchart LR
 ## 2. 一次对话的处理顺序
 
 1. `ConversationService` 获取/创建会话，校验会话归属。
-2. `ConversationMemoryService` 写入用户消息并读取最近上下文；`ConversationContextStore` 读取会话结构化槽位（`lastOrderNo` / `lastIntent` / `pendingClarification` / `activeTicketIdByDomain`），当前消息显式订单号优先写入槽位。
+2. `ConversationMemoryService` 读取最近上下文（当前用户消息尚未写入持久记忆，而是拼在发给 Agent 的本轮历史末尾）；`ConversationContextStore` 读取会话结构化槽位（`lastOrderNo` / `lastIntent` / `pendingClarification` / `activeTicketIdByDomain`），当前消息显式订单号优先写入槽位。
 3. `HybridIntentClassifier` 路由：
    - 高置信单一明确规则直接放行，跳过 Supervisor LLM 调用；低置信、混合意图与承接句再调用 `supervisor.md`，输入附带槽位摘要与最近若干轮压缩历史；解析失败自动回退规则。
-   - `RuleBasedRouter` 基于关键词与订单号打分；存在 `pendingClarification` 且当前句无明显新意图（如仅回复订单号）时保持原业务意图；`ESCALATION` 仅匹配“转人工/人工客服/人工服务/找人工”等短语而不误伤“人工审批”；无法匹配时返回 `UNKNOWN`。
+   - `RuleBasedRouter` 基于关键词与订单号打分，并通过 `RoutingDecision` 的结构化字段（`domainScores`、`contextCarried`、`source`）传递路由依据；存在 `pendingClarification` 且当前句无明显新意图（如仅回复订单号）时保持原业务意图；`ESCALATION` 仅匹配“转人工/人工客服/人工服务/找人工”等短语而不误伤“人工审批”；无法匹配时返回 `UNKNOWN`。
 4. `TicketService` 按意图/业务域查找可复用工单或创建独立工单（REFUND、ESCALATION、KNOWLEDGE/ORDER/UNKNOWN 各自隔离，不再跨类型复用同一活跃工单）。
-5. 持久化用户消息。
+5. 组装 `AgentContext`（不写用户消息、不写 trace），进入专家 Agent 分发。
 6. `ParallelAgentDispatcher` 按意图分发到专家 Agent（专家只读即可并行的 `ORDER` / `KNOWLEDGE` 副意图使用虚拟线程并行，`REFUND` / `ESCALATION` 只作为主意图且写操作保持在调用线程事务内）：
    - `KnowledgeAgent`：知识文档按 Markdown 标题层级切 chunk（携带 `headingPath` / `chunkIndex`），关键词检索使用内存 BM25（IDF + 停用词过滤 + 绝对最低分阈值），向量可用时与向量召回以 RRF 融合去重，最终按“每文档最多 2 段 + 全局 topK”返回；回答只保留正文实际 `[n]` 引用的 citation 并重排编号，越界编号剔除，声称“暂无资料”时清空引用。运行时检索基于 `knowledge_documents` 中 `PUBLISHED` 文档构建的不可变索引快照；启动时从 classpath `*.md` 补齐缺失种子，发布/下架后即时重建快照（无需重启）。
    - 知识库运营由 `KnowledgeDocumentService` 提供（`/api/v1/knowledge/documents`）：草稿新增/编辑、发布、下架与草稿检索预览；仅 `ADMIN` 可写，`AGENT` / `ADMIN` / `SERVICE` 可读/预览。发布或下架后同步刷新 BM25 快照，向量可用时异步重建批次。全量 `reindex` 先以新 `indexBatch` 写入新向量批次，再切换 `knowledge_index_state.active_batch`，最后清理旧批次，期间旧批次持续可查、无空窗；`EmbeddingModel` 不可用时直接返回含 `AI_ENABLED=true` / docker 配置说明的友好错误，不改动旧索引。
    - `OrderAgent`：解析订单号（当前消息显式单号优先，其次会话槽位 `lastOrderNo`），调用订单/物流服务。
    - `RefundAgent`：校验资格，创建退款草稿和审批单（绝不执行退款）；订单号同样支持槽位继承。
    - `EscalationAgent`：标记工单升级到人工队列。
-   - `ClarificationAgent`：处理 `UNKNOWN` 意图，输出澄清追问模板，不盲目升级人工、不编造知识回答；回复要求提供订单号时记录 `pendingClarification` 供下一轮承接。
+   - `ClarificationAgent`：处理 `UNKNOWN` 意图，输出澄清追问模板，不盲目升级人工、不编造知识回答；`OrderAgent` / `RefundAgent` 在需要用户补充订单号时通过 `AgentResponse.pendingClarification` 结构化返回待补充槽位，不再根据回复文本关键词推断。
    - 开启 `AGENT_TOOL_LOOP_ENABLED=true` 时，Order / Refund / Escalation 通过 LangChain4j 工具循环调用服务端绑定的 `@Tool`；工具调用运行在共享的上下文传播虚拟线程执行器上，同一轮多个工具请求并发执行并按请求顺序回填结果，单工具受 `app.agent.tool-timeout`（默认 `10s`，同一轮共享截止时间）约束，整次请求受 `app.agent.max-tool-calls`（默认 `16`）预算限制；失败、超时、超预算或无有效业务结果时回退确定性逻辑。工具返回内容会以 `<untrusted_data>...</untrusted_data>` 边界包裹并转义伪造标签。
    并行结果合并时主意图答案优先，按空白段落归一化去重，未命中知识库（无引用且为“暂无资料”话术）的 `KNOWLEDGE` 副回复不会拼接进主答案；参与本轮且成功贡献内容/引用的有效意图集合会传给 Reviewer，使知识引用护栏同样覆盖并行副意图。
 7. `ReviewerAgent` 依据本轮有效意图（主意图 + 成功贡献的并行副意图）与合并后的 `GuardrailFacts` 做确定性护栏检查（敏感操作、退款措辞、引用缺失/越界），可用 LLM 做有限轮修正。
-8. 持久化 Agent 回复、更新工单状态、写入会话记忆，并在短事务提交后保存会话槽位（`lastOrderNo` / `lastIntent` / `pendingClarification` / `activeTicketIdByDomain`）。
+8. 短事务内先锁会话行、再锁工单行（`AgentTraceService.allocateTurn` 在锁内用 `MAX+1` 一次性分配本轮 `turn_no` 与起始 `step_no`），将用户消息与 Agent 回复、全部 `agent_traces`、工单状态更新放在同一事务中原子提交；事务提交后再调用 `ConversationMemoryService.addTurn` 追加本轮用户+助手记忆并保存会话槽位（`lastOrderNo` / `lastIntent` / `pendingClarification` / `activeTicketIdByDomain`）。分发或持久化失败时不会留下无回复的用户消息或记忆条目。
 9. 返回 `ChatResponse`（或经 SSE 输出 `meta` / `token` / `done`，按需附带 `progress` / `replace` 事件），包含完整 `trace`。
 10. 并行 Agent、工具循环并发工具与 SSE 流式服务统一使用 `AsyncContextPropagation.newVirtualThreadExecutor()`（自动传播 MDC `traceId` 与 Spring `SecurityContext`），并行 Agent 与工具任务额外用 `LlmUsageService.wrap` 显式携带请求级用量 collector；超时晚到任务在 collector `flush` 关闭后被忽略，不会污染后续请求。
 11. 可观测性：接入 Micrometer Tracing + OpenTelemetry（`micrometer-tracing-bridge-otel`，OTLP 导出由 `OTEL_TRACING_EXPORT_ENABLED` / `MANAGEMENT_OTLP_TRACING_ENDPOINT` 控制，默认仅进程内记录）；`TraceSpans` 为 `agent.dispatch`、`llm.complete`、`llm.stream`、`llm.tool_loop`、`tool.execute`、`knowledge.vector_search`、`logistics.query`、`refund.gateway_execute` 创建 span 并附加 Agent/模型/Prompt 版本/token/工具名/结果数等标签；`llm_usage` 记录 `prompt_version` 与 `latency_ms`（V11）。
@@ -72,7 +72,7 @@ SSE 流式一致性策略：
 - 已直推的场景如果 Reviewer 改写导致最终答案变化，发送 `replace` 事件（`{"content": "<最终答案>"}`）要求客户端全量替换；若流式调用在已输出部分内容后超时/失败，会向 token 流续接统一的“回复生成中断”兜底话术，保证客户端拼接结果与最终答案、入库内容一致。
 - 超时预算：`app.agent.stream-timeout`（整条流式链路预算，默认 110s）与 `app.agent.sse-timeout`（SseEmitter 超时，默认 120s）协同配置，单次流式 LLM 等待时间取 `app.ai.timeout` 与剩余链路预算的较小值。
 
-每个步骤都会写入 `agent_traces`：`turn_no`（每次对话请求递增）、`step_no`（按工单单调递增，SQL `MAX` 计算，不再每轮重置为 1）、`agent`、`action`、输入/输出摘要（写库前截断到 1000 字符）、`decision`、耗时与创建时间；`AgentStepView` / `TicketService.detail().traces` 返回 `stepNo`、`turnNo`、`inputSummary`、`outputSummary`、`createdAt`。并行调度额外记录 `parallel_agent` 步骤。工具循环与确定性 Agent 的真实工具调用都会记录实际耗时与结果摘要（确定性服务调用也写入 `ToolInvocation` 捕获）；工具循环执行工具后超轮次/失败回退时，已执行调用会同时补入 `toolsUsed` 与 `tool_call` trace。`draft_answer` 耗时取主 Agent 实际运行耗时并扣除本轮工具调用耗时（不包含并行副 Agent 等待与工具执行时间）；`review_answer` 记录 Reviewer 最终看到的输入（revise 后的文本）。
+每个步骤都会写入 `agent_traces`：`turn_no`（每次对话请求递增）、`step_no`（按工单单调递增，在工单行悲观锁内用 SQL `MAX` 一次性分配，不再每轮重置为 1；V12 唯一索引 `uk_agent_traces_ticket_step(ticket_id, step_no)` 兜底防重号）、`agent`、`action`、输入/输出摘要（写库前截断到 1000 字符）、`decision`、耗时与创建时间；`AgentStepView` / `TicketService.detail().traces` 返回 `stepNo`、`turnNo`、`inputSummary`、`outputSummary`、`createdAt`。并行调度额外记录 `parallel_agent` 步骤。工具循环与确定性 Agent 的真实工具调用都会记录实际耗时与结果摘要（确定性服务调用也写入 `ToolInvocation` 捕获）；工具循环执行工具后超轮次/失败回退时，已执行调用会同时补入 `toolsUsed` 与 `tool_call` trace。`draft_answer` 耗时取主 Agent 实际运行耗时并扣除本轮工具调用耗时（不包含并行副 Agent 等待与工具执行时间）；`review_answer` 记录 Reviewer 最终看到的输入（revise 后的文本）。
 
 ### 2.1 事务边界与用量统计
 

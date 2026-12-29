@@ -41,6 +41,19 @@ public class ConversationMemoryService {
         });
     }
 
+    /**
+     * Appends a completed user/assistant turn in one locked step so a failed request never leaves
+     * an unanswered user message in memory.
+     */
+    public void addTurn(String conversationId, String userContent, String assistantContent) {
+        conversationMemoryLock.execute(conversationId, () -> {
+            ChatMemory memory = memory(conversationId);
+            memory.add(UserMessage.from(userContent));
+            memory.add(AiMessage.from(assistantContent));
+            return null;
+        });
+    }
+
     public void clear(String conversationId) {
         conversationMemoryLock.execute(conversationId, () -> {
             memory(conversationId).clear();

@@ -1,9 +1,11 @@
 package com.support.agent.service;
 
+import com.support.agent.common.exception.BusinessException;
 import com.support.agent.model.dto.chat.AgentStepView;
 import com.support.agent.model.entity.AgentTrace;
 import com.support.agent.model.enums.AgentType;
 import com.support.agent.repository.AgentTraceRepository;
+import com.support.agent.repository.TicketRepository;
 import java.util.List;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
@@ -17,6 +19,7 @@ public class AgentTraceService {
     private static final int SUMMARY_LIMIT = 1000;
 
     private final AgentTraceRepository agentTraceRepository;
+    private final TicketRepository ticketRepository;
 
     @Transactional
     public AgentStepView record(UUID ticketId, String conversationId, int stepNo, AgentType agent,
@@ -45,6 +48,20 @@ public class AgentTraceService {
         return AgentStepView.from(trace);
     }
 
+    /**
+     * Allocates the next turn and step numbers while holding a row lock on the ticket, so
+     * concurrent requests targeting the same ticket cannot read the same max value. Callers must
+     * be inside a transaction; the lock is held until it commits (keep LLM calls outside).
+     */
+    @Transactional
+    public TraceTurn allocateTurn(UUID ticketId) {
+        ticketRepository.findByIdForUpdate(ticketId)
+                .orElseThrow(() -> BusinessException.notFound("工单不存在: " + ticketId));
+        int turnNo = agentTraceRepository.maxTurnNo(ticketId) + 1;
+        int stepNo = agentTraceRepository.maxStepNo(ticketId) + 1;
+        return new TraceTurn(turnNo, stepNo);
+    }
+
     @Transactional(readOnly = true)
     public int nextStepNo(UUID ticketId) {
         return agentTraceRepository.maxStepNo(ticketId) + 1;
@@ -59,7 +76,8 @@ public class AgentTraceService {
     public AgentStepView recordNext(UUID ticketId, String conversationId, AgentType agent,
                                     String action, String inputSummary, String outputSummary,
                                     String decision, long latencyMs) {
-        return record(ticketId, conversationId, nextTurnNo(ticketId), nextStepNo(ticketId),
+        TraceTurn turn = allocateTurn(ticketId);
+        return record(ticketId, conversationId, turn.turnNo(), turn.startStepNo(),
                 agent, action, inputSummary, outputSummary, decision, latencyMs);
     }
 
@@ -75,5 +93,8 @@ public class AgentTraceService {
             return text;
         }
         return text.substring(0, SUMMARY_LIMIT);
+    }
+
+    public record TraceTurn(int turnNo, int startStepNo) {
     }
 }

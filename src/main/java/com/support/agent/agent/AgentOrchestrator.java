@@ -25,6 +25,7 @@ import com.support.agent.service.ConversationService;
 import com.support.agent.service.LlmUsageService;
 import com.support.agent.service.TicketService;
 import dev.langchain4j.data.message.ChatMessage;
+import dev.langchain4j.data.message.UserMessage;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
@@ -107,7 +108,7 @@ public class AgentOrchestrator {
             if (persisted == null) {
                 throw new IllegalStateException("Failed to persist chat response");
             }
-            conversationContextStore.save(prepared.conversationId(), persisted.contextState());
+            completeTurn(prepared.conversationId(), request.message(), persisted);
             return persisted.response();
         } finally {
             flushUsage(usageTicketId, usageConversationId);
@@ -165,7 +166,7 @@ public class AgentOrchestrator {
             if (persisted == null) {
                 throw new IllegalStateException("Failed to persist chat response");
             }
-            conversationContextStore.save(prepared.conversationId(), persisted.contextState());
+            completeTurn(prepared.conversationId(), request.message(), persisted);
             ChatResponse response = persisted.response();
             String finalAnswer = response.answer();
             if (directStreaming) {
@@ -184,6 +185,11 @@ public class AgentOrchestrator {
             flushUsage(usageTicketId, usageConversationId);
             llmUsageService.clear();
         }
+    }
+
+    private void completeTurn(String conversationId, String userMessage, Persisted persisted) {
+        conversationMemoryService.addTurn(conversationId, userMessage, persisted.response().answer());
+        conversationContextStore.save(conversationId, persisted.contextState());
     }
 
     private DispatchOutcome dispatchWithSpan(Prepared prepared) {
@@ -212,7 +218,7 @@ public class AgentOrchestrator {
         }
         if (preparation.humanResponse() != null) {
             return new Prepared(preparation.conversationId(), request, null, null, null,
-                    ConversationContextState.empty(), preparation.humanResponse(), 0, new ArrayList<>());
+                    ConversationContextState.empty(), preparation.humanResponse(), 0);
         }
 
         ConversationContextState contextState = conversationContextStore.get(preparation.conversationId());
@@ -239,7 +245,6 @@ public class AgentOrchestrator {
     private ConversationPreparation prepareConversation(ChatRequest request) {
         Conversation conversation = conversationService.getOrCreate(request.conversationId(), request.customerNo());
         String conversationId = conversation.getId();
-        conversationMemoryService.addUserMessage(conversationId, request.message());
         List<ChatMessage> history = conversationMemoryService.history(conversationId);
 
         Optional<Ticket> humanTicket = ticketService.findHumanHandledActiveTicket(conversationId);
@@ -247,7 +252,11 @@ public class AgentOrchestrator {
             ChatResponse human = handleHumanHandled(humanTicket.get(), conversationId, request);
             return new ConversationPreparation(conversationId, List.of(), human);
         }
-        return new ConversationPreparation(conversationId, history, null);
+        // The current user message is only added to durable memory after the reply is persisted;
+        // agents still receive a turn history ending with it.
+        List<ChatMessage> turnHistory = new ArrayList<>(history);
+        turnHistory.add(UserMessage.from(request.message()));
+        return new ConversationPreparation(conversationId, List.copyOf(turnHistory), null);
     }
 
     private Prepared attachTicket(ChatRequest request, ConversationPreparation preparation,
@@ -258,15 +267,6 @@ public class AgentOrchestrator {
         String conversationId = preparation.conversationId();
         Ticket ticket = ticketService.findOrCreateActiveTicket(
                 conversationId, request.customerNo(), routing.intent(), request.message());
-        ticketService.appendMessage(
-                ticket.getId(), conversationId, MessageRole.USER, request.message(), List.of(), null);
-
-        int turnNo = agentTraceService.nextTurnNo(ticket.getId());
-        int startStepNo = agentTraceService.nextStepNo(ticket.getId());
-        List<AgentStepView> steps = new ArrayList<>();
-        steps.add(agentTraceService.record(
-                ticket.getId(), conversationId, turnNo, startStepNo, AgentType.SUPERVISOR, "classify_intent",
-                request.message(), routing.intent().name(), routing.intent().name(), routeLatency));
 
         Consumer<String> tokenSink = null;
         if (listener != null && isSafeToStreamDirectly(routing.intent(), routing.parallelIntents())) {
@@ -292,7 +292,7 @@ public class AgentOrchestrator {
                 .streamDeadlineNanos(streamDeadlineNanos)
                 .toolInvocationSink(new CopyOnWriteArrayList<>())
                 .build();
-        return new Prepared(conversationId, request, routing, ticket, context, contextState, null, turnNo, steps);
+        return new Prepared(conversationId, request, routing, ticket, context, contextState, null, routeLatency);
     }
 
     /**
@@ -326,9 +326,21 @@ public class AgentOrchestrator {
         Ticket ticket = prepared.ticket();
         String conversationId = prepared.conversationId();
         String userMessage = prepared.request().message();
-        int turnNo = prepared.turnNo();
-        List<AgentStepView> steps = prepared.steps();
         AgentResponse draft = outcome.response();
+
+        // Lock conversation (then ticket) and write the user message only together with its reply.
+        // A failed dispatch therefore leaves neither an orphan user message nor a memory entry.
+        conversationService.touch(conversationId, userMessage);
+        AgentTraceService.TraceTurn turn = agentTraceService.allocateTurn(ticket.getId());
+        int turnNo = turn.turnNo();
+        List<AgentStepView> steps = new ArrayList<>();
+        StepCounter counter = new StepCounter(turn.startStepNo());
+        ticketService.appendMessage(
+                ticket.getId(), conversationId, MessageRole.USER, userMessage, List.of(), null);
+        steps.add(agentTraceService.record(
+                ticket.getId(), conversationId, turnNo, counter.next(), AgentType.SUPERVISOR, "classify_intent",
+                userMessage, prepared.routing().intent().name(), prepared.routing().intent().name(),
+                prepared.routeLatencyMs()));
 
         List<ToolInvocation> capturedInvocations = prepared.context().capturedToolInvocations();
         Set<ToolInvocation> consumedActual = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -336,8 +348,6 @@ public class AgentOrchestrator {
         List<ToolInvocation> unconsumedInvocations = new ArrayList<>();
         long primaryToolLatencyMs = 0L;
 
-        int nextStepNo = agentTraceService.nextStepNo(ticket.getId());
-        StepCounter counter = new StepCounter(nextStepNo);
         if (outcome.parallel()) {
             for (AgentRun run : outcome.runs()) {
                 String output = run.response() == null
@@ -415,8 +425,6 @@ public class AgentOrchestrator {
         ticketService.appendMessage(
                 ticket.getId(), conversationId, MessageRole.ASSISTANT,
                 reviewed.content(), reviewed.citations(), reviewed.agent().name());
-        conversationMemoryService.addAssistantMessage(conversationId, reviewed.content());
-        conversationService.touch(conversationId, userMessage);
         updateTicketStatus(ticket, prepared.routing().intent(), reviewed);
 
         ConversationContextState nextState = nextContextState(prepared, ticket, reviewed);
@@ -485,31 +493,12 @@ public class AgentOrchestrator {
         }
         Intent intent = prepared.routing().intent();
         Intent lastIntent = intent == Intent.UNKNOWN ? current.lastIntent() : intent;
-        PendingClarification pending = pendingClarificationFor(intent, reviewed.content());
+        PendingClarification pending = reviewed.pendingClarification();
         return current
                 .withLastOrderNo(lastOrderNo)
                 .withLastIntent(lastIntent)
                 .withPendingClarification(pending)
                 .withActiveTicket(ticket.getIntent(), ticket.getId().toString());
-    }
-
-    private PendingClarification pendingClarificationFor(Intent intent, String content) {
-        if (!StringUtils.hasText(content) || !content.contains("订单号")) {
-            return null;
-        }
-        boolean asksToProvide = content.contains("请提供")
-                || content.contains("请告知")
-                || content.contains("麻烦提供");
-        if (!asksToProvide) {
-            return null;
-        }
-        if (intent == Intent.REFUND) {
-            return PendingClarification.AWAITING_REFUND_ORDER_NO;
-        }
-        if (intent == Intent.ORDER) {
-            return PendingClarification.AWAITING_ORDER_NO;
-        }
-        return null;
     }
 
     private AgentResponse reviewWithCorrection(UUID ticketId, String conversationId, int turnNo,
@@ -554,6 +543,7 @@ public class AgentOrchestrator {
                 .refundNo(response.refundNo())
                 .toolsUsed(response.toolsUsed())
                 .guardrailFacts(response.guardrailFacts())
+                .pendingClarification(response.pendingClarification())
                 .build();
     }
 
@@ -567,14 +557,13 @@ public class AgentOrchestrator {
     }
 
     private ChatResponse handleHumanHandled(Ticket ticket, String conversationId, ChatRequest request) {
+        conversationService.touch(conversationId, request.message());
+        conversationMemoryService.addUserMessage(conversationId, request.message());
         ticketService.appendMessage(ticket.getId(), conversationId, MessageRole.USER,
                 request.message(), List.of(), null);
-        int turnNo = agentTraceService.nextTurnNo(ticket.getId());
-        int stepNo = agentTraceService.nextStepNo(ticket.getId());
-        AgentStepView step = agentTraceService.record(
-                ticket.getId(), conversationId, turnNo, stepNo, AgentType.HUMAN, "human_pending",
+        AgentStepView step = agentTraceService.recordNext(
+                ticket.getId(), conversationId, AgentType.HUMAN, "human_pending",
                 request.message(), "handled_by:" + ticket.getHandledBy(), "handled_by_human", 0);
-        conversationService.touch(conversationId, request.message());
         String answer = "当前会话已由人工客服 " + ticket.getHandledBy() + " 接管，请等待人工回复。";
         return new ChatResponse(
                 conversationId,
@@ -653,8 +642,7 @@ public class AgentOrchestrator {
             AgentContext context,
             ConversationContextState contextState,
             ChatResponse humanResponse,
-            int turnNo,
-            List<AgentStepView> steps) {
+            long routeLatencyMs) {
     }
 
     private record Persisted(ChatResponse response, ConversationContextState contextState) {

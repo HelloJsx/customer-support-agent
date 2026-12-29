@@ -214,6 +214,8 @@ public class ParallelAgentDispatcher {
         String approvalNo = primary.approvalNo();
         String refundNo = primary.refundNo();
         GuardrailFacts facts = primary.guardrailFacts();
+        com.support.agent.model.enums.PendingClarification pendingClarification =
+                primary.pendingClarification();
         LinkedHashSet<Intent> effectiveIntents = new LinkedHashSet<>();
         if (primaryRun.intent() != null) {
             effectiveIntents.add(primaryRun.intent());
@@ -238,6 +240,9 @@ public class ParallelAgentDispatcher {
                 refundNo = extra.refundNo();
             }
             facts = facts.merge(extra.guardrailFacts());
+            if (pendingClarification == null) {
+                pendingClarification = extra.pendingClarification();
+            }
             if (!skipContent) {
                 appendUniqueParagraphs(extra.content(), paragraphs, seenParagraphs);
                 if (run.intent() != null && (StringUtils.hasText(extra.content())
@@ -256,6 +261,7 @@ public class ParallelAgentDispatcher {
                 .refundNo(refundNo)
                 .toolsUsed(new ArrayList<>(toolsUsed))
                 .guardrailFacts(facts)
+                .pendingClarification(pendingClarification)
                 .build();
         return new MergedResult(response, List.copyOf(effectiveIntents));
     }

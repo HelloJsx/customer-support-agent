@@ -125,6 +125,18 @@ class AgentContractTest {
         assertThat(response.agent()).isEqualTo(AgentType.ORDER);
         assertThat(response.content()).contains("请提供您的订单号");
         assertThat(response.toolsUsed()).isEmpty();
+        assertThat(response.pendingClarification())
+                .isEqualTo(com.support.agent.model.enums.PendingClarification.AWAITING_ORDER_NO);
+    }
+
+    @Test
+    void refundAgentAsksForOrderNumberWithStructuredPendingClarification() {
+        AgentResponse response = refundAgent().handle(
+                context(Intent.REFUND, "我要退款", UUID.randomUUID()));
+
+        assertThat(response.content()).contains("订单号");
+        assertThat(response.pendingClarification())
+                .isEqualTo(com.support.agent.model.enums.PendingClarification.AWAITING_REFUND_ORDER_NO);
     }
 
     @Test

@@ -89,7 +89,8 @@ public class RuleBasedRouter {
             intent = Intent.KNOWLEDGE;
             max = knowledge;
         } else {
-            return new RoutingDecision(Intent.UNKNOWN, 0.3, "rule:fallback");
+            return new RoutingDecision(Intent.UNKNOWN, 0.3, "rule:fallback", List.of(),
+                    RoutingDecision.DomainScores.none(), false, RoutingDecision.Source.RULE);
         }
 
         int total = escalation + refund + order + knowledge;
@@ -102,7 +103,9 @@ public class RuleBasedRouter {
         if (!parallel.isEmpty()) {
             reason = reason + parallelSuffix(parallel);
         }
-        return new RoutingDecision(intent, round(confidence), reason, parallel);
+        return new RoutingDecision(intent, round(confidence), reason, parallel,
+                new RoutingDecision.DomainScores(escalation, refund, order, knowledge),
+                false, RoutingDecision.Source.RULE);
     }
 
     private RoutingDecision contextDecision(Intent intent, String clarificationTag,
@@ -115,7 +118,9 @@ public class RuleBasedRouter {
         }
         // Kept below the high-confidence direct-rule threshold so an LLM supervisor (when
         // available) can still weigh in on follow-up turns.
-        return new RoutingDecision(intent, 0.85, reason, parallel);
+        return new RoutingDecision(intent, 0.85, reason, parallel,
+                new RoutingDecision.DomainScores(escalation, refund, order, knowledge),
+                true, RoutingDecision.Source.RULE);
     }
 
     private List<Intent> parallelFor(Intent intent, int order, int knowledge) {

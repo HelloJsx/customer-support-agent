@@ -128,6 +128,23 @@ class RuleBasedRouterTest {
     }
 
     @Test
+    void exposesStructuredDomainScoresAndContextFlag() {
+        RoutingDecision direct = router.route("我要退款，订单 ORD-2026001");
+        assertThat(direct.source()).isEqualTo(RoutingDecision.Source.RULE);
+        assertThat(direct.contextCarried()).isFalse();
+        assertThat(direct.domainScores().refund()).isPositive();
+        assertThat(direct.domainScores().order()).isPositive();
+        assertThat(direct.domainScores().positiveDomains()).isEqualTo(2);
+
+        ConversationContextState state = ConversationContextState.empty()
+                .withLastIntent(Intent.REFUND)
+                .withPendingClarification(PendingClarification.AWAITING_REFUND_ORDER_NO);
+        RoutingDecision contextual = router.route("ORD-2026001", state);
+        assertThat(contextual.contextCarried()).isTrue();
+        assertThat(contextual.domainScores().positiveDomains()).isEqualTo(1);
+    }
+
+    @Test
     void explicitNewRequestOverridesPendingClarification() {
         ConversationContextState state = ConversationContextState.empty()
                 .withLastIntent(Intent.REFUND)

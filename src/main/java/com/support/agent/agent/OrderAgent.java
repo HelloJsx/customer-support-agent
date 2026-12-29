@@ -15,6 +15,7 @@ import com.support.agent.model.dto.order.LogisticsView;
 import com.support.agent.model.dto.order.OrderView;
 import com.support.agent.model.enums.AgentType;
 import com.support.agent.model.enums.OrderStatus;
+import com.support.agent.model.enums.PendingClarification;
 import com.support.agent.service.LlmClient;
 import com.support.agent.service.OrderService;
 import com.support.agent.tool.OrderTool;
@@ -57,7 +58,9 @@ public class OrderAgent implements SupportAgent {
                         .content(agentic.get().answer())
                         .toolsUsed(agentic.get().toolsUsed());
                 orderNoFromInvocations(agentic.get().invocations())
-                        .ifPresent(orderNo -> builder.guardrailFacts(GuardrailFacts.orderConfirmed(orderNo)));
+                        .ifPresentOrElse(
+                                orderNo -> builder.guardrailFacts(GuardrailFacts.orderConfirmed(orderNo)),
+                                () -> builder.pendingClarification(PendingClarification.AWAITING_ORDER_NO));
                 return builder.build();
             }
         }
@@ -68,6 +71,7 @@ public class OrderAgent implements SupportAgent {
             return AgentResponse.builder()
                     .agent(AgentType.ORDER)
                     .content("请提供您的订单号（形如 ORD-2026001），我帮您查询订单和物流信息。")
+                    .pendingClarification(PendingClarification.AWAITING_ORDER_NO)
                     .build();
         }
 
