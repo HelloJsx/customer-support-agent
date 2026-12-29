@@ -71,7 +71,6 @@ src/main/resources
 ├── db/migration/   # Flyway V1 初始化、V2 人工接管、V3 Token 用量
 ├── knowledge/      # FAQ、退款、配送、保修知识文档
 ├── prompts/        # Supervisor / Knowledge / Order / Refund / Reviewer 提示词
-├── static/admin/   # 客服工作台（查看工单、人工接管、人工回复）
 └── evaluation/     # 35 条固定评估用例（含多轮、事实/引用/拒答、护栏与注入对抗期望）
 
 src/test/java         # 路由单测、退款审批集成测试、评估与脚本化 LLM 评测回归测试
@@ -151,7 +150,7 @@ curl -X POST http://localhost:8080/api/v1/knowledge/reindex \
 
 ## 5. API 示例
 
-所有业务接口默认要求认证：客户与员工使用登录签发的 JWT（或 SSO token）通过 `Authorization: Bearer <token>` 访问；`AGENT`/`ADMIN` 可选用 `X-API-Key` 集成凭证；内部服务间调用使用 `X-Service-Key`。未认证返回 HTTP 401 + 业务码 `40100`，无权限返回 HTTP 403 + 业务码 `40300`。`/api/v1/auth/customer/login`、`/api/v1/auth/staff/login`、`/actuator/health`、`/actuator/info`、Swagger 文档、`/admin/**` 静态页与本地 H2 Console 保持公开。
+所有业务接口默认要求认证：客户与员工使用登录签发的 JWT（或 SSO token）通过 `Authorization: Bearer <token>` 访问；`AGENT`/`ADMIN` 可选用 `X-API-Key` 集成凭证；内部服务间调用使用 `X-Service-Key`。未认证返回 HTTP 401 + 业务码 `40100`，无权限返回 HTTP 403 + 业务码 `40300`。`/api/v1/auth/customer/login`、`/api/v1/auth/staff/login`、`/actuator/health`、`/actuator/info`、Swagger 文档与本地 H2 Console 保持公开。
 
 角色权限约定：
 
@@ -305,9 +304,9 @@ curl -N -X POST http://localhost:8080/api/v1/chat/stream \
 
 事件序列：`meta`（会话/工单/意图）→ 多个 `token`（`{"delta":"..."}`）→ `done`（完整 `ChatResponse`）；异常时返回 `error` 事件。配置 `AI_ENABLED=true` 且模型支持流式时逐 token 输出，确定性模式下按模板答案分段输出，事件格式一致。认证、客户隔离与同步 `/api/v1/chat` 相同。
 
-### 5.7 客服工作台与人工接管
+### 5.7 工单处理与人工接管（管理后台 API）
 
-浏览器打开 <http://localhost:8080/admin/>，使用员工账号（`staff-agent` / `staff-admin`，默认密码 `demo123456`）登录获取 JWT 后即可查看工单列表、详情（消息 / Agent 轨迹 / 审批单），执行人工接管、人工回复、交还 AI、状态流转与审批决策；`AGENT` 角色看不到管理员审批/评测按钮（后端仍按角色校验）。
+管理后台前端由独立 Vue 项目提供（本项目不再内置静态前端页面，CORS 已允许 `http://localhost:3000` 与 `http://localhost:5173`）。前端通过 `POST /api/v1/auth/staff/login` 获取员工 JWT（`staff-agent` / `staff-admin`，默认密码 `demo123456`），随后携带 `Authorization: Bearer <token>` 调用工单、审批与评测等接口；`AGENT` 角色无法调用管理员专属接口，后端按角色校验。
 
 对应接口（`AGENT` / `ADMIN`，服务密钥不可调用接管/回复）：
 
@@ -469,7 +468,7 @@ Supervisor 返回非法 JSON、未知意图或空结果时自动回退 `RuleBase
 已完成 P1：
 
 - 流式输出（SSE，`POST /api/v1/chat/stream`；确定性模式分段输出，AI 模式支持逐 token）。
-- 简单管理后台（`/admin/` 查看工单、轨迹、审批）与人工接管 / 人工回复 / 交还 AI。
+- 简单管理后台 API 与人工接管 / 人工回复 / 交还 AI（前端由独立 Vue 项目实现）。
 - Token 与预估成本统计（`llm_usage` 表、`GET /api/v1/usage/summary`、按 Agent / 模型分组）。
 - 多 Agent 循环修正与并行编排：`Order` / `Refund` / `Escalation` LangChain4j 工具循环（默认关闭，`AGENT_TOOL_LOOP_ENABLED=true`）+ Reviewer 违规回传修订（`AGENT_MAX_REVIEW_ROUNDS`，默认 1）+ 多工具并发执行 + 只读 `ORDER` / `KNOWLEDGE` 并行调度（`AGENT_PARALLEL_ENABLED`，默认 `true`；超时 `AGENT_PARALLEL_AGENT_TIMEOUT`，默认 `30s`）。
 
@@ -477,7 +476,7 @@ Supervisor 返回非法 JSON、未知意图或空结果时自动回退 `RuleBase
 
 - 可选的生产化增强：将静态 API Key / 服务密钥升级为可轮换、可吊销的凭证体系（如 API Key 数据库化管理，或接入 OAuth2 / JWT / 统一身份中心），支持租户级角色与审计（当前已接入 Spring Security 无状态认证与角色授权，演示与内部场景已够用）。
 - 生产化支付/物流渠道适配器（`RefundGateway` / `LogisticsProvider` 已预留扩展点，默认 Mock/Local）。
-- 工单分配、SLA、通知；管理后台前端体系化与多客服协同。
+- 工单分配、SLA、通知；多客服协同。
 - 前端聊天界面与分布式链路追踪后端（OTLP 导出）部署。
 - 向量索引增量更新与文档版本管理。
 - 评估集持续扩充到真实线上分布并支持人工抽检；人工纠正、投诉与点踩会话已支持一键脱敏回流为评估用例（`POST /api/v1/evaluation/cases/from-ticket/{ticketNo}` / `from-conversation/{conversationId}`）。

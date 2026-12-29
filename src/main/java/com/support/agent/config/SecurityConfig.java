@@ -57,8 +57,6 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
                         .requestMatchers("/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**",
                                 "/h2-console/**", "/error").permitAll()
-                        // Static admin workbench shell; all data APIs remain authenticated.
-                        .requestMatchers(HttpMethod.GET, "/admin", "/admin/", "/admin/**").permitAll()
                         // Customer/staff login endpoints (controller decides whether local login is enabled).
                         .requestMatchers(HttpMethod.POST, "/api/v1/auth/customer/login", "/api/v1/auth/staff/login")
                         .permitAll()

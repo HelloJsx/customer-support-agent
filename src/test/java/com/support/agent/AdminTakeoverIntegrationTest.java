@@ -253,9 +253,9 @@ class AdminTakeoverIntegrationTest {
     }
 
     @Test
-    void adminWorkbenchPageIsServedWithoutBreakingApiAuth() throws Exception {
+    void removedAdminFrontendIsNotServedAndApiStillRequiresAuth() throws Exception {
         mockMvc.perform(get("/admin/index.html"))
-                .andExpect(status().isOk());
+                .andExpect(status().isUnauthorized());
         mockMvc.perform(get("/api/v1/tickets"))
                 .andExpect(status().isUnauthorized());
     }
