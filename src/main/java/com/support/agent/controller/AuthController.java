@@ -11,6 +11,8 @@ import com.support.agent.security.AuthPrincipal;
 import com.support.agent.security.SecurityProperties;
 import com.support.agent.service.CustomerAuthService;
 import com.support.agent.service.StaffAuthService;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.security.SecurityRequirements;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import java.util.List;
@@ -37,6 +39,10 @@ public class AuthController {
     private final StaffAuthService staffAuthService;
     private final SecurityProperties securityProperties;
 
+    @Operation(summary = "客户登录",
+            description = "使用客户号和密码换取客户 JWT，无需鉴权。仅当 customer-auth 模式包含 local 时可用。"
+                    + "local profile 演示账号：CUST-001 / CUST-002，密码 demo123456。")
+    @SecurityRequirements
     @PostMapping("/customer/login")
     public ApiResponse<CustomerLoginResponse> customerLogin(
             @Valid @RequestBody CustomerLoginRequest request) {
@@ -44,6 +50,10 @@ public class AuthController {
         return ApiResponse.ok(customerAuthService.login(request));
     }
 
+    @Operation(summary = "员工登录",
+            description = "使用员工账号和密码换取员工 JWT，无需鉴权。仅当 staff-auth 模式包含 local 时可用。"
+                    + "local profile 演示账号：staff-agent（AGENT）、staff-admin（ADMIN），密码 demo123456。")
+    @SecurityRequirements
     @PostMapping("/staff/login")
     public ApiResponse<StaffLoginResponse> staffLogin(
             @Valid @RequestBody StaffLoginRequest request) {
@@ -51,6 +61,8 @@ public class AuthController {
         return ApiResponse.ok(staffAuthService.login(request));
     }
 
+    @Operation(summary = "当前员工身份",
+            description = "返回当前员工 token 对应的用户名、显示名和角色列表。仅 AGENT / ADMIN 可访问。")
     @PreAuthorize("hasAnyRole('AGENT', 'ADMIN')")
     @GetMapping("/staff/me")
     public ApiResponse<StaffMeResponse> staffMe() {
