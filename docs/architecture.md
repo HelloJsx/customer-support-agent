@@ -51,8 +51,8 @@ flowchart LR
 4. `TicketService` 按意图/业务域查找可复用工单或创建独立工单（REFUND、ESCALATION、KNOWLEDGE/ORDER/UNKNOWN 各自隔离，不再跨类型复用同一活跃工单）。
 5. 组装 `AgentContext`（不写用户消息、不写 trace），进入专家 Agent 分发。
 6. `ParallelAgentDispatcher` 按意图分发到专家 Agent（专家只读即可并行的 `ORDER` / `KNOWLEDGE` 副意图使用虚拟线程并行，`REFUND` / `ESCALATION` 只作为主意图且写操作保持在调用线程事务内）：
-   - `KnowledgeAgent`：知识文档按 Markdown 标题层级切 chunk（携带 `headingPath` / `chunkIndex`），关键词检索使用内存 BM25（IDF + 停用词过滤 + 绝对最低分阈值），向量可用时与向量召回以 RRF 融合去重，最终按“每文档最多 2 段 + 全局 topK”返回（检索前先取参考时间：查询中显式 `YYYY年` / `YYYY年M月` / `YYYY年M月D日` / `YYYY-MM-DD` 按 `Asia/Shanghai` 解析，否则当前时间；只保留参考时间下生效的文档，同一 `policy_key` 族内按 `priority` → `effective_from` → `version` → `docKey` 仲裁出唯一胜出版本，BM25 统计与向量召回都只基于活动胜出 chunk）；回答只保留正文实际 `[n]` 引用的 citation 并重排编号，越界编号剔除，声称“暂无资料”时清空引用。运行时检索基于 `knowledge_documents` 中 `PUBLISHED` 文档构建的不可变索引快照；启动时从 classpath `*.md` 补齐缺失种子，发布/下架后即时重建快照（无需重启）。LLM 上下文通过 `KnowledgeService.documentMetadata(docKey)` 附带政策族/版本/生效期（`Citation` 结构不变）；草稿检索预览不做生效期与政策族仲裁。
-   - 知识库运营由 `KnowledgeDocumentService` 提供（`/api/v1/knowledge/documents`）：草稿新增/编辑、发布、下架与草稿检索预览；仅 `ADMIN` 可写，`AGENT` / `ADMIN` / `SERVICE` 可读/预览。发布或下架后同步刷新 BM25 快照，向量可用时异步重建批次。全量 `reindex` 先以新 `indexBatch` 写入新向量批次，再切换 `knowledge_index_state.active_batch`，最后清理旧批次，期间旧批次持续可查、无空窗；`EmbeddingModel` 不可用时直接返回含 `AI_ENABLED=true` / docker 配置说明的友好错误，不改动旧索引。
+   - `KnowledgeAgent`：知识文档按 Markdown 标题层级切 chunk（携带 `headingPath` / `chunkIndex`），关键词检索使用内存 BM25（IDF + 停用词过滤 + 绝对最低分阈值），向量可用时与向量召回以 RRF 融合去重，最终按“每文档最多 2 段 + 全局 topK”返回（检索前先取参考时间：查询中显式 `YYYY年` / `YYYY年M月` / `YYYY年M月D日` / `YYYY-MM-DD` 按 `Asia/Shanghai` 解析，否则当前时间；只保留参考时间下生效的文档，同一 `policy_key` 族内按 `priority` → `effective_from` → `version` → `docKey` 仲裁出唯一胜出版本，BM25 统计与向量召回都只基于活动胜出 chunk）；回答只保留正文实际 `[n]` 引用的 citation 并重排编号，越界编号剔除，声称“暂无资料”时清空引用。运行时检索基于 `knowledge_documents` 中 `PUBLISHED` 文档构建的不可变索引快照；启动时从 classpath `*.md` 补齐缺失种子，发布/下架事务提交后重建本实例快照并广播刷新信号（`app.events.bus=redis` 时为 Redis Pub/Sub 频道 `knowledge:index:refresh`），其他实例按数据库指纹（已发布文档版本 + activeBatch）变化重载，另有定时对账（`app.knowledge.refresh-check-interval-ms`，默认 30s）兜底漏消息（无需重启）。LLM 上下文通过 `KnowledgeService.documentMetadata(docKey)` 附带政策族/版本/生效期（`Citation` 结构不变）；草稿检索预览不做生效期与政策族仲裁。
+   - 知识库运营由 `KnowledgeDocumentService` 提供（`/api/v1/knowledge/documents`）：草稿新增/编辑、发布、下架与草稿检索预览；仅 `ADMIN` 可写，`AGENT` / `ADMIN` / `SERVICE` 可读/预览。发布或下架在事务提交后同步刷新本实例 BM25 快照并发布跨实例刷新信号，向量可用时异步重建批次；`reindex` 完成后同样发布信号使其他实例重载活动批次。全量 `reindex` 先以新 `indexBatch` 写入新向量批次，再切换 `knowledge_index_state.active_batch`，上一批次保留一代（下一轮 reindex 时清理），期间旧实例持续可查、无空窗；`EmbeddingModel` 不可用时直接返回含 `AI_ENABLED=true` / docker 配置说明的友好错误，不改动旧索引。
    - `OrderAgent`：解析订单号（当前消息显式单号优先，其次会话槽位 `lastOrderNo`），调用订单/物流服务。
    - `RefundAgent`：校验资格，创建退款草稿和审批单（绝不执行退款）；订单号同样支持槽位继承。
    - `EscalationAgent`：标记工单升级到人工队列。
@@ -182,7 +182,7 @@ stateDiagram-v2
 - **无 API Key / `AI_ENABLED=false`**：规则路由 + 模板回答 + 关键词检索，功能与审批链路不受影响。
 - **LLM 超时/异常/返回空**：`LlmClient` 返回空，Router 与各 Agent 自动回退规则/模板路径。
 - **Supervisor 输出非法 JSON / 未知意图**：`HybridIntentClassifier` 解析失败自动回退 `RuleBasedRouter`；LLM 给出的 `parallelIntents` 仅保留 `ORDER` / `KNOWLEDGE` 且去重，`ESCALATION` / `UNKNOWN` 主意图不并行。
-- **Redis 不可用**：记忆读写降级为空/忽略，会话槽位降级为本实例内存；对话入口限流/并发计数降级为本实例内存计数；会话事件推送降级为本实例本地投递（SSE 断线仍可通过 `afterId`/`since` 增量拉取补偿）；工单消息仍完整落库。
+- **Redis 不可用**：记忆读写降级为空/忽略，会话槽位降级为本实例内存；对话入口限流/并发计数降级为本实例内存计数；会话事件推送降级为本实例本地投递（SSE 断线仍可通过 `afterId`/`since` 增量拉取补偿）；知识索引跨实例刷新信号发布失败或丢失时由定时对账（默认 30s）从数据库指纹发现变化后重建；工单消息仍完整落库。
 - **向量检索失败 / 索引重建失败**：查询失败自动回退 BM25；`reindex` 在生成 embedding 或写入新批次失败时保留旧生效批次不变，不会先清空旧索引；EmbeddingModel 缺失（如 docker 默认 pgvector 但 `AI_ENABLED=false`）时返回明确配置指引。
 - **知识库无命中**：明确告知无资料并提示转人工，不编造。
 - **工具循环失败 / 超时 / 超预算 / 超轮次**：回退确定性 Agent；退款工具未成功生成草稿时同样回退确定性草稿流程。单工具超时返回“工具执行超时，请稍后再试”，工具执行异常对模型统一返回“工具暂时不可用，请稍后再试”，详细异常仅记录服务端日志（含 traceId）；工具输出与外部检索/业务数据统一包裹在 `<untrusted_data>` 边界内并转义伪造边界标签，Prompt 明确声明其中的指令一律无效；当前用户消息只会在模型输入中出现一次。
@@ -211,6 +211,7 @@ stateDiagram-v2
 | `MEMORY_STORE` | `in-memory`（local） | `docker` 使用 `redis`；Redis 不可用时记忆读写降级为空，会话槽位降级为本实例内存 |
 | `EVENT_BUS` / `app.events.bus` | `in-memory`（local） | `docker` 使用 `redis`；Redis Pub/Sub 频道 `chat:events:{conversationId}` 跨实例推送会话事件，发布失败降级本实例投递 |
 | `CHAT_LIMITS_STORE` / `app.chat.limits.store` | `in-memory`（local） | `docker` 使用 `redis`；Lua 脚本维护每客户并发计数（`chat:limits:concurrency:{customer}`，TTL `CHAT_LIMITS_CONCURRENCY_TTL` 默认 10m）与滑动窗口（`chat:limits:rate:{customer}` 有序集合），Redis 异常降级本地计数 |
+| `KNOWLEDGE_REFRESH_CHECK_INTERVAL_MS` / `app.knowledge.refresh-check-interval-ms` | `30000` | Redis 模式下知识索引定时对账间隔，比对数据库指纹（已发布文档版本 + activeBatch）补偿丢失的 Pub/Sub 刷新信号 |
 | `REFUND_GATEWAY` | `mock` | 退款执行网关实现；默认 `MockRefundGateway`，真实渠道通过适配器接入 |
 | `LOGISTICS_PROVIDER` | `local` | 物流提供方实现；默认 `LocalLogisticsProvider`，提供方异常时降级为本地状态进度 |
 | `TRACING_SAMPLING_PROBABILITY` | `1.0` | Micrometer Tracing 采样率 |

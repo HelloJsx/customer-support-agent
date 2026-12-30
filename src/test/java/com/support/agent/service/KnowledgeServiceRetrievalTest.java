@@ -219,7 +219,7 @@ class KnowledgeServiceRetrievalTest {
     }
 
     @Test
-    void reindexStagesNewBatchBeforeSwitchingAndCleansOldBatchAfter() throws Exception {
+    void reindexStagesNewBatchBeforeSwitchingAndCleansRetiredBatchOnNextReindex() throws Exception {
         RagProperties properties = new RagProperties();
         properties.setVectorStore("pgvector");
         EmbeddingModel embeddingModel = mock(EmbeddingModel.class);
@@ -244,9 +244,17 @@ class KnowledgeServiceRetrievalTest {
         InOrder inOrder = inOrder(embeddingStore, stateRepository);
         inOrder.verify(embeddingStore).addAll(anyList(), anyList());
         inOrder.verify(stateRepository).save(any(KnowledgeIndexState.class));
-        inOrder.verify(embeddingStore).removeAll(any(Filter.class));
+        verify(embeddingStore, never()).removeAll(any(Filter.class));
         verify(embeddingStore, never()).removeAll();
-        assertThat(existing.getActiveBatch()).isNotBlank().isNotEqualTo("old-batch");
+        String firstBatch = existing.getActiveBatch();
+        assertThat(firstBatch).isNotBlank().isNotEqualTo("old-batch");
+
+        service.reindex();
+
+        String secondBatch = existing.getActiveBatch();
+        assertThat(secondBatch).isNotBlank().isNotEqualTo(firstBatch);
+        verify(embeddingStore).removeAll(any(Filter.class));
+        verify(embeddingStore, never()).removeAll();
     }
 
     @Test

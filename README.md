@@ -235,7 +235,7 @@ curl -s -X POST http://localhost:8090/api/v1/knowledge/search \
   -d '{"query":"退款多久到账？","topK":3}'
 ```
 
-检索按 Markdown 标题层级切 chunk（引用携带 `headingPath` / `chunkIndex`）；关键词检索使用 BM25 + IDF、停用词过滤与绝对最低分阈值；`AI_ENABLED=true` 且启用向量库时同时运行向量召回与 BM25，并用 RRF 融合去重；每篇文档最多返回 `app.rag.max-chunks-per-document` 段。运行时检索基于数据库 `knowledge_documents` 中 `PUBLISHED` 文档（启动时从 classpath `knowledge/*.md` 补齐缺失种子）。知识回答只保留正文 `[n]` 实际引用的 citation，越界编号会被剔除；模型回答“知识库暂无相关说明”时引用清空。
+检索按 Markdown 标题层级切 chunk（引用携带 `headingPath` / `chunkIndex`）；关键词检索使用 BM25 + IDF、停用词过滤与绝对最低分阈值；`AI_ENABLED=true` 且启用向量库时同时运行向量召回与 BM25，并用 RRF 融合去重；每篇文档最多返回 `app.rag.max-chunks-per-document` 段。运行时检索基于数据库 `knowledge_documents` 中 `PUBLISHED` 文档（启动时从 classpath `knowledge/*.md` 补齐缺失种子）。发布/下架在事务提交后刷新本实例索引并广播刷新信号；多实例部署（`EVENT_BUS=redis`）下其他实例收到信号后按数据库指纹重载，并以 `KNOWLEDGE_REFRESH_CHECK_INTERVAL_MS`（默认 30s）定时对账兜底漏消息。知识回答只保留正文 `[n]` 实际引用的 citation，越界编号会被剔除；模型回答“知识库暂无相关说明”时引用清空。
 
 知识文档可在开头使用 YAML 风格 front matter 声明版本元数据：`policy_key`（政策族）、`version`（业务版本号）、`effective_from` / `effective_to`（生效起止日期，左闭右开，按 `Asia/Shanghai` 零点）、`priority`（同窗口冲突优先级）。检索时先取参考时间（查询中显式 `YYYY年` / `YYYY年M月` / `YYYY年M月D日` / `YYYY-MM-DD` 按该日期，否则当前时间），只保留生效文档，同一 `policy_key` 族内按 `priority` → `effective_from` → `version` → `docKey` 仲裁出唯一胜出版本后再做 BM25 / 向量召回（向量结果按活动 chunk 后过滤）；默认即“最新生效版”。无 front matter 的文档默认为独立族、长期有效，既有 4 篇种子文档保持不变。
 
@@ -459,6 +459,7 @@ mvn test
 | `EVENT_BUS` | `in-memory` | `docker` 使用 `redis`（Redis Pub/Sub 跨实例推送会话事件）；Redis 不可用时降级本实例投递，断线靠增量拉取补偿 |
 | `CHAT_LIMITS_STORE` | `in-memory` | `docker` 使用 `redis`（跨实例共享限流/并发配额）；Redis 不可用时降级本地计数 |
 | `CHAT_LIMITS_CONCURRENCY_TTL` | `10m` | Redis 并发计数键 TTL，防止实例崩溃后槽位永久泄漏 |
+| `KNOWLEDGE_REFRESH_CHECK_INTERVAL_MS` | `30000` | Redis 模式下知识索引定时对账间隔（毫秒），补偿丢失的跨实例刷新信号 |
 | `CHAT_LIMITS_ENABLED` | `true` | 对话入口（`/chat`、`/chat/stream`）按有效 `customerNo` 启用限流与并发控制；`false` 关闭 |
 | `CHAT_MAX_REQUESTS_PER_WINDOW` / `CHAT_RATE_LIMIT_WINDOW` | `30` / `1m` | 每个客户在滑动窗口内的最大对话请求数；超限返回 HTTP 429 / `42900` |
 | `CHAT_MAX_CONCURRENT_PER_CUSTOMER` | `2` | 每个客户同时进行的对话请求上限，含流式请求整个管道生命周期；超限返回 HTTP 429 / `42901`（`<=0` 表示不启用该项） |

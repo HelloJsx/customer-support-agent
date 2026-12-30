@@ -16,11 +16,12 @@ import org.springframework.stereotype.Component;
 public class KnowledgeDocumentBootstrap implements ApplicationRunner {
 
     private final KnowledgeDocumentService documentService;
+    private final KnowledgeIndexSyncService knowledgeIndexSyncService;
 
     @Override
     public void run(ApplicationArguments args) {
         int imported = documentService.seedFromClasspathIfMissing();
-        documentService.refreshIndexFromPublished();
+        knowledgeIndexSyncService.refreshFromDatabase();
         if (imported > 0) {
             log.info("Imported {} classpath knowledge documents into database", imported);
         }

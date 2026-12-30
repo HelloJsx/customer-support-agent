@@ -71,7 +71,7 @@ public class KnowledgeService {
             "请问", "一下", "这个", "那个", "哪些", "哪个", "多少", "为什么", "时候");
     private static final int MAX_SNIPPET_LENGTH = 1000;
     private static final int MAX_QUERY_TOKENS = 120;
-    private static final String ACTIVE_INDEX_STATE_ID = "active";
+    static final String ACTIVE_INDEX_STATE_ID = "active";
     private static final String INDEX_BATCH_KEY = "indexBatch";
 
     private final RagProperties properties;
@@ -80,26 +80,47 @@ public class KnowledgeService {
     private final KnowledgeIndexStateRepository indexStateRepository;
     private final TraceSpans traceSpans;
     private final Clock clock;
+    private final KnowledgeIndexRefreshPublisher refreshPublisher;
     private final AtomicReference<IndexSnapshot> index = new AtomicReference<>(IndexSnapshot.empty());
     private volatile String activeBatch;
+    private volatile String retiredBatch;
 
     @Autowired
     public KnowledgeService(RagProperties properties, ObjectProvider<EmbeddingModel> embeddingModelProvider,
                             ObjectProvider<EmbeddingStore<TextSegment>> embeddingStoreProvider,
+                            KnowledgeIndexStateRepository indexStateRepository, TraceSpans traceSpans,
+                            KnowledgeIndexRefreshPublisher refreshPublisher) {
+        this(properties, embeddingModelProvider, embeddingStoreProvider, indexStateRepository, traceSpans,
+                Clock.systemUTC(), refreshPublisher);
+    }
+
+    public KnowledgeService(RagProperties properties, ObjectProvider<EmbeddingModel> embeddingModelProvider,
+                            ObjectProvider<EmbeddingStore<TextSegment>> embeddingStoreProvider,
                             KnowledgeIndexStateRepository indexStateRepository, TraceSpans traceSpans) {
         this(properties, embeddingModelProvider, embeddingStoreProvider, indexStateRepository, traceSpans,
-                Clock.systemUTC());
+                Clock.systemUTC(), () -> {
+                });
     }
 
     public KnowledgeService(RagProperties properties, ObjectProvider<EmbeddingModel> embeddingModelProvider,
                             ObjectProvider<EmbeddingStore<TextSegment>> embeddingStoreProvider,
                             KnowledgeIndexStateRepository indexStateRepository, TraceSpans traceSpans, Clock clock) {
+        this(properties, embeddingModelProvider, embeddingStoreProvider, indexStateRepository, traceSpans,
+                clock, () -> {
+                });
+    }
+
+    private KnowledgeService(RagProperties properties, ObjectProvider<EmbeddingModel> embeddingModelProvider,
+                             ObjectProvider<EmbeddingStore<TextSegment>> embeddingStoreProvider,
+                             KnowledgeIndexStateRepository indexStateRepository, TraceSpans traceSpans, Clock clock,
+                             KnowledgeIndexRefreshPublisher refreshPublisher) {
         this.properties = properties;
         this.embeddingModelProvider = embeddingModelProvider;
         this.embeddingStoreProvider = embeddingStoreProvider;
         this.indexStateRepository = indexStateRepository;
         this.traceSpans = traceSpans;
         this.clock = clock;
+        this.refreshPublisher = refreshPublisher;
     }
 
     /** Convenience constructor for tests and direct instantiation (tracing disabled). */
@@ -129,6 +150,11 @@ public class KnowledgeService {
      */
     public void refreshDocuments(List<KnowledgeSource> sources) {
         index.set(buildSnapshot(sources));
+    }
+
+    /** Reloads the active vector index batch from {@code knowledge_index_state}. */
+    public void reloadActiveBatch() {
+        loadActiveBatch();
     }
 
     private void loadActiveBatch() {
@@ -388,6 +414,7 @@ public class KnowledgeService {
         }
 
         String previousBatch = activeBatch;
+        String previousRetiredBatch = retiredBatch;
         try {
             // Write the new batch alongside the currently active one; searches keep using the old
             // batch until the switch completes, so there is no empty-index window.
@@ -407,9 +434,15 @@ public class KnowledgeService {
                     "向量索引重建失败：切换生效批次失败，旧索引保持不变");
         }
         activeBatch = batchId;
-        if (StringUtils.hasText(previousBatch) && !previousBatch.equals(batchId)) {
-            removeBatch(embeddingStore, previousBatch);
+        retiredBatch = previousBatch;
+        // Keep the previous batch for one more generation so instances that have not yet processed
+        // the refresh signal can still run vector search against it instead of getting no hits.
+        if (StringUtils.hasText(previousRetiredBatch)
+                && !previousRetiredBatch.equals(batchId)
+                && !previousRetiredBatch.equals(previousBatch)) {
+            removeBatch(embeddingStore, previousRetiredBatch);
         }
+        refreshPublisher.publishRefresh();
         log.info("Rebuilt knowledge vector index batch {}: {} segments from {} documents",
                 batchId, segments.size(), snapshot.documents().size());
         return new ReindexResult(snapshot.documents().size(), segments.size(), Instant.now());

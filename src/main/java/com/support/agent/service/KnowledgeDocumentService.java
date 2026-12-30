@@ -18,12 +18,15 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.util.StringUtils;
 
 /**
  * Knowledge base operations: draft creation, editing, publishing, archiving and search preview.
- * The retrieval index is rebuilt from the published documents immediately after publish/archive so
- * changes take effect without restarting the application.
+ * The local retrieval index is rebuilt from the published documents after the publish/archive
+ * transaction commits, and a cross-instance refresh signal is published so other instances
+ * reload from the database without restarting.
  */
 @Slf4j
 @Service
@@ -33,6 +36,9 @@ public class KnowledgeDocumentService {
     private final KnowledgeDocumentRepository documentRepository;
     private final KnowledgeService knowledgeService;
     private final RagProperties ragProperties;
+    private final PublishedKnowledgeSourceLoader sourceLoader;
+    private final KnowledgeIndexSyncService knowledgeIndexSyncService;
+    private final KnowledgeIndexRefreshPublisher knowledgeIndexRefreshPublisher;
 
     @Transactional(readOnly = true)
     public List<KnowledgeDocumentView> list(KnowledgeDocumentStatus status) {
@@ -88,8 +94,7 @@ public class KnowledgeDocumentService {
         document.setStatus(KnowledgeDocumentStatus.PUBLISHED);
         document.setPublishedAt(Instant.now());
         KnowledgeDocument saved = documentRepository.saveAndFlush(document);
-        refreshPublishedIndex();
-        scheduleVectorRefresh();
+        afterCommit(this::onPublishedDocumentsChanged);
         return KnowledgeDocumentView.from(saved);
     }
 
@@ -101,17 +106,16 @@ public class KnowledgeDocumentService {
         }
         document.setStatus(KnowledgeDocumentStatus.ARCHIVED);
         KnowledgeDocument saved = documentRepository.saveAndFlush(document);
-        refreshPublishedIndex();
-        scheduleVectorRefresh();
+        afterCommit(this::onPublishedDocumentsChanged);
         return KnowledgeDocumentView.from(saved);
     }
 
     @Transactional(readOnly = true)
     public List<Citation> preview(String docKey, KnowledgeSearchRequest request) {
         KnowledgeDocument document = require(docKey);
-        List<KnowledgeService.KnowledgeSource> sources = new ArrayList<>(publishedSources());
+        List<KnowledgeService.KnowledgeSource> sources = new ArrayList<>(sourceLoader.loadPublished());
         sources.removeIf(source -> source.docKey().equals(document.getDocKey()));
-        sources.add(toSource(document));
+        sources.add(PublishedKnowledgeSourceLoader.toSource(document));
         return knowledgeService.searchDocuments(sources, request.query(), request.topK());
     }
 
@@ -142,13 +146,27 @@ public class KnowledgeDocumentService {
         return imported;
     }
 
-    @Transactional(readOnly = true)
-    public void refreshIndexFromPublished() {
-        knowledgeService.refreshDocuments(publishedSources());
+    private void afterCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
+        }
     }
 
-    private void refreshPublishedIndex() {
-        knowledgeService.refreshDocuments(publishedSources());
+    private void onPublishedDocumentsChanged() {
+        try {
+            knowledgeIndexSyncService.refreshFromDatabase();
+        } catch (Exception ex) {
+            log.warn("Failed to refresh local knowledge index after publish/archive: {}", ex.getMessage());
+        }
+        knowledgeIndexRefreshPublisher.publishRefresh();
+        scheduleVectorRefresh();
     }
 
     private void scheduleVectorRefresh() {
@@ -162,19 +180,6 @@ public class KnowledgeDocumentService {
                 log.warn("Async knowledge vector reindex failed after document change: {}", ex.getMessage());
             }
         });
-    }
-
-    private List<KnowledgeService.KnowledgeSource> publishedSources() {
-        return documentRepository.findByStatusOrderByDocKeyAsc(KnowledgeDocumentStatus.PUBLISHED).stream()
-                .map(this::toSource)
-                .toList();
-    }
-
-    private KnowledgeService.KnowledgeSource toSource(KnowledgeDocument document) {
-        return new KnowledgeService.KnowledgeSource(
-                document.getDocKey(), document.getTitle(), document.getContentMd(), document.getVersion(),
-                document.getPolicyKey(), document.getDocVersion(), document.getEffectiveFrom(),
-                document.getEffectiveTo(), document.getPriority());
     }
 
     private KnowledgeMarkdown.Metadata parseOrBadRequest(String docKey, String contentMd) {
