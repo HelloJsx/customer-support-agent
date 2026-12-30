@@ -15,6 +15,12 @@ public class ChatLimitProperties {
 
     private boolean enabled = true;
 
+    /** Admission counter store: {@code in-memory} (single instance) or {@code redis} (shared). */
+    private String store = "in-memory";
+
+    /** TTL for the Redis concurrency counter so crashed instances do not leak slots forever. */
+    private Duration concurrencyTtl = Duration.ofMinutes(10);
+
     /** Maximum chat requests per customer within {@link #window}; <= 0 disables rate limiting. */
     private int maxRequestsPerWindow = 30;
 

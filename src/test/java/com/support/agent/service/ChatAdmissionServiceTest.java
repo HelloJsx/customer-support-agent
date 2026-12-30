@@ -2,6 +2,10 @@ package com.support.agent.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.support.agent.common.exception.BusinessException;
 import com.support.agent.common.exception.ErrorCode;
@@ -12,6 +16,8 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.RedisScript;
 
 class ChatAdmissionServiceTest {
 
@@ -84,6 +90,30 @@ class ChatAdmissionServiceTest {
         ChatAdmissionService.Permit two = service.acquire("CUST-001");
         one.close();
         two.close();
+    }
+
+    @Test
+    void redisStoreDegradesToLocalCountersWhenRedisIsUnavailable() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-01-01T00:00:00Z"));
+        ChatLimitProperties properties = properties(1, 2, Duration.ofSeconds(60));
+        properties.setStore("redis");
+        StringRedisTemplate redisTemplate = mock(StringRedisTemplate.class);
+        when(redisTemplate.execute(any(RedisScript.class), anyList(), any(Object[].class)))
+                .thenThrow(new RuntimeException("redis down"));
+        ChatAdmissionService service = new ChatAdmissionService(properties, clock, redisTemplate);
+
+        ChatAdmissionService.Permit permit = service.acquire("CUST-001");
+        assertThatThrownBy(() -> service.acquire("CUST-001"))
+                .isInstanceOf(BusinessException.class)
+                .satisfies(ex -> assertThat(((BusinessException) ex).errorCode())
+                        .isEqualTo(ErrorCode.CHAT_CONCURRENCY_LIMITED));
+
+        permit.close();
+        service.acquire("CUST-001").close();
+        assertThatThrownBy(() -> service.acquire("CUST-001"))
+                .isInstanceOf(BusinessException.class)
+                .satisfies(ex -> assertThat(((BusinessException) ex).errorCode())
+                        .isEqualTo(ErrorCode.CHAT_RATE_LIMITED));
     }
 
     private ChatLimitProperties properties(int maxConcurrent, int maxRequests, Duration window) {

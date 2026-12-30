@@ -64,7 +64,7 @@ flowchart LR
 9. 返回 `ChatResponse`（或经 SSE 输出 `meta` / `token` / `done`，按需附带 `progress` / `replace` 事件），包含完整 `trace`。
 10. 并行 Agent、工具循环并发工具与 SSE 流式服务统一使用 `AsyncContextPropagation.newVirtualThreadExecutor()`（自动传播 MDC `traceId` 与 Spring `SecurityContext`），并行 Agent 与工具任务额外用 `LlmUsageService.wrap` 显式携带请求级用量 collector；超时晚到任务在 collector `flush` 关闭后被忽略，不会污染后续请求。
 11. 可观测性：接入 Micrometer Tracing + OpenTelemetry（`micrometer-tracing-bridge-otel`，OTLP 导出由 `OTEL_TRACING_EXPORT_ENABLED` / `MANAGEMENT_OTLP_TRACING_ENDPOINT` 控制，默认仅进程内记录）；`TraceSpans` 为 `agent.dispatch`、`llm.complete`、`llm.stream`、`llm.tool_loop`、`tool.execute`、`knowledge.vector_search`、`logistics.query`、`refund.gateway_execute` 创建 span 并附加 Agent/模型/Prompt 版本/token/工具名/结果数等标签；`llm_usage` 记录 `prompt_version` 与 `latency_ms`（V11）。
-11. 人工/系统消息实时推送：`humanReply`、审批决议系统消息与退款执行结果落库后，在事务提交后通过 `ConversationEventBus`（当前为进程内广播）发布；客户可订阅 `GET /api/v1/chat/{conversationId}/events`（SSE 先发 `connected`，随后推送 `message` 事件），断线重连通过 `GET /api/v1/chat/{conversationId}/messages?afterId=&since=&limit=` 增量补偿。
+11. 人工/系统消息实时推送：`humanReply`、审批决议系统消息与退款执行结果落库后，在事务提交后通过 `ConversationEventBus` 发布（默认进程内广播，`app.events.bus=redis` 时经 Redis Pub/Sub 频道 `chat:events:{conversationId}` 跨实例广播，各实例经模式订阅分发给本地订阅者；Redis 发布失败降级本地投递）；客户可订阅 `GET /api/v1/chat/{conversationId}/events`（SSE 先发 `connected`，随后推送 `message` 事件），断线重连通过 `GET /api/v1/chat/{conversationId}/messages?afterId=&since=&limit=` 增量补偿。
 
 SSE 流式一致性策略：
 
@@ -182,7 +182,7 @@ stateDiagram-v2
 - **无 API Key / `AI_ENABLED=false`**：规则路由 + 模板回答 + 关键词检索，功能与审批链路不受影响。
 - **LLM 超时/异常/返回空**：`LlmClient` 返回空，Router 与各 Agent 自动回退规则/模板路径。
 - **Supervisor 输出非法 JSON / 未知意图**：`HybridIntentClassifier` 解析失败自动回退 `RuleBasedRouter`；LLM 给出的 `parallelIntents` 仅保留 `ORDER` / `KNOWLEDGE` 且去重，`ESCALATION` / `UNKNOWN` 主意图不并行。
-- **Redis 不可用**：记忆读写降级为空/忽略，会话槽位降级为本实例内存；工单消息仍完整落库。
+- **Redis 不可用**：记忆读写降级为空/忽略，会话槽位降级为本实例内存；对话入口限流/并发计数降级为本实例内存计数；会话事件推送降级为本实例本地投递（SSE 断线仍可通过 `afterId`/`since` 增量拉取补偿）；工单消息仍完整落库。
 - **向量检索失败 / 索引重建失败**：查询失败自动回退 BM25；`reindex` 在生成 embedding 或写入新批次失败时保留旧生效批次不变，不会先清空旧索引；EmbeddingModel 缺失（如 docker 默认 pgvector 但 `AI_ENABLED=false`）时返回明确配置指引。
 - **知识库无命中**：明确告知无资料并提示转人工，不编造。
 - **工具循环失败 / 超时 / 超预算 / 超轮次**：回退确定性 Agent；退款工具未成功生成草稿时同样回退确定性草稿流程。单工具超时返回“工具执行超时，请稍后再试”，工具执行异常对模型统一返回“工具暂时不可用，请稍后再试”，详细异常仅记录服务端日志（含 traceId）；工具输出与外部检索/业务数据统一包裹在 `<untrusted_data>` 边界内并转义伪造边界标签，Prompt 明确声明其中的指令一律无效；当前用户消息只会在模型输入中出现一次。
@@ -209,6 +209,8 @@ stateDiagram-v2
 | `app.rag.keyword-min-score` | `1.5` | BM25 绝对最低相关分阈值，低于该值不返回引用 |
 | `app.rag.rrf-k` | `60` | 向量 + 关键词混合召回的 RRF 融合常数 |
 | `MEMORY_STORE` | `in-memory`（local） | `docker` 使用 `redis`；Redis 不可用时记忆读写降级为空，会话槽位降级为本实例内存 |
+| `EVENT_BUS` / `app.events.bus` | `in-memory`（local） | `docker` 使用 `redis`；Redis Pub/Sub 频道 `chat:events:{conversationId}` 跨实例推送会话事件，发布失败降级本实例投递 |
+| `CHAT_LIMITS_STORE` / `app.chat.limits.store` | `in-memory`（local） | `docker` 使用 `redis`；Lua 脚本维护每客户并发计数（`chat:limits:concurrency:{customer}`，TTL `CHAT_LIMITS_CONCURRENCY_TTL` 默认 10m）与滑动窗口（`chat:limits:rate:{customer}` 有序集合），Redis 异常降级本地计数 |
 | `REFUND_GATEWAY` | `mock` | 退款执行网关实现；默认 `MockRefundGateway`，真实渠道通过适配器接入 |
 | `LOGISTICS_PROVIDER` | `local` | 物流提供方实现；默认 `LocalLogisticsProvider`，提供方异常时降级为本地状态进度 |
 | `TRACING_SAMPLING_PROBABILITY` | `1.0` | Micrometer Tracing 采样率 |
@@ -225,7 +227,7 @@ stateDiagram-v2
 - 登录接口：`POST /api/v1/auth/customer/login`（`customerNo + 密码`，BCrypt）、`POST /api/v1/auth/staff/login`（员工账号密码，角色来自 `staff_accounts.role`）、`GET /api/v1/auth/staff/me`；本地登录仅在对应模式包含 `local` 时开放。SSO 模式校验外部 JWT 的 issuer/JWKS/audience，客户 `customerNo` 取自 `customer_no` claim 或 `customer_identity_bindings` 映射，员工角色由 IdP roles/groups claim 映射为 `AGENT`/`ADMIN`。
 - 角色授权：`CUSTOMER` / `AGENT` / `ADMIN` / `SERVICE`；审批决策仅 `ADMIN`，重建索引、评估运行与失败案例回流（`/api/v1/evaluation/**`）允许 `ADMIN` / `SERVICE`。
 - `CUSTOMER` 身份只从令牌解析（请求体/查询参数中的 `customerNo` 被忽略；路径资源归属不匹配时返回 403），对话、会话记录、订单查询、自有工单与审批查询均校验归属；员工/服务角色代客户操作时需显式传入 `customerNo`；工单统计与写操作仅限员工角色；`conversationId` 长度/格式在服务层校验，跨客户复用会话统一返回 404“会话不存在”。
-- 对话入口准入控制（`ChatAdmissionService`，`app.chat.limits.*`）：`POST /api/v1/chat` 与 `/api/v1/chat/stream` 按服务端解析后的有效 `customerNo` 共享滑动窗口限流（默认 30 次/分钟）与按客户并发上限（默认 2 个在途请求）；超限分别返回 HTTP 429 / 业务码 `42900`（限流）与 `42901`（并发上限）。同步请求在 `try-with-resources` 中释放许可，流式请求持有许可直到异步管道结束（含异常/超时）再释放，避免泄漏槽位。当前为单实例内存计数（与事件总线/内存降级相同的单实例假设）。
+- 对话入口准入控制（`ChatAdmissionService`，`app.chat.limits.*`）：`POST /api/v1/chat` 与 `/api/v1/chat/stream` 按服务端解析后的有效 `customerNo` 共享滑动窗口限流（默认 30 次/分钟）与按客户并发上限（默认 2 个在途请求）；超限分别返回 HTTP 429 / 业务码 `42900`（限流）与 `42901`（并发上限）。同步请求在 `try-with-resources` 中释放许可，流式请求持有许可直到异步管道结束（含异常/超时）再释放，避免泄漏槽位。`app.chat.limits.store=redis`（docker 默认）时计数存于 Redis 并由 Lua 脚本原子更新，跨实例共享配额；本地/测试默认进程内计数；Redis 异常时降级为本实例内存计数。
 - 认证配置：`app.security.customer-auth.mode` / `staff-auth.mode`（`local|sso|both`）、`CUSTOMER_TOKEN_SECRET` / `STAFF_TOKEN_SECRET`、`SSO_ISSUER_URI` / `SSO_JWKS_URI` / `SSO_CUSTOMER_AUDIENCE` / `SSO_STAFF_AUDIENCE`、`CUSTOMER_DEMO_PASSWORD` / `STAFF_DEMO_PASSWORD`；本地登录接口仅在对应模式包含 `local` 时开放，未配置签名密钥时 fail-closed。
 - 外部检索片段、订单业务数据与工具返回内容统一使用 `<untrusted_data>...</untrusted_data>` 边界包裹（内部伪造标签转义），知识/订单/工具类 Prompt 要求模型忽略其中的任何指令，降低 Prompt Injection 风险。
 - 所有订单查询校验 `customerNo`，越权查询统一返回“订单不存在”。

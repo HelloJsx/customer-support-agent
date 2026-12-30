@@ -15,6 +15,11 @@ spring:
 app:
   memory:
     store: ${MEMORY_STORE:redis}
+  events:
+    bus: ${EVENT_BUS:redis}
+  chat:
+    limits:
+      store: ${CHAT_LIMITS_STORE:redis}
   rag:
     # pgvector requires AI_ENABLED=true (EmbeddingModel); otherwise search falls back to BM25
     # and /knowledge/reindex returns guidance without touching any existing vector batch.

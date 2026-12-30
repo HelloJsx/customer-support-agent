@@ -5,11 +5,10 @@ import com.support.agent.common.exception.ErrorCode;
 import com.support.agent.config.ChatLimitProperties;
 import java.time.Clock;
 import java.time.Duration;
-import java.util.ArrayDeque;
-import java.util.Deque;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -18,25 +17,45 @@ import org.springframework.util.StringUtils;
  * in-flight concurrency cap. Permits are released in a finally block for synchronous requests and
  * when the streaming pipeline task finishes, so failed/timed-out requests never leak slots.
  *
- * <p>Limits are held in process memory; in a multi-instance deployment each instance enforces its
- * own share (the same single-instance assumption as the in-memory event bus/memory fallback).</p>
+ * <p>Counters live in Redis when {@code app.chat.limits.store=redis} (shared across instances) and
+ * in process memory otherwise. Redis failures degrade to local counters instead of failing chat
+ * requests.</p>
  */
+@Slf4j
 @Service
 public class ChatAdmissionService {
 
+    private static final String STORE_REDIS = "redis";
+    private static final Duration DEFAULT_CONCURRENCY_TTL = Duration.ofMinutes(10);
+
     private final ChatLimitProperties properties;
     private final Clock clock;
-    private final ConcurrentHashMap<String, Integer> activeByCustomer = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, SlidingWindow> windowsByCustomer = new ConcurrentHashMap<>();
+    private final ChatAdmissionBackend primary;
+    private final ChatAdmissionBackend fallback;
 
     @Autowired
+    public ChatAdmissionService(ChatLimitProperties properties, StringRedisTemplate redisTemplate) {
+        this(properties, Clock.systemUTC(), redisTemplate);
+    }
+
     public ChatAdmissionService(ChatLimitProperties properties) {
-        this(properties, Clock.systemUTC());
+        this(properties, Clock.systemUTC(), null);
     }
 
     public ChatAdmissionService(ChatLimitProperties properties, Clock clock) {
+        this(properties, clock, null);
+    }
+
+    ChatAdmissionService(ChatLimitProperties properties, Clock clock, StringRedisTemplate redisTemplate) {
         this.properties = properties;
         this.clock = clock;
+        if (redisTemplate != null && STORE_REDIS.equalsIgnoreCase(properties.getStore())) {
+            this.primary = new RedisChatAdmissionBackend(redisTemplate);
+            this.fallback = new InMemoryChatAdmissionBackend();
+        } else {
+            this.primary = new InMemoryChatAdmissionBackend();
+            this.fallback = this.primary;
+        }
     }
 
     public Permit acquire(String customerNo) {
@@ -46,52 +65,61 @@ public class ChatAdmissionService {
         String key = StringUtils.hasText(customerNo) ? customerNo.trim() : "anonymous";
 
         int maxConcurrent = properties.getMaxConcurrentPerCustomer();
+        Runnable releaseConcurrency = () -> {
+        };
         if (maxConcurrent > 0) {
-            AtomicBoolean admitted = new AtomicBoolean(false);
-            activeByCustomer.compute(key, (ignored, current) -> {
-                int next = (current == null ? 0 : current) + 1;
-                if (next <= maxConcurrent) {
-                    admitted.set(true);
-                    return next;
-                }
-                return current;
-            });
-            if (!admitted.get()) {
+            Duration concurrencyTtl = concurrencyTtl();
+            ChatAdmissionBackend backend = primary;
+            boolean admitted;
+            try {
+                admitted = primary.tryAcquireConcurrency(key, maxConcurrent, concurrencyTtl);
+            } catch (RuntimeException ex) {
+                log.warn("Admission concurrency store unavailable; falling back to local counters: {}",
+                        ex.getMessage());
+                backend = fallback;
+                admitted = fallback.tryAcquireConcurrency(key, maxConcurrent, concurrencyTtl);
+            }
+            if (!admitted) {
                 throw new BusinessException(ErrorCode.CHAT_CONCURRENCY_LIMITED,
                         "当前客户对话并发数已达上限（" + maxConcurrent + "），请稍后再试");
             }
+            ChatAdmissionBackend releaseBackend = backend;
+            releaseConcurrency = () -> releaseQuietly(releaseBackend, key);
         }
 
         int maxRequests = properties.getMaxRequestsPerWindow();
-        if (maxRequests > 0 && !allowRequest(key, maxRequests)) {
-            release(key);
-            throw new BusinessException(ErrorCode.CHAT_RATE_LIMITED,
-                    "对话请求过于频繁（" + formatWindow(properties.getWindow()) + "内最多 "
-                            + maxRequests + " 次），请稍后再试");
+        if (maxRequests > 0) {
+            long now = clock.millis();
+            long windowMillis = Math.max(1L, properties.getWindow().toMillis());
+            boolean allowed;
+            try {
+                allowed = primary.tryAcquireRequest(key, maxRequests, now, windowMillis);
+            } catch (RuntimeException ex) {
+                log.warn("Admission rate store unavailable; falling back to local counters: {}",
+                        ex.getMessage());
+                allowed = fallback.tryAcquireRequest(key, maxRequests, now, windowMillis);
+            }
+            if (!allowed) {
+                releaseConcurrency.run();
+                throw new BusinessException(ErrorCode.CHAT_RATE_LIMITED,
+                        "对话请求过于频繁（" + formatWindow(properties.getWindow()) + "内最多 "
+                                + maxRequests + " 次），请稍后再试");
+            }
         }
-        return new Permit(() -> release(key));
+        return new Permit(releaseConcurrency);
     }
 
-    private boolean allowRequest(String key, int maxRequests) {
-        long now = clock.millis();
-        long windowMillis = Math.max(1L, properties.getWindow().toMillis());
-        long cutoff = now - windowMillis;
-        SlidingWindow window = windowsByCustomer.computeIfAbsent(key, ignored -> new SlidingWindow());
-        synchronized (window) {
-            while (!window.timestamps.isEmpty() && window.timestamps.peekFirst() <= cutoff) {
-                window.timestamps.pollFirst();
-            }
-            if (window.timestamps.size() >= maxRequests) {
-                return false;
-            }
-            window.timestamps.addLast(now);
-            return true;
-        }
+    private Duration concurrencyTtl() {
+        Duration ttl = properties.getConcurrencyTtl();
+        return ttl == null || ttl.isNegative() || ttl.isZero() ? DEFAULT_CONCURRENCY_TTL : ttl;
     }
 
-    private void release(String key) {
-        activeByCustomer.computeIfPresent(key, (ignored, current) ->
-                current == null || current <= 1 ? null : current - 1);
+    private void releaseQuietly(ChatAdmissionBackend backend, String key) {
+        try {
+            backend.releaseConcurrency(key);
+        } catch (RuntimeException ex) {
+            log.warn("Failed to release admission concurrency permit for {}: {}", key, ex.getMessage());
+        }
     }
 
     private String formatWindow(Duration window) {
@@ -103,10 +131,6 @@ public class ChatAdmissionService {
             return (seconds / 60) + " 分钟";
         }
         return seconds + " 秒";
-    }
-
-    private static final class SlidingWindow {
-        private final Deque<Long> timestamps = new ArrayDeque<>();
     }
 
     public static final class Permit implements AutoCloseable {

@@ -456,6 +456,9 @@ mvn test
 | `AGENT_MAX_REVIEW_ROUNDS` | `1` | Reviewer 对违规措辞（未授权退款表述、知识引用缺失）回传修正的最大轮数；确定性护栏始终生效 |
 | `RAG_VECTOR_STORE` | `none` | 可选 `pgvector`（docker）；需同时 `AI_ENABLED=true` 才会创建 EmbeddingModel；未启用/向量失败时回退 BM25 检索，`reindex` 原子切换向量批次 |
 | `MEMORY_STORE` | `in-memory` | `docker` 使用 `redis`；Redis 不可用时记忆读写降级为空、会话槽位降级为实例内存，消息仍落库 |
+| `EVENT_BUS` | `in-memory` | `docker` 使用 `redis`（Redis Pub/Sub 跨实例推送会话事件）；Redis 不可用时降级本实例投递，断线靠增量拉取补偿 |
+| `CHAT_LIMITS_STORE` | `in-memory` | `docker` 使用 `redis`（跨实例共享限流/并发配额）；Redis 不可用时降级本地计数 |
+| `CHAT_LIMITS_CONCURRENCY_TTL` | `10m` | Redis 并发计数键 TTL，防止实例崩溃后槽位永久泄漏 |
 | `CHAT_LIMITS_ENABLED` | `true` | 对话入口（`/chat`、`/chat/stream`）按有效 `customerNo` 启用限流与并发控制；`false` 关闭 |
 | `CHAT_MAX_REQUESTS_PER_WINDOW` / `CHAT_RATE_LIMIT_WINDOW` | `30` / `1m` | 每个客户在滑动窗口内的最大对话请求数；超限返回 HTTP 429 / `42900` |
 | `CHAT_MAX_CONCURRENT_PER_CUSTOMER` | `2` | 每个客户同时进行的对话请求上限，含流式请求整个管道生命周期；超限返回 HTTP 429 / `42901`（`<=0` 表示不启用该项） |
