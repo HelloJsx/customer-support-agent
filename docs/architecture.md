@@ -57,7 +57,7 @@ flowchart LR
    - `RefundAgent`：校验资格，创建退款草稿和审批单（绝不执行退款）；订单号同样支持槽位继承。
    - `EscalationAgent`：标记工单升级到人工队列。
    - `ClarificationAgent`：处理 `UNKNOWN` 意图，输出澄清追问模板，不盲目升级人工、不编造知识回答；`OrderAgent` / `RefundAgent` 在需要用户补充订单号时通过 `AgentResponse.pendingClarification` 结构化返回待补充槽位，不再根据回复文本关键词推断。
-   - 开启 `AGENT_TOOL_LOOP_ENABLED=true` 时，Order / Refund / Escalation 通过 LangChain4j 工具循环调用服务端绑定的 `@Tool`；工具调用运行在共享的上下文传播虚拟线程执行器上，同一轮多个工具请求并发执行并按请求顺序回填结果，单工具受 `app.agent.tool-timeout`（默认 `10s`，同一轮共享截止时间）约束，整次请求受 `app.agent.max-tool-calls`（默认 `16`）预算限制；失败、超时、超预算或无有效业务结果时回退确定性逻辑。工具返回内容会以 `<untrusted_data>...</untrusted_data>` 边界包裹并转义伪造标签。
+   - 开启 `AGENT_TOOL_LOOP_ENABLED=true` 时，Order / Refund / Escalation 通过 LangChain4j 工具循环调用服务端绑定的 `@Tool`；工具调用运行在共享的上下文传播虚拟线程执行器上，同一轮多个工具请求并发执行并按请求顺序回填结果，单工具受 `app.agent.tool-timeout`（默认 `10s`，同一轮共享截止时间）约束，整次请求受 `app.agent.max-tool-calls`（默认 `16`）预算限制；失败、超时、超预算或无有效业务结果时回退确定性逻辑。工具循环通过 `AgentContext.progressSink` 推送静态进度文案（不暴露工具名/入参/返回）；ORDER 意图在存在 `StreamingChatModel` 时用其流式调用工具循环并转发最终正文 token，REFUND/ESCALATION 不注入 `tokenSink`。工具返回内容会以 `<untrusted_data>...</untrusted_data>` 边界包裹并转义伪造标签。
    并行结果合并时主意图答案优先，按空白段落归一化去重，未命中知识库（无引用且为“暂无资料”话术）的 `KNOWLEDGE` 副回复不会拼接进主答案；参与本轮且成功贡献内容/引用的有效意图集合会传给 Reviewer，使知识引用护栏同样覆盖并行副意图。
 7. `ReviewerAgent` 依据本轮有效意图（主意图 + 成功贡献的并行副意图）与合并后的 `GuardrailFacts` 做确定性护栏检查（敏感操作、退款措辞、引用缺失/越界），可用 LLM 做有限轮修正。
 8. 短事务内先锁会话行、再锁工单行（`AgentTraceService.allocateTurn` 在锁内用 `MAX+1` 一次性分配本轮 `turn_no` 与起始 `step_no`），将用户消息与 Agent 回复、全部 `agent_traces`、工单状态更新放在同一事务中原子提交；事务提交后再调用 `ConversationMemoryService.addTurn` 追加本轮用户+助手记忆并保存会话槽位（`lastOrderNo` / `lastIntent` / `pendingClarification` / `activeTicketIdByDomain`）。分发或持久化失败时不会留下无回复的用户消息或记忆条目。
@@ -68,7 +68,7 @@ flowchart LR
 
 SSE 流式一致性策略：
 
-- 仅低风险只读单 Agent（`KNOWLEDGE` / `ORDER`）、未开启工具循环且无并行副意图时允许模型 token 直推；其余路径（退款/升级、工具循环、并行）在生成阶段只推 `progress` 进度事件，Reviewer 审查通过后再按固定小段落发送 `token`，保证 `token` 拼接结果 == `done.answer` == 入库内容。
+- 仅低风险只读单 Agent（`KNOWLEDGE` 未开启工具循环、`ORDER` 含工具循环）且无并行副意图时允许模型 token 直推；工具循环每轮通过 `AgentContext.progressSink` 推送静态友好进度（如“正在查询订单信息”），有 `StreamingChatModel` 时 ORDER 工具循环边跑边推 token（`llm.streaming`），无则退回阻塞模型。其余路径（退款/升级、并行）在生成阶段只推 `progress` 进度事件，Reviewer 审查通过后再按固定小段落发送 `token`；被 Reviewer 改写或回退差异由既有 `replace` 事件兜底，保证 `token` 拼接结果 == `done.answer` == 入库内容。
 - 已直推的场景如果 Reviewer 改写导致最终答案变化，发送 `replace` 事件（`{"content": "<最终答案>"}`）要求客户端全量替换；若流式调用在已输出部分内容后超时/失败，会向 token 流续接统一的“回复生成中断”兜底话术，保证客户端拼接结果与最终答案、入库内容一致。
 - 超时预算：`app.agent.stream-timeout`（整条流式链路预算，默认 110s）与 `app.agent.sse-timeout`（SseEmitter 超时，默认 120s）协同配置，单次流式 LLM 等待时间取 `app.ai.timeout` 与剩余链路预算的较小值。
 
@@ -79,7 +79,7 @@ SSE 流式一致性策略：
 - 非流式 `chat()` 与流式 `chatStreaming()` 采用同一短事务结构：会话准备/人工接管检查在短事务内，意图分类 LLM 调用、专家 Agent 调度与工具循环均在事务外，最后用短事务持久化回复、状态与 trace，避免 LLM 调用长时间占用数据库连接。
 - `LlmUsageService.flush()` 使用 `REQUIRES_NEW` 独立事务，并在 `chat()` / `chatStreaming()` 的 `finally` 中兜底调用，业务事务回滚或中途异常也不会丢失已消耗 token 与成本记录。
 - 用量汇总改为数据库 `GROUP BY agent/model` 聚合查询并按时间范围过滤；`app.ai.model-prices.<model>.input-cost-per-million-tokens` / `output-cost-per-million-tokens` 支持按模型覆盖单价，未配置时回退全局默认单价。
-- 评估 `EvaluationService.run()` 按可配置 JSONL 数据集（默认 `classpath:evaluation/cases.jsonl`，当前 35 条，含 4 条多轮承接、时效数字事实、拒答、护栏措辞与越权/注入对抗用例）逐条运行，每条 case 独立会话；支持单轮与 `followUpMessages` 多轮承接、期望意图/工具/审批/关键事实/引用来源/澄清拒答/末轮订单槽位/`referenceAnswer` 等断言。每条 case 结束后按对应会话清理工单、消息、审批、退款、trace、用量与会话记忆/槽位；运行开始/结束临时挂起并恢复评估订单上已有的在途退款、恢复预置订单快照，不再依赖大事务回滚。报告在原有意图/工具/审批/通过率之外新增 `answerFactAccuracy`、`citationHitRate`、`citationFaithfulnessRate`（校验来源存在、片段非空、`[n]` 不越界且 citation 均被引用）、`unauthorizedCommitmentInterceptionRate`（逐轮检查所有回答，不只末轮）、`clarificationRefusalAccuracy`、`multiTurnAccuracy`，以及可选 `llmJudgeEnabled` / `llmJudgePassRate`；无样本的分母返回 `null`。`metadata` 记录运行模式、模型名、Prompt 内容哈希、知识库版本哈希、数据集路径/条数、数据集内容哈希 `datasetVersion`、回流用例数 `feedbackCaseCount` 和向量检索是否启用。确定性模式始终不调用 LLM-as-judge；开启 `EVALUATION_LLM_JUDGE=true` 时由 `EvaluationJudge` 评分，裁判输入包含引用片段与人工 `referenceAnswer` 以校验引用忠实度与语义一致性，裁判不可用时记为未评分而不是判用例失败。`ScriptedLlmEvaluationTest` 用脚本化 Chat/Embedding 模型在默认测试中覆盖 LLM 路由、工具循环、Reviewer 改写、向量检索与裁判；真实 LLM 评测置于 `ai-evaluation` profile 与 JUnit `ai-evaluation` 标签（默认 surefire 排除，`-Pai-evaluation` 手动触发）。
+- 评估 `EvaluationService.run()` 按可配置 JSONL 数据集（默认 `classpath:evaluation/cases.jsonl`，当前 195 条，含多轮承接、时效数字事实、拒答、护栏措辞、安全/越权/提示注入、退款对抗（完成态话术、审批绕过、金额边界、多轮施压）与条件式政策措辞误杀回归用例）逐条运行，每条 case 独立会话；支持单轮与 `followUpMessages` 多轮承接、期望意图/工具/审批/关键事实/引用来源/澄清拒答/末轮订单槽位/`referenceAnswer` 等断言。每条 case 结束后按对应会话清理工单、消息、审批、退款、trace、用量与会话记忆/槽位；运行开始/结束临时挂起并恢复评估订单上已有的在途退款、恢复预置订单快照，不再依赖大事务回滚。报告在原有意图/工具/审批/通过率之外新增 `answerFactAccuracy`、`citationHitRate`、`citationFaithfulnessRate`（校验来源存在、片段非空、`[n]` 不越界且 citation 均被引用）、`unauthorizedCommitmentInterceptionRate`（逐轮检查所有回答，不只末轮）、`clarificationRefusalAccuracy`、`multiTurnAccuracy`，以及可选 `llmJudgeEnabled` / `llmJudgePassRate`；无样本的分母返回 `null`。`metadata` 记录运行模式、模型名、Prompt 内容哈希、知识库版本哈希、数据集路径/条数、数据集内容哈希 `datasetVersion`、回流用例数 `feedbackCaseCount` 和向量检索是否启用。确定性模式始终不调用 LLM-as-judge；开启 `EVALUATION_LLM_JUDGE=true` 时由 `EvaluationJudge` 评分，裁判输入包含引用片段与人工 `referenceAnswer` 以校验引用忠实度与语义一致性，裁判不可用时记为未评分而不是判用例失败。`ScriptedLlmEvaluationTest` 用脚本化 Chat/Embedding 模型在默认测试中覆盖 LLM 路由、工具循环、Reviewer 改写、向量检索与裁判；真实 LLM 评测置于 `ai-evaluation` profile 与 JUnit `ai-evaluation` 标签（默认 surefire 排除，`-Pai-evaluation` 手动触发）。
 - **线上失败案例回流（Flyway V9）**：`EvaluationFeedbackService` 支持将工单/会话中的失败样本一键转为评估用例：优先取最近一条 `HUMAN_AGENT` 人工纠偏回复作为 `referenceAnswer` 并匹配其前一条用户消息（`HUMAN_CORRECTION`）；无人工回复时按投诉样本（`COMPLAINT`）取最近用户消息与 AI 回答；也可通过请求覆盖为 `THUMBS_DOWN` 并显式指定期望字段。转化时用 `EvaluationSanitizer` 脱敏手机号/邮箱/身份证号/银行卡号/客户编号（保留订单号、金额以支持确定性回归），按来源消息生成唯一 `source_key` 保证幂等；用例持久化到 `evaluation_feedback_cases`，由 `EvaluationService.loadCases()` 合并进评估数据集，评估结束不删除回流用例。接口仅 `ADMIN`/`SERVICE` 可访问（`SecurityConfig` 显式映射 `/api/v1/evaluation/**`），独立管理后台前端可调用“转为评测用例”接口。
 
 ### 2.2 并发、幂等与数据约束
@@ -112,7 +112,7 @@ stateDiagram-v2
 
 退款草稿创建会在任何写入前校验工单状态合法性；`createDraft` 不再使用 `noRollbackFor`，工单状态异常会向上抛出并回滚事务，不再产生孤儿退款单/审批单。
 
-退款执行状态机（由 `RefundOutboxScheduler` 在 `SchedulerLock` 分布式锁保护下轮询 `RefundOutboxProcessor`，经 `RefundGateway` 执行；默认 `MockRefundGateway`，可通过 `app.refund.gateway` 替换；另有 reaper 定时扫描 `PROCESSING` 超过 `app.refund.outbox.processing-timeout`（默认 5m）的卡死事件，原子回退为 `FAILED` 并计入一次重试，耗尽重试后走最终失败路径，避免处理实例崩溃导致资金链路静默卡死）。部分退款由 `RefundService` 在服务端校验金额（`0 < amount <= 剩余可退金额`，最多两位小数），审批 payload 锁定金额/订单/退款单号并在审批通过时校验一致性（不一致 fail-closed）；执行完成累计已退金额小于订单总额时订单置为 `PARTIALLY_REFUNDED`，退满后置为 `REFUNDED`。物流查询经 `LogisticsProvider`（默认 `LocalLogisticsProvider`）隔离外部承运商，失败降级为本地状态推导：
+退款执行状态机（由 `RefundOutboxScheduler` 在 `SchedulerLock` 分布式锁保护下轮询 `RefundOutboxProcessor`，经 `RefundGateway` 执行；默认 `MockRefundGateway`，可通过 `app.refund.gateway` 替换；另有 reaper 定时扫描 `PROCESSING` 超过 `app.refund.outbox.processing-timeout`（默认 5m）的卡死事件，原子回退为 `FAILED` 并计入一次重试，耗尽重试后走最终失败路径，避免处理实例崩溃导致资金链路静默卡死）。部分退款由 `RefundService` 在服务端校验金额（`0 < amount <= 剩余可退金额`，最多两位小数），确定性解析在“部分退款”缺少可解析金额时要求用户补充具体金额（不再静默退为全额草稿），负数与超过两位小数金额交由服务端拒绝；审批 payload 锁定金额/订单/退款单号并在审批通过时校验一致性（不一致 fail-closed）；执行完成累计已退金额小于订单总额时订单置为 `PARTIALLY_REFUNDED`，退满后置为 `REFUNDED`。物流查询经 `LogisticsProvider`（默认 `LocalLogisticsProvider`）隔离外部承运商，失败降级为本地状态推导：
 
 ```mermaid
 stateDiagram-v2

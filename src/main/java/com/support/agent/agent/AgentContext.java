@@ -28,6 +28,7 @@ public class AgentContext {
     private final String ticketNo;
     private final List<ChatMessage> history;
     private final Consumer<String> tokenSink;
+    private final Consumer<String> progressSink;
     private final Long streamDeadlineNanos;
     private final List<ToolInvocation> toolInvocationSink;
     private final List<Intent> additionalIntents;
@@ -46,6 +47,7 @@ public class AgentContext {
                 .ticketNo(ticketNo)
                 .history(history)
                 .tokenSink(null)
+                .progressSink(null)
                 .streamDeadlineNanos(streamDeadlineNanos)
                 .toolInvocationSink(toolInvocationSink)
                 .additionalIntents(additionalIntents)
@@ -76,6 +78,7 @@ public class AgentContext {
                 .ticketNo(ticketNo)
                 .history(history)
                 .tokenSink(tokenSink)
+                .progressSink(progressSink)
                 .streamDeadlineNanos(streamDeadlineNanos)
                 .toolInvocationSink(toolInvocationSink)
                 .additionalIntents(filtered)
@@ -99,6 +102,7 @@ public class AgentContext {
                 .ticketNo(ticketNo)
                 .history(history)
                 .tokenSink(tokenSink)
+                .progressSink(progressSink)
                 .streamDeadlineNanos(streamDeadlineNanos)
                 .toolInvocationSink(toolInvocationSink)
                 .additionalIntents(additionalIntents)

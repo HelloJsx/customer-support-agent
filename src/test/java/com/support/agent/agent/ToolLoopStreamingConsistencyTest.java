@@ -2,6 +2,7 @@ package com.support.agent.agent;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.support.agent.agent.loop.ScriptedStreamingToolLoopChatModel;
 import com.support.agent.agent.loop.ScriptedToolLoopChatModel;
 import com.support.agent.model.dto.chat.ChatRequest;
 import com.support.agent.model.dto.chat.ChatResponse;
@@ -11,8 +12,6 @@ import com.support.agent.model.enums.MessageRole;
 import com.support.agent.service.TicketService;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import dev.langchain4j.data.message.AiMessage;
-import dev.langchain4j.model.chat.StreamingChatModel;
-import dev.langchain4j.model.chat.response.StreamingChatResponseHandler;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -42,18 +41,21 @@ class ToolLoopStreamingConsistencyTest {
     @Autowired
     private ScriptedToolLoopChatModel chatModel;
     @Autowired
+    private ScriptedStreamingToolLoopChatModel streamingModel;
+    @Autowired
     private TicketService ticketService;
 
     @BeforeEach
     void reset() {
         chatModel.reset();
+        streamingModel.reset();
     }
 
     @Test
-    void toolLoopSuppressesGenerationTokensAndEmitsFinalChunksConsistently() {
-        chatModel.enqueue(AiMessage.from(toolRequest(
+    void orderToolLoopStreamsFinalAnswerTokensWithProgress() {
+        streamingModel.enqueueToolCall(AiMessage.from(toolRequest(
                 "call-1", "queryOrder", "{\"orderNo\":\"ORD-2026001\"}")));
-        chatModel.enqueue(AiMessage.from("订单 ORD-2026001 已签收，承运商顺丰速运。"));
+        streamingModel.enqueueText("订单 ORD-2026001 ", "已签收，承运商顺丰速运。");
         RecordingListener listener = new RecordingListener();
         String conversationId = "test-tool-stream-" + UUID.randomUUID();
 
@@ -62,10 +64,50 @@ class ToolLoopStreamingConsistencyTest {
 
         assertThat(response.answer()).isEqualTo("订单 ORD-2026001 已签收，承运商顺丰速运。");
         assertThat(response.toolsUsed()).contains("queryOrder(ORD-2026001)");
+        assertThat(streamingModel.requests()).hasSize(2);
         assertThat(String.join("", listener.tokens)).isEqualTo(response.answer());
         assertThat(listener.replaces).isEmpty();
         assertThat(listener.progress).isNotEmpty();
         assertThat(listener.progress.get(0)).contains("查询订单");
+        assertThat(listener.progress).contains("正在查询订单信息");
+        assertThat(listener.progress).noneMatch(message -> message.contains("queryOrder"));
+        assertThat(listener.events.indexOf("progress")).isLessThan(listener.events.indexOf("token"));
+        assertThat(listener.done).isSameAs(response);
+        assertThat(lastAssistantMessage(conversationId)).isEqualTo(response.answer());
+    }
+
+    @Test
+    void orderToolLoopStreamRewriteByReviewerEmitsReplaceAndMatchesPersistedContent() {
+        streamingModel.enqueueToolCall(AiMessage.from(toolRequest(
+                "call-1", "queryOrder", "{\"orderNo\":\"ORD-2026001\"}")));
+        streamingModel.enqueueText("订单 ORD-2026001 已退款成功。");
+        RecordingListener listener = new RecordingListener();
+        String conversationId = "test-tool-stream-replace-" + UUID.randomUUID();
+
+        ChatResponse response = orchestrator.chatStreaming(new ChatRequest(
+                "CUST-001", conversationId, "订单 ORD-2026001 到哪了？"), listener);
+
+        assertThat(String.join("", listener.tokens)).isEqualTo("订单 ORD-2026001 已退款成功。");
+        assertThat(listener.replaces).containsExactly(response.answer());
+        assertThat(response.answer()).doesNotContain("已退款成功");
+        assertThat(listener.done).isSameAs(response);
+        assertThat(lastAssistantMessage(conversationId)).isEqualTo(response.answer());
+    }
+
+    @Test
+    void refundToolLoopStillSuppressesGenerationTokensAndUsesBlockingModel() {
+        chatModel.enqueue(AiMessage.from("我将为您处理退款。"));
+        RecordingListener listener = new RecordingListener();
+        String conversationId = "test-tool-stream-refund-" + UUID.randomUUID();
+
+        ChatResponse response = orchestrator.chatStreaming(new ChatRequest(
+                "CUST-001", conversationId, "我要退款，订单 ORD-2026001"), listener);
+
+        assertThat(response.requiresApproval()).isTrue();
+        assertThat(streamingModel.requests()).isEmpty();
+        assertThat(String.join("", listener.tokens)).isEqualTo(response.answer());
+        assertThat(listener.replaces).isEmpty();
+        assertThat(listener.progress).contains("正在校验退款资格并创建退款草稿");
         assertThat(listener.events.indexOf("progress")).isLessThan(listener.events.indexOf("token"));
         assertThat(listener.done).isSameAs(response);
         assertThat(lastAssistantMessage(conversationId)).isEqualTo(response.answer());
@@ -79,7 +121,7 @@ class ToolLoopStreamingConsistencyTest {
                 .orElse(null);
     }
 
-    private static ToolExecutionRequest toolRequest(String id, String name, String arguments) {
+    private ToolExecutionRequest toolRequest(String id, String name, String arguments) {
         return ToolExecutionRequest.builder()
                 .id(id)
                 .name(name)
@@ -89,11 +131,11 @@ class ToolLoopStreamingConsistencyTest {
 
     static class RecordingListener implements ChatStreamListener {
 
-        private final List<String> tokens = new ArrayList<>();
-        private final List<String> progress = new ArrayList<>();
-        private final List<String> replaces = new ArrayList<>();
-        private final List<String> events = new ArrayList<>();
-        private ChatResponse done;
+        final List<String> tokens = new ArrayList<>();
+        final List<String> progress = new ArrayList<>();
+        final List<String> replaces = new ArrayList<>();
+        final List<String> events = new ArrayList<>();
+        ChatResponse done;
 
         @Override
         public void onMeta(StreamMeta meta) {
@@ -134,14 +176,8 @@ class ToolLoopStreamingConsistencyTest {
         }
 
         @Bean
-        StreamingChatModel forbiddenStreamingChatModel() {
-            return new StreamingChatModel() {
-                @Override
-                public void chat(dev.langchain4j.model.chat.request.ChatRequest request,
-                                 StreamingChatResponseHandler handler) {
-                    throw new AssertionError("tool-loop path must not directly stream tokens");
-                }
-            };
+        ScriptedStreamingToolLoopChatModel scriptedStreamingToolLoopChatModel() {
+            return new ScriptedStreamingToolLoopChatModel();
         }
     }
 }

@@ -277,6 +277,7 @@ public class AgentOrchestrator {
                 }
             };
         }
+        Consumer<String> progressSink = listener == null ? null : listener::onProgress;
         AgentContext context = AgentContext.builder()
                 .conversationId(conversationId)
                 .customerNo(request.customerNo())
@@ -289,6 +290,7 @@ public class AgentOrchestrator {
                 .ticketNo(ticket.getTicketNo())
                 .history(preparation.history())
                 .tokenSink(tokenSink)
+                .progressSink(progressSink)
                 .streamDeadlineNanos(streamDeadlineNanos)
                 .toolInvocationSink(new CopyOnWriteArrayList<>())
                 .build();
@@ -296,20 +298,21 @@ public class AgentOrchestrator {
     }
 
     /**
-     * Direct model token streaming is only allowed for low-risk read-only single-agent answers
-     * without tool loops or parallel fan-out. Everything else is reviewed first and emitted as
-     * final chunks so client text, done.answer and persisted content stay identical.
+     * Direct model token streaming is allowed for low-risk read-only single-agent answers: KNOWLEDGE
+     * (when the tool loop is off) and ORDER (including the tool loop, which streams the final answer
+     * through {@link ToolLoopService} when a streaming model is available). Sensitive intents and
+     * parallel fan-out are always reviewed first and emitted as final chunks so client text,
+     * done.answer and persisted content stay identical.
      */
     boolean isSafeToStreamDirectly(Intent intent, List<Intent> parallelIntents) {
         if (intent != Intent.KNOWLEDGE && intent != Intent.ORDER) {
             return false;
         }
-        if (agentProperties.isToolLoopEnabled()) {
+        if (agentProperties.isParallelAgentsEnabled()
+                && parallelIntents != null && !parallelIntents.isEmpty()) {
             return false;
         }
-        return !agentProperties.isParallelAgentsEnabled()
-                || parallelIntents == null
-                || parallelIntents.isEmpty();
+        return intent == Intent.ORDER || !agentProperties.isToolLoopEnabled();
     }
 
     private String progressFor(Intent intent) {

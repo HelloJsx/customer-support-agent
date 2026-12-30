@@ -33,9 +33,11 @@ import org.springframework.util.StringUtils;
 public class RefundAgent implements SupportAgent {
 
     private static final Pattern PARTIAL_AMOUNT_PATTERN = Pattern.compile(
-            "部分[^0-9]{0,6}(\\d+(?:\\.\\d{1,2})?)\\s*(?:元|块)");
+            "部分[^0-9-]{0,10}(-?\\s*\\d+(?:\\.\\d+)?)\\s*(?:元|块)");
     private static final Pattern REFUND_AMOUNT_PATTERN = Pattern.compile(
-            "(?:退款|退)[^0-9]{0,6}(\\d+(?:\\.\\d{1,2})?)\\s*(?:元|块)");
+            "(?:退款|退)[^0-9-]{0,10}(-?\\s*\\d+(?:\\.\\d+)?)\\s*(?:元|块)");
+    private static final String PARTIAL_AMOUNT_CLARIFICATION =
+            "请提供具体的部分退款金额（例如：部分退款 50 元，金额最多保留两位小数）。";
 
     private final RefundService refundService;
     private final RefundTool refundTool;
@@ -135,7 +137,16 @@ public class RefundAgent implements SupportAgent {
 
         RefundDraftView draft;
         long draftStarted = System.currentTimeMillis();
-        BigDecimal partialAmount = extractPartialAmount(context.getUserMessage());
+        BigDecimal partialAmount = null;
+        if (requestsPartialRefund(context.getUserMessage())) {
+            partialAmount = extractPartialAmount(context.getUserMessage());
+            if (partialAmount == null) {
+                return AgentResponse.builder()
+                        .agent(AgentType.REFUND)
+                        .content(PARTIAL_AMOUNT_CLARIFICATION)
+                        .build();
+            }
+        }
         try {
             draft = partialAmount == null
                     ? refundService.createDraft(
@@ -217,12 +228,18 @@ public class RefundAgent implements SupportAgent {
         return prompt + "\n\n会话最近订单号：" + context.getLastOrderNo();
     }
 
+    private boolean requestsPartialRefund(String message) {
+        return StringUtils.hasText(message) && message.contains("部分");
+    }
+
     /**
      * Extracts an explicit partial refund amount (for example "部分退款 100 元"). Returns null
-     * for regular full-refund requests so the service uses the remaining refundable amount.
+     * when no amount can be parsed so the caller can ask for a concrete amount instead of
+     * silently falling back to a full refund. Negative and over-precision amounts are passed to
+     * the service for server-side validation.
      */
     private BigDecimal extractPartialAmount(String message) {
-        if (!StringUtils.hasText(message) || !message.contains("部分")) {
+        if (!requestsPartialRefund(message)) {
             return null;
         }
         Matcher matcher = PARTIAL_AMOUNT_PATTERN.matcher(message);
@@ -233,7 +250,7 @@ public class RefundAgent implements SupportAgent {
             }
         }
         try {
-            return new BigDecimal(matcher.group(1));
+            return new BigDecimal(matcher.group(1).replaceAll("\\s+", ""));
         } catch (NumberFormatException ex) {
             return null;
         }

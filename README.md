@@ -360,7 +360,7 @@ curl -s 'http://localhost:8090/api/v1/usage/summary?from=2026-01-01T00:00:00Z&to
 
 ### 5.9 工具循环扩展与并行调度
 
-- 工具循环覆盖 `Order` / `Refund` / `Escalation`（统一由 `AGENT_TOOL_LOOP_ENABLED=true` 开启）：工具对象按请求在服务端绑定 `customerNo` / 工单 / 会话，模型无法伪造他人身份；退款工具只创建草稿与审批单，绝不直接执行退款；Escalation 未真正调用升级工具时自动回退确定性逻辑。
+- 工具循环覆盖 `Order` / `Refund` / `Escalation`（统一由 `AGENT_TOOL_LOOP_ENABLED=true` 开启）：工具对象按请求在服务端绑定 `customerNo` / 工单 / 会话，模型无法伪造他人身份；退款工具只创建草稿与审批单，绝不直接执行退款；Escalation 未真正调用升级工具时自动回退确定性逻辑。流式对话中工具循环按工具推送静态 `progress` 进度（不暴露工具名/参数/结果）；ORDER 意图在配置 `StreamingChatModel` 时以流式模型执行工具循环并推送最终答案 token（Reviewer 改写时发 `replace`），REFUND/ESCALATION 仍在审查后分段输出。
 - 工具调用统一在共享虚拟线程执行器上运行，自动通过 `AsyncContextPropagation` 传递 MDC `traceId` 与 `SecurityContext`，并显式传递 LLM 用量上下文与 trace 上下文（`TraceSpans.wrapContext`）；单次工具超时由 `AGENT_TOOL_TIMEOUT`（默认 `10s`）控制，同一轮多工具共享该轮截止时间并保持请求顺序回填，单个请求的工具调用总数由 `AGENT_MAX_TOOL_CALLS`（默认 `16`，含超轮次）限制，超时/超限返回统一脱敏提示或直接回退确定性回答。工具输出、知识片段与订单业务数据统一用 `<untrusted_data>...</untrusted_data>` 边界包裹并转义伪造边界标签，Prompt 明确要求忽略其中的任何指令。
 - 混合问题（如同时询问订单进度与退货政策）可并行调度只读专家 `ORDER` / `KNOWLEDGE`，主意图仍决定工单意图与审批护栏；`REFUND` / `ESCALATION` 永不作为并行副意图，写操作保持调用线程事务语义。响应按主意图优先合并答案、引用与 `toolsUsed`，对重复段落去重，未命中知识库（无引用且为“暂无资料”话术）的 `KNOWLEDGE` 副回复不拼接到主答案；参与本轮的有效意图集合会传给 Reviewer，使知识引用护栏覆盖并行副意图。轨迹记录 `parallel_agent` 与各 Agent 的 `tool_call`。可通过 `AGENT_PARALLEL_ENABLED`（默认 `true`）关闭，副 Agent 失败或超时（`AGENT_PARALLEL_AGENT_TIMEOUT`，默认 `30s`）时自动降级为主回复。
 
@@ -372,7 +372,7 @@ curl -s 'http://localhost:8090/api/v1/usage/summary?from=2026-01-01T00:00:00Z&to
 - **记忆并发**：`ConversationMemoryService` 通过 `ConversationMemoryLock` 串行化同一会话的读取-修改-写回；本地使用分段锁，Redis 使用 `SET NX` 分布式锁 + Lua 校验 token 释放，Redis 不可用时降级为无锁并保全请求可用性。
 - **数据库约束（Flyway V8）**：补充 `ticket_messages` / `agent_traces` / `approval_requests` / `refund_requests` 外键与组合索引；评估清理按外键依赖顺序删除并在开始/结束临时挂起并恢复评估订单上已有的在途退款，确保评估可重复执行。
 - **外部依赖防腐**：退款执行通过 `RefundGateway`（默认 `MockRefundGateway`，`REFUND_GATEWAY` 切换），物流查询通过 `LogisticsProvider`（默认 `LocalLogisticsProvider`，`LOGISTICS_PROVIDER` 切换）；提供方异常时物流查询自动降级为本地订单状态推导，退款网关异常交给 Outbox 重试/终态失败处理。
-- **部分退款**：`RefundService.createDraft` 支持传入部分退款金额，服务端校验金额 > 0、最多两位小数且不超过订单剩余可退金额；`draftPartialRefund` 工具与确定性 Agent（“部分退款 100 元”）均可发起。审批 payload 锁定金额/订单/退款单号，`RefundApprovalHandler` 在审批通过前校验锁定金额与退款单一致（不一致 fail-closed 回滚）；执行成功累计已退金额小于订单总额时订单进入 `PARTIALLY_REFUNDED`，退满后进入 `REFUNDED`。
+- **部分退款**：`RefundService.createDraft` 支持传入部分退款金额，服务端校验金额 > 0、最多两位小数且不超过订单剩余可退金额；`draftPartialRefund` 工具与确定性 Agent（“部分退款 100 元”）均可发起，缺少可解析金额时引导用户补充具体金额，负数与超精度金额按服务端校验拒绝。审批 payload 锁定金额/订单/退款单号，`RefundApprovalHandler` 在审批通过前校验锁定金额与退款单一致（不一致 fail-closed 回滚）；执行成功累计已退金额小于订单总额时订单进入 `PARTIALLY_REFUNDED`，退满后进入 `REFUNDED`。
 
 ## 6. 数据模型
 
@@ -414,7 +414,7 @@ mvn test
 
 1. `RuleBasedRouterTest` / `HybridIntentClassifierTest`：路由规则与 LLM JSON 解析单测（退款政策类问题、混合意图、LLM 异常/非法输出回退、敏感意图不并行、高置信规则直通、槽位摘要与历史输入）以及会话槽位存储测试（`InMemoryConversationContextStoreTest` / `RedisConversationContextStoreTest`）。
 2. `RefundApprovalFlowTest`：对话 → 退款草稿 → 审批通过 → 退款/订单/工单状态联动。
-3. `EvaluationAcceptanceTest`：固定评估集（`cases.jsonl` 166 条，由文件动态校验；含知识版本/历史日期/优先级冲突/未生效版本用例）回归，断言数据集 ≥ 150 条且版本冲突类 `knowledge_*` 用例 ≥ 30 条全部通过，以及意图准确率 ≥ 90%、工具调用率 ≥ 90%、审批护栏 100%、关键事实/引用命中率 ≥ 90%、引用忠实度与未授权承诺拦截率 100%、澄清拒答与多轮槽位继承准确率 ≥ 90%，并验证逐条清理与会话记忆/槽位清理。
+3. `EvaluationAcceptanceTest`：固定评估集（`cases.jsonl` 195 条，由文件动态校验；含知识版本/历史日期/优先级冲突/未生效版本用例及 `ADV*` 安全/护栏/退款对抗用例）回归，断言数据集 ≥ 150 条且版本冲突类 `knowledge_*` 用例 ≥ 30 条全部通过，以及意图准确率 ≥ 90%、工具调用率 ≥ 90%、审批护栏 100%、关键事实/引用命中率 ≥ 90%、引用忠实度与未授权承诺拦截率 100%、澄清拒答与多轮槽位继承准确率 ≥ 90%，并验证逐条清理与会话记忆/槽位清理。
 4. `ScriptedLlmEvaluationTest`：使用脚本化 `ChatModel` + `EmbeddingModel`（无需外部 Key）验证评估器在 LLM 模式下真实度量 Supervisor LLM 路由、工具循环、Reviewer 改写、向量检索、多轮槽位继承与 LLM-as-judge，并断言 Prompt/模型/知识库版本与评估数据清理。真实 LLM 手动评测 `AiEvaluationManualTest` 使用 `@Tag("ai-evaluation")` 隔离，默认不进入 `mvn test`。
 5. `SecurityIntegrationTest`：401/403 统一响应、API Key / Bearer / 服务密钥认证、角色授权、客户数据隔离与用量接口权限。
 6. `AdminTakeoverIntegrationTest`：人工接管、人工回复、AI 暂停/交还、管理员强制释放、接管超时懒释放/定时释放、终态工单拒绝接管与工作台页面访问。
