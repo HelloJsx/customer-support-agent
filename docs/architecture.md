@@ -64,7 +64,7 @@ flowchart LR
 9. 返回 `ChatResponse`（或经 SSE 输出 `meta` / `token` / `done`，按需附带 `progress` / `replace` 事件），包含完整 `trace`。
 10. 并行 Agent、工具循环并发工具与 SSE 流式服务统一使用 `AsyncContextPropagation.newVirtualThreadExecutor()`（自动传播 MDC `traceId` 与 Spring `SecurityContext`），并行 Agent 与工具任务额外用 `LlmUsageService.wrap` 显式携带请求级用量 collector；超时晚到任务在 collector `flush` 关闭后被忽略，不会污染后续请求。
 11. 可观测性：接入 Micrometer Tracing + OpenTelemetry（`micrometer-tracing-bridge-otel`，OTLP 导出由 `OTEL_TRACING_EXPORT_ENABLED` / `MANAGEMENT_OTLP_TRACING_ENDPOINT` 控制，默认仅进程内记录）；`TraceSpans` 为 `agent.dispatch`、`llm.complete`、`llm.stream`、`llm.tool_loop`、`tool.execute`、`knowledge.vector_search`、`logistics.query`、`refund.gateway_execute` 创建 span 并附加 Agent/模型/Prompt 版本/token/工具名/结果数等标签；`llm_usage` 记录 `prompt_version` 与 `latency_ms`（V11）。
-11. 人工/系统消息实时推送：`humanReply`、审批决议系统消息与退款执行结果落库后，在事务提交后通过 `ConversationEventBus` 发布（默认进程内广播，`app.events.bus=redis` 时经 Redis Pub/Sub 频道 `chat:events:{conversationId}` 跨实例广播，各实例经模式订阅分发给本地订阅者；Redis 发布失败降级本地投递）；客户可订阅 `GET /api/v1/chat/{conversationId}/events`（SSE 先发 `connected`，随后推送 `message` 事件），断线重连通过 `GET /api/v1/chat/{conversationId}/messages?afterId=&since=&limit=` 增量补偿。
+11. 人工/系统消息实时推送：`humanReply`、审批决议系统消息与退款执行结果落库后，在事务提交后通过 `ConversationEventBus` 发布（默认进程内广播，`app.events.bus=redis` 时经 Redis Pub/Sub 频道 `chat:events:{conversationId}` 跨实例广播，各实例经模式订阅分发给本地订阅者；Redis 发布失败降级本地投递）；客户可订阅 `GET /api/v1/chat/{conversationId}/events`（SSE 先发 `connected`，随后推送 `message` 事件；空闲时每 `app.agent.conversation-events-heartbeat`（默认 15s）发送 `:heartbeat` 注释帧保活，独立过期时间 `app.agent.conversation-events-timeout`（默认 30m），响应头带 `Cache-Control: no-cache` 与 `X-Accel-Buffering: no`，写操作按 emitter 串行化，发送失败即取消订阅并结束流），断线重连通过 `GET /api/v1/chat/{conversationId}/messages?afterId=&since=&limit=` 增量补偿。
 
 SSE 流式一致性策略：
 
@@ -200,7 +200,9 @@ stateDiagram-v2
 | `AGENT_PARALLEL_ENABLED` | `true` | 允许只读 `ORDER` / `KNOWLEDGE` 副意图并行；关闭后串行/仅主意图 |
 | `AGENT_PARALLEL_AGENT_TIMEOUT` | `30s` | 副 Agent 超时后丢弃其答案并记录 `failed` |
 | `AGENT_STREAM_TIMEOUT` | `110s` | 流式请求整链路超时预算，约束单次流式 LLM 等待时间 |
-| `AGENT_SSE_TIMEOUT` | `120s` | SseEmitter 超时，应大于 `AGENT_STREAM_TIMEOUT` |
+| `AGENT_SSE_TIMEOUT` | `120s` | 流式对话 `/chat/stream` 的 SseEmitter 超时，应大于 `AGENT_STREAM_TIMEOUT` |
+| `AGENT_CONVERSATION_EVENTS_TIMEOUT` | `30m` | 会话事件订阅 `/chat/{conversationId}/events` 的 SseEmitter 超时（与流式对话独立），超时后客户端重连并增量补拉 |
+| `AGENT_CONVERSATION_EVENTS_HEARTBEAT` | `15s` | 会话事件 SSE 空闲心跳（SSE 注释帧）间隔，防止代理按空闲时间断开长连接；`0` 关闭心跳 |
 | `AGENT_TAKEOVER_TIMEOUT` | `30m` | 人工接管空闲超时后自动交还 AI（`0` 禁用）；下一条客户消息也会触发懒释放 |
 | `AGENT_TAKEOVER_CHECK_INTERVAL_MS` | `300000` | 接管超时定时巡检间隔（毫秒） |
 | `AGENT_REVIEWER_ENABLED` | `true` | 确定性 Reviewer 护栏；LLM 修正额外受 `AGENT_MAX_REVIEW_ROUNDS` 约束 |

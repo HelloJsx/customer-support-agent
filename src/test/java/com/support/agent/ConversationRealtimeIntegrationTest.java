@@ -32,6 +32,7 @@ import org.springframework.test.web.servlet.MvcResult;
 
 @SpringBootTest(properties = {
         "app.agent.sse-timeout=500ms",
+        "app.agent.conversation-events-heartbeat=1s",
         "app.refund.outbox.enabled=false"
 })
 @AutoConfigureMockMvc
@@ -143,6 +144,37 @@ class ConversationRealtimeIntegrationTest {
         JsonNode history = history(conversationId).get("data");
         assertThat(history.findValuesAsText("content"))
                 .anyMatch(content -> content.contains("人工审批通过"));
+    }
+
+    @Test
+    void eventsStreamSendsHeartbeatCommentsWhileIdle() throws Exception {
+        JsonNode chat = chat("Authorization", AuthTestSupport.customerAuthorization(mockMvc, "CUST-001"),
+                "CUST-001", null, "你好");
+        String conversationId = chat.get("conversationId").asText();
+
+        MvcResult sseResult = mockMvc.perform(get("/api/v1/chat/" + conversationId + "/events")
+                        .header("Authorization", AuthTestSupport.bearer(AuthTestSupport.customerToken(mockMvc, "CUST-001"))))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+
+        long deadline = System.currentTimeMillis() + 5000;
+        String body = "";
+        while (System.currentTimeMillis() < deadline) {
+            body = sseResult.getResponse().getContentAsString(StandardCharsets.UTF_8);
+            if (body.contains(":heartbeat")) {
+                break;
+            }
+            Thread.sleep(50);
+        }
+        try {
+            sseResult.getRequest().getAsyncContext().complete();
+        } catch (Exception ignored) {
+            // Async context may already be complete.
+        }
+
+        assertThat(body).contains("event:connected").contains(":heartbeat");
+        assertThat(sseResult.getResponse().getHeader("Cache-Control")).isEqualTo("no-cache");
+        assertThat(sseResult.getResponse().getHeader("X-Accel-Buffering")).isEqualTo("no");
     }
 
     private MvcResult performChat(String headerName, String apiKey, String customerNo,

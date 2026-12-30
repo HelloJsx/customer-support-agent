@@ -17,6 +17,7 @@ import com.support.agent.service.TicketService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
@@ -25,6 +26,7 @@ import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.util.StringUtils;
 import org.springframework.validation.annotation.Validated;
@@ -102,14 +104,18 @@ public class ChatController {
     }
 
     @Operation(summary = "订阅会话实时事件（SSE）",
-            description = "订阅指定会话的新消息事件，事件名为 message，数据为新增消息 MessageView。"
+            description = "订阅指定会话的新消息事件，事件名为 message，数据为新增消息 MessageView；"
+                    + "每 app.agent.conversation-events-heartbeat（默认 15s）发送一次 SSE 注释心跳保持连接。"
                     + "权限：CUSTOMER / AGENT / ADMIN / SERVICE；CUSTOMER 只能订阅自身会话。"
                     + "Apifox 中仅支持手动调试。")
     @GetMapping(value = "/{conversationId}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter events(
             @Parameter(description = "会话 ID", example = "2f1c8b0e-1a2b-4c3d-9e8f-0123456789ab")
-            @PathVariable String conversationId) {
+            @PathVariable String conversationId,
+            HttpServletResponse response) {
         requireConversationAccess(conversationId);
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-cache");
+        response.setHeader("X-Accel-Buffering", "no");
         return conversationEventService.subscribe(conversationId);
     }
 

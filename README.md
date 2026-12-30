@@ -461,6 +461,8 @@ mvn test
 | `CHAT_LIMITS_CONCURRENCY_TTL` | `10m` | Redis 并发计数键 TTL，防止实例崩溃后槽位永久泄漏 |
 | `KNOWLEDGE_REFRESH_CHECK_INTERVAL_MS` | `30000` | Redis 模式下知识索引定时对账间隔（毫秒），补偿丢失的跨实例刷新信号 |
 | `SCHEDULER_LOCK_STORE` | `in-memory` | `docker` 使用 `redis`；退款 Outbox 轮询与接管超时释放任务通过分布式锁保证多实例每轮仅一个实例执行，Redis 不可用时降级本实例执行 |
+| `AGENT_CONVERSATION_EVENTS_HEARTBEAT` | `15s` | 会话事件 SSE（`/chat/{conversationId}/events`）空闲心跳间隔，发送 SSE 注释帧防止代理断开；`0` 关闭 |
+| `AGENT_CONVERSATION_EVENTS_TIMEOUT` | `30m` | 会话事件 SSE 订阅超时，与流式对话的 `AGENT_SSE_TIMEOUT`（120s）独立 |
 | `CHAT_LIMITS_ENABLED` | `true` | 对话入口（`/chat`、`/chat/stream`）按有效 `customerNo` 启用限流与并发控制；`false` 关闭 |
 | `CHAT_MAX_REQUESTS_PER_WINDOW` / `CHAT_RATE_LIMIT_WINDOW` | `30` / `1m` | 每个客户在滑动窗口内的最大对话请求数；超限返回 HTTP 429 / `42900` |
 | `CHAT_MAX_CONCURRENT_PER_CUSTOMER` | `2` | 每个客户同时进行的对话请求上限，含流式请求整个管道生命周期；超限返回 HTTP 429 / `42901`（`<=0` 表示不启用该项） |

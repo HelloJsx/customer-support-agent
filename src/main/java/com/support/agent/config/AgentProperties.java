@@ -37,6 +37,12 @@ public class AgentProperties {
     /** SSE emitter timeout; should be larger than streamTimeout so the inner pipeline finishes first. */
     private Duration sseTimeout = Duration.ofSeconds(120);
 
+    /** Timeout for the long-lived conversation events SSE subscription; kept alive by heartbeats. */
+    private Duration conversationEventsTimeout = Duration.ofMinutes(30);
+
+    /** Interval between SSE heartbeat comments on conversation event streams; zero disables heartbeats. */
+    private Duration conversationEventsHeartbeat = Duration.ofSeconds(15);
+
     /** Auto-release human takeover after this idle duration; zero or negative disables timeout. */
     private Duration takeoverTimeout = Duration.ofMinutes(30);
 }
