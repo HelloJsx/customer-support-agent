@@ -74,9 +74,13 @@ public class ReviewerAgent {
     }
 
     public Optional<String> revise(AgentContext context, AgentResponse draft, String feedback) {
+        String slotHint = StringUtils.hasText(context.getLastOrderNo())
+                ? "\n\n会话最近订单号：" + context.getLastOrderNo()
+                : "";
         String instruction = "用户问题：\n" + context.getUserMessage()
                 + "\n\n需要审查的草稿回复：\n" + (draft.content() == null ? "" : draft.content())
                 + "\n\n审查意见：\n" + feedback
+                + slotHint
                 + "\n\n请根据审查意见改写回复，只输出最终发给客户的文本。";
         return llmClient.complete("REVIEWER", promptLoader.get("reviewer"),
                 List.of(dev.langchain4j.data.message.UserMessage.from(instruction)));

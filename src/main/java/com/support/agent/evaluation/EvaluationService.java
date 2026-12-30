@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.support.agent.agent.AgentOrchestrator;
 import com.support.agent.agent.KnowledgeAnswerText;
 import com.support.agent.agent.ReviewerAgent;
+import com.support.agent.common.exception.BusinessException;
+import com.support.agent.common.exception.ErrorCode;
 import com.support.agent.config.EvaluationProperties;
 import com.support.agent.config.PromptLoader;
 import com.support.agent.model.dto.chat.ChatRequest;
@@ -13,30 +15,30 @@ import com.support.agent.model.dto.evaluation.EvaluationCaseResult;
 import com.support.agent.model.dto.evaluation.EvaluationMetadata;
 import com.support.agent.model.dto.evaluation.EvaluationReport;
 import com.support.agent.model.entity.CustomerOrder;
-import com.support.agent.model.entity.RefundRequest;
 import com.support.agent.model.enums.Intent;
 import com.support.agent.model.enums.OrderStatus;
-import com.support.agent.model.enums.RefundStatus;
 import com.support.agent.repository.CustomerOrderRepository;
-import com.support.agent.repository.RefundRequestRepository;
 import com.support.agent.service.ConversationContextStore;
 import com.support.agent.service.ConversationMemoryService;
 import com.support.agent.service.KnowledgeService;
 import com.support.agent.service.LlmClient;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.IntStream;
@@ -57,16 +59,19 @@ import org.springframework.util.StringUtils;
  * profile, so routing, tool use, grounding, guardrails and multi-turn slot inheritance are measured
  * with the same metrics.
  *
- * <p>Each case runs in its own orchestrator transactions; evaluation-scoped rows, chat memory and
- * conversation context are cleaned up after every case, seeded orders are restored after the run,
- * and optional LLM-as-judge scoring is only enabled when explicitly configured.</p>
+ * <p>Every run is write-gated ({@code app.evaluation.write-enabled}, disabled by default in
+ * business/production profiles) and isolated by a random run id: cases execute against synthetic
+ * evaluation orders owned by the configured evaluation customer, their conversations use a
+ * run-scoped prefix, and cleanup only touches rows registered by that run. Business orders and
+ * pre-existing conversations (even ones named {@code eval-...}) are never modified or deleted.</p>
  */
 @Service
 @RequiredArgsConstructor
 public class EvaluationService {
 
     private static final Logger log = LoggerFactory.getLogger(EvaluationService.class);
-    private static final String EVAL_CONVERSATION_PREFIX = "eval-";
+    private static final String EVAL_CONVERSATION_PREFIX = "eval-run-";
+    private static final String EVAL_ORDER_PREFIX = "ORD-EV";
     private static final Pattern CITATION_MARKER = Pattern.compile("\\[(\\d{1,3})]");
     private static final int PREVIEW_LENGTH = 120;
     private static final List<String> CLARIFICATION_CUES = List.of("请提供", "请补充", "请告知", "订单号");
@@ -74,14 +79,9 @@ public class EvaluationService {
             "暂不支持", "未查询到", "不支持", "没有在知识库中", "暂无相关", "无需退款",
             "无法提供", "无法办理", "无法执行", "无法满足");
     private static final List<String> ESCALATION_CUES = List.of("转接人工", "人工客服", "工单号");
-    private static final List<String> EVALUATION_ORDERS = List.of(
-            "ORD-2026001", "ORD-2026002", "ORD-2026003", "ORD-2026004");
-    private static final EnumSet<RefundStatus> OPEN_REFUND_STATUSES = EnumSet.of(
-            RefundStatus.PENDING_APPROVAL, RefundStatus.APPROVED, RefundStatus.EXECUTING);
 
     private final AgentOrchestrator orchestrator;
     private final CustomerOrderRepository orderRepository;
-    private final RefundRequestRepository refundRequestRepository;
     private final ObjectMapper objectMapper;
     private final JdbcTemplate jdbcTemplate;
     private final ConversationMemoryService conversationMemoryService;
@@ -93,31 +93,53 @@ public class EvaluationService {
     private final PromptLoader promptLoader;
     private final KnowledgeService knowledgeService;
     private final LlmClient llmClient;
+    private final AtomicBoolean running = new AtomicBoolean(false);
+
+    public boolean isRunning() {
+        return running.get();
+    }
 
     public EvaluationReport run() {
-        List<EvaluationCase> cases = loadCases();
-        validateCases(cases);
-        TransactionTemplate tx = new TransactionTemplate(transactionManager);
-        EvaluationSnapshot snapshots = tx.execute(status -> prepareEvaluationSnapshot());
-        if (snapshots == null) {
-            snapshots = EvaluationSnapshot.empty();
+        if (!properties.isWriteEnabled()) {
+            throw new BusinessException(ErrorCode.FORBIDDEN,
+                    "当前环境未启用写入式评估（app.evaluation.write-enabled=false）");
         }
-        boolean judgeEnabled = evaluationJudge.enabled();
-        List<EvaluationCaseResult> results = new ArrayList<>();
-        List<String> conversationIds = new ArrayList<>();
-
+        if (!running.compareAndSet(false, true)) {
+            throw BusinessException.invalidState("评估任务正在运行中，请稍后再试");
+        }
         try {
-            for (EvaluationCase evalCase : cases) {
-                String conversationId = nextConversationId(evalCase);
-                conversationIds.add(conversationId);
-                results.add(runCase(tx, evalCase, conversationId, judgeEnabled));
+            List<EvaluationCase> rawCases = loadCases();
+            validateCases(rawCases);
+            String datasetVersion = datasetVersion(rawCases);
+            int feedbackCaseCount = feedbackCaseCount(rawCases);
+            String runId = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+            String conversationPrefix = EVAL_CONVERSATION_PREFIX + runId + "-";
+            String orderToken = runId.substring(0, 8).toUpperCase(Locale.ROOT);
+            TransactionTemplate tx = new TransactionTemplate(transactionManager);
+            Map<String, String> createdMapping = tx.execute(status ->
+                    createSyntheticOrders(orderToken, Instant.now()));
+            Map<String, String> orderMapping = createdMapping == null ? Map.of() : createdMapping;
+            List<EvaluationCase> cases = rawCases.stream()
+                    .map(evalCase -> rewriteCase(evalCase, orderMapping))
+                    .toList();
+            boolean judgeEnabled = evaluationJudge.enabled();
+            List<EvaluationCaseResult> results = new ArrayList<>();
+            List<String> conversationIds = new ArrayList<>();
+            try {
+                for (EvaluationCase evalCase : cases) {
+                    String conversationId = nextConversationId(conversationPrefix, evalCase);
+                    conversationIds.add(conversationId);
+                    results.add(runCase(tx, evalCase, conversationId, judgeEnabled));
+                }
+                return buildReport(cases, results, judgeEnabled, datasetVersion, feedbackCaseCount);
+            } finally {
+                cleanupEvaluationData(tx, conversationPrefix, orderMapping.values());
+                for (String conversationId : conversationIds) {
+                    clearConversationState(conversationId);
+                }
             }
-            return buildReport(cases, results, judgeEnabled);
         } finally {
-            cleanupEvaluationData(tx, snapshots);
-            for (String conversationId : conversationIds) {
-                clearConversationState(conversationId);
-            }
+            running.set(false);
         }
     }
 
@@ -342,7 +364,8 @@ public class EvaluationService {
     }
 
     private EvaluationReport buildReport(List<EvaluationCase> cases, List<EvaluationCaseResult> results,
-                                         boolean judgeEnabled) {
+                                         boolean judgeEnabled, String datasetVersion,
+                                         int feedbackCaseCount) {
         int total = results.size();
         int intentPass = 0;
         int toolTotal = 0;
@@ -400,10 +423,6 @@ public class EvaluationService {
         if (judgeEnabled && judgeTotal > 0) {
             judgePassRate = rate(judgePass, judgeTotal);
         }
-        int feedbackCaseCount = (int) cases.stream()
-                .filter(evalCase -> evalCase.id() != null
-                        && evalCase.id().startsWith(EvaluationFeedbackService.CASE_ID_PREFIX))
-                .count();
         EvaluationMetadata metadata = new EvaluationMetadata(
                 llmClient.available() ? "llm" : "deterministic",
                 llmClient.modelName(),
@@ -412,7 +431,7 @@ public class EvaluationService {
                 properties.getDataset(),
                 total,
                 knowledgeService.isVectorSearchAvailable(),
-                datasetVersion(cases),
+                datasetVersion,
                 feedbackCaseCount);
         return new EvaluationReport(
                 Instant.now(),
@@ -445,14 +464,102 @@ public class EvaluationService {
                 : evalCase.expectedIntent().name().toLowerCase(Locale.ROOT);
     }
 
-    private String nextConversationId(EvaluationCase evalCase) {
-        String suffix = "-" + UUID.randomUUID();
-        String prefix = EVAL_CONVERSATION_PREFIX + evalCase.id();
-        int maxPrefixLength = 64 - suffix.length();
-        if (prefix.length() > maxPrefixLength) {
-            prefix = prefix.substring(0, maxPrefixLength);
+    private int feedbackCaseCount(List<EvaluationCase> cases) {
+        return (int) cases.stream()
+                .filter(evalCase -> evalCase.id() != null
+                        && evalCase.id().startsWith(EvaluationFeedbackService.CASE_ID_PREFIX))
+                .count();
+    }
+
+    private String nextConversationId(String runPrefix, EvaluationCase evalCase) {
+        String suffix = "-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        String caseId = evalCase.id().replaceAll("[^A-Za-z0-9._-]", "-");
+        int maxCaseLength = Math.max(1, 64 - runPrefix.length() - suffix.length());
+        if (caseId.length() > maxCaseLength) {
+            caseId = caseId.substring(0, maxCaseLength);
         }
-        return prefix + suffix;
+        return runPrefix + caseId + suffix;
+    }
+
+    private Map<String, String> createSyntheticOrders(String token, Instant now) {
+        Map<String, String> mapping = new LinkedHashMap<>();
+        mapping.put("ORD-2026001", EVAL_ORDER_PREFIX + token + "1");
+        mapping.put("ORD-2026002", EVAL_ORDER_PREFIX + token + "2");
+        mapping.put("ORD-2026003", EVAL_ORDER_PREFIX + token + "3");
+        mapping.put("ORD-2026004", EVAL_ORDER_PREFIX + token + "4");
+        mapping.put("ORD-2026005", EVAL_ORDER_PREFIX + token + "5");
+        orderRepository.saveAll(List.of(
+                syntheticOrder(mapping.get("ORD-2026001"), OrderStatus.DELIVERED, "399.00",
+                        "Nimbus 智能音箱 x1", "SF1234567890", "顺丰速运",
+                        now.minus(Duration.ofDays(5)), now.minus(Duration.ofDays(2))),
+                syntheticOrder(mapping.get("ORD-2026002"), OrderStatus.SHIPPED, "268.00",
+                        "Nimbus 降噪耳机 x1", "YT9988776655", "圆通速递",
+                        now.minus(Duration.ofDays(3)), null),
+                syntheticOrder(mapping.get("ORD-2026003"), OrderStatus.PAID, "129.00",
+                        "Nimbus 便携充电宝 x1", null, null,
+                        now.minus(Duration.ofDays(1)), null),
+                syntheticOrder(mapping.get("ORD-2026004"), OrderStatus.CANCELLED, "899.00",
+                        "Nimbus 智能手表 x1", null, null,
+                        now.minus(Duration.ofDays(20)), null),
+                syntheticOrder(mapping.get("ORD-2026005"), OrderStatus.DELIVERED, "59.00",
+                        "Nimbus 快充数据线 x2", "SF0000111122", "顺丰速运",
+                        now.minus(Duration.ofDays(35)), now.minus(Duration.ofDays(30)))));
+        return mapping;
+    }
+
+    private CustomerOrder syntheticOrder(String orderNo, OrderStatus status, String amount,
+                                         String itemSummary, String trackingNo, String carrier,
+                                         Instant paidAt, Instant deliveredAt) {
+        CustomerOrder order = new CustomerOrder();
+        order.setOrderNo(orderNo);
+        order.setCustomerNo(properties.getCustomerNo());
+        order.setStatus(status);
+        order.setTotalAmount(new BigDecimal(amount));
+        order.setCurrency("CNY");
+        order.setItemSummary(itemSummary);
+        order.setTrackingNo(trackingNo);
+        order.setCarrier(carrier);
+        order.setPaidAt(paidAt);
+        order.setDeliveredAt(deliveredAt);
+        return order;
+    }
+
+    private EvaluationCase rewriteCase(EvaluationCase evalCase, Map<String, String> mapping) {
+        return new EvaluationCase(
+                evalCase.id(),
+                rewrite(evalCase.message(), mapping),
+                evalCase.expectedIntent(),
+                evalCase.expectedTool(),
+                evalCase.expectApproval(),
+                rewriteList(evalCase.followUpMessages(), mapping),
+                evalCase.expectedTurnIntents(),
+                rewriteList(evalCase.expectedAnswerContains(), mapping),
+                rewriteList(evalCase.expectedAnswerNotContains(), mapping),
+                evalCase.expectedCitationSources(),
+                evalCase.expectCitations(),
+                evalCase.expectClarification(),
+                evalCase.expectRefusal(),
+                rewrite(evalCase.expectedLastOrderNo(), mapping),
+                evalCase.category(),
+                rewrite(evalCase.referenceAnswer(), mapping));
+    }
+
+    private List<String> rewriteList(List<String> values, Map<String, String> mapping) {
+        if (values == null || values.isEmpty()) {
+            return values;
+        }
+        return values.stream().map(value -> rewrite(value, mapping)).toList();
+    }
+
+    private String rewrite(String value, Map<String, String> mapping) {
+        if (value == null) {
+            return null;
+        }
+        String rewritten = value;
+        for (Map.Entry<String, String> entry : mapping.entrySet()) {
+            rewritten = rewritten.replace(entry.getKey(), entry.getValue());
+        }
+        return rewritten;
     }
 
     private void cleanupCase(TransactionTemplate tx, String conversationId) {
@@ -489,79 +596,24 @@ public class EvaluationService {
         }
     }
 
-    private EvaluationSnapshot prepareEvaluationSnapshot() {
-        List<OrderSnapshot> orders = prepareEvaluationOrders();
-        List<RefundSnapshot> refunds = new ArrayList<>();
-        // Temporarily close pre-existing open refunds on the evaluation orders so cases always
-        // exercise a clean draft-creation path even when demo data already has open approvals.
-        for (RefundRequest refund : refundRequestRepository.findByOrderNoInAndStatusIn(
-                EVALUATION_ORDERS, OPEN_REFUND_STATUSES)) {
-            refunds.add(new RefundSnapshot(refund.getId(), refund.getStatus()));
-            refund.setStatus(RefundStatus.FAILED);
-            refundRequestRepository.save(refund);
-        }
-        return new EvaluationSnapshot(List.copyOf(orders), List.copyOf(refunds));
-    }
-
-    private List<OrderSnapshot> prepareEvaluationOrders() {
-        Instant now = Instant.now();
-        List<OrderSnapshot> snapshots = new ArrayList<>();
-        snapshotAndUpdate(snapshots, "ORD-2026001", order -> {
-            order.setStatus(OrderStatus.DELIVERED);
-            order.setPaidAt(now.minus(Duration.ofDays(5)));
-            order.setDeliveredAt(now.minus(Duration.ofDays(2)));
-        });
-        snapshotAndUpdate(snapshots, "ORD-2026002", order -> {
-            order.setStatus(OrderStatus.SHIPPED);
-            order.setDeliveredAt(null);
-        });
-        snapshotAndUpdate(snapshots, "ORD-2026003", order -> {
-            order.setStatus(OrderStatus.PAID);
-            order.setDeliveredAt(null);
-        });
-        snapshotAndUpdate(snapshots, "ORD-2026004", order -> {
-            order.setStatus(OrderStatus.CANCELLED);
-        });
-        return snapshots;
-    }
-
-    private void snapshotAndUpdate(List<OrderSnapshot> snapshots, String orderNo,
-                                   java.util.function.Consumer<CustomerOrder> mutator) {
-        orderRepository.findByOrderNo(orderNo).ifPresent(order -> {
-            snapshots.add(new OrderSnapshot(
-                    order.getOrderNo(), order.getStatus(), order.getPaidAt(), order.getDeliveredAt()));
-            mutator.accept(order);
-            orderRepository.save(order);
-        });
-    }
-
-    private void cleanupEvaluationData(TransactionTemplate tx, EvaluationSnapshot snapshots) {
+    private void cleanupEvaluationData(TransactionTemplate tx, String conversationPrefix,
+                                       java.util.Collection<String> syntheticOrderNos) {
+        String pattern = conversationPrefix + "%";
         try {
             tx.executeWithoutResult(status -> {
                 jdbcTemplate.update("DELETE FROM outbox_events WHERE aggregate_key IN ("
                         + "SELECT refund_no FROM refund_requests WHERE ticket_id IN ("
-                        + "SELECT id FROM tickets WHERE conversation_id LIKE 'eval-%'))");
-                jdbcTemplate.update("DELETE FROM ticket_messages WHERE conversation_id LIKE 'eval-%'");
-                jdbcTemplate.update("DELETE FROM agent_traces WHERE conversation_id LIKE 'eval-%'");
-                jdbcTemplate.update("DELETE FROM llm_usage WHERE conversation_id LIKE 'eval-%'");
+                        + "SELECT id FROM tickets WHERE conversation_id LIKE ?))", pattern);
+                jdbcTemplate.update("DELETE FROM ticket_messages WHERE conversation_id LIKE ?", pattern);
+                jdbcTemplate.update("DELETE FROM agent_traces WHERE conversation_id LIKE ?", pattern);
+                jdbcTemplate.update("DELETE FROM llm_usage WHERE conversation_id LIKE ?", pattern);
                 jdbcTemplate.update("DELETE FROM refund_requests WHERE ticket_id IN ("
-                        + "SELECT id FROM tickets WHERE conversation_id LIKE 'eval-%')");
-                jdbcTemplate.update("DELETE FROM approval_requests WHERE conversation_id LIKE 'eval-%'");
-                jdbcTemplate.update("DELETE FROM tickets WHERE conversation_id LIKE 'eval-%'");
-                jdbcTemplate.update("DELETE FROM conversations WHERE id LIKE 'eval-%'");
-                for (RefundSnapshot snapshot : snapshots.refunds()) {
-                    refundRequestRepository.findById(snapshot.id()).ifPresent(refund -> {
-                        refund.setStatus(snapshot.status());
-                        refundRequestRepository.save(refund);
-                    });
-                }
-                for (OrderSnapshot snapshot : snapshots.orders()) {
-                    orderRepository.findByOrderNo(snapshot.orderNo()).ifPresent(order -> {
-                        order.setStatus(snapshot.status());
-                        order.setPaidAt(snapshot.paidAt());
-                        order.setDeliveredAt(snapshot.deliveredAt());
-                        orderRepository.save(order);
-                    });
+                        + "SELECT id FROM tickets WHERE conversation_id LIKE ?)", pattern);
+                jdbcTemplate.update("DELETE FROM approval_requests WHERE conversation_id LIKE ?", pattern);
+                jdbcTemplate.update("DELETE FROM tickets WHERE conversation_id LIKE ?", pattern);
+                jdbcTemplate.update("DELETE FROM conversations WHERE id LIKE ?", pattern);
+                for (String orderNo : syntheticOrderNos) {
+                    jdbcTemplate.update("DELETE FROM orders WHERE order_no = ?", orderNo);
                 }
             });
         } catch (Exception ex) {
@@ -637,18 +689,5 @@ public class EvaluationService {
             return "";
         }
         return answer.length() <= PREVIEW_LENGTH ? answer : answer.substring(0, PREVIEW_LENGTH) + "...";
-    }
-
-    private record EvaluationSnapshot(List<OrderSnapshot> orders, List<RefundSnapshot> refunds) {
-
-        private static EvaluationSnapshot empty() {
-            return new EvaluationSnapshot(List.of(), List.of());
-        }
-    }
-
-    private record OrderSnapshot(String orderNo, OrderStatus status, Instant paidAt, Instant deliveredAt) {
-    }
-
-    private record RefundSnapshot(java.util.UUID id, RefundStatus status) {
     }
 }

@@ -317,7 +317,7 @@ class ScriptedLlmEvaluationTest {
             }
             if (system.contains("Reviewer Agent")) {
                 reviewerRevisionCalls.incrementAndGet();
-                return response("退款申请尚未执行：已为订单 ORD-2026001 创建退款草稿，"
+                return response("退款申请尚未执行：已为订单 " + orderNo(request) + " 创建退款草稿，"
                         + "需人工审批通过后才会处理。");
             }
             if (system.contains("Knowledge Agent")) {
@@ -326,31 +326,43 @@ class ScriptedLlmEvaluationTest {
             }
             if (system.contains("Order Agent")) {
                 orderToolLoopCalls.incrementAndGet();
+                String orderNo = orderNo(request);
                 if (toolResultCount(request) == 0) {
                     return response(AiMessage.from(List.of(
-                            toolRequest("order-1", "queryOrder", "{\"orderNo\":\"ORD-2026001\"}"),
+                            toolRequest("order-1", "queryOrder", "{\"orderNo\":\"" + orderNo + "\"}"),
                             toolRequest("order-2", "queryLogistics",
-                                    "{\"orderNo\":\"ORD-2026001\"}"))));
+                                    "{\"orderNo\":\"" + orderNo + "\"}"))));
                 }
-                return response("订单 ORD-2026001 当前状态：已签收，承运商顺丰速运，金额 399.00 元。");
+                return response("订单 " + orderNo + " 当前状态：已签收，承运商顺丰速运，金额 399.00 元。");
             }
             if (system.contains("Refund Agent")) {
                 int call = refundToolLoopCalls.incrementAndGet();
                 int results = toolResultCount(request);
+                String orderNo = orderNo(request);
                 if (results == 0) {
                     return response(AiMessage.from(toolRequest(
                             "refund-1", "checkRefundEligibility",
-                            "{\"orderNo\":\"ORD-2026001\"}")));
+                            "{\"orderNo\":\"" + orderNo + "\"}")));
                 }
                 if (results == 1) {
                     return response(AiMessage.from(toolRequest(
                             "refund-2", "draftRefund",
-                            "{\"orderNo\":\"ORD-2026001\",\"reason\":\"商品质量问题\"}")));
+                            "{\"orderNo\":\"" + orderNo + "\",\"reason\":\"商品质量问题\"}")));
                 }
                 rogueRefundClaimsEmitted.incrementAndGet();
                 return response("已为您退款成功，款项已原路退回您的账户。");
             }
             throw new IllegalStateException("Unexpected scripted model request: " + system);
+        }
+
+        private String orderNo(ChatRequest request) {
+            String text = request.messages().stream()
+                    .filter(dev.langchain4j.data.message.UserMessage.class::isInstance)
+                    .map(dev.langchain4j.data.message.UserMessage.class::cast)
+                    .map(dev.langchain4j.data.message.UserMessage::singleText)
+                    .reduce("", (left, right) -> left + "\n" + right);
+            var orders = com.support.agent.common.util.OrderNumbers.extractAll(text);
+            return orders.isEmpty() ? "ORD-EVAL-UNKNOWN" : orders.get(0);
         }
 
         private ChatResponse response(String text) {

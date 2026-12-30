@@ -41,4 +41,19 @@ public class OutboxEvent extends BaseEntity {
 
     @Column(name = "last_error", columnDefinition = "TEXT")
     private String lastError;
+
+    @Column(name = "claim_version", nullable = false)
+    private long claimVersion;
+
+    @Column(name = "lease_owner", length = 128)
+    private String leaseOwner;
+
+    @Column(name = "lease_expires_at")
+    private Instant leaseExpiresAt;
+
+    @Column(name = "gateway_attempted_at")
+    private Instant gatewayAttemptedAt;
+
+    @Column(name = "confirmation_attempts", nullable = false)
+    private int confirmationAttempts;
 }

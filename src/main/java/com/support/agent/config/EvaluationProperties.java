@@ -15,4 +15,11 @@ public class EvaluationProperties {
 
     /** Enables optional LLM-as-judge scoring when a ChatModel is available. */
     private boolean llmJudgeEnabled = false;
+
+    /**
+     * Write-mode evaluation creates conversations, tickets, drafts and cleanup SQL against the
+     * configured datasource. Disabled by default outside local/test profiles so a business or
+     * production deployment cannot start a write-mode evaluation run.
+     */
+    private boolean writeEnabled = false;
 }

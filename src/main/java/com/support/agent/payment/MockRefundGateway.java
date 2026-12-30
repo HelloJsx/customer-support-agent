@@ -1,5 +1,6 @@
 package com.support.agent.payment;
 
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import org.slf4j.Logger;
@@ -26,5 +27,23 @@ public class MockRefundGateway implements RefundGateway {
         log.info("Mock refund executed: refundNo={}, orderNo={}, amount={} {}, externalRefundNo={}",
                 request.refundNo(), request.orderNo(), request.amount(), request.currency(), externalRefundNo);
         return RefundGatewayResult.success(externalRefundNo);
+    }
+
+    @Override
+    public Optional<RefundGatewayResult> query(RefundGatewayRequest request) {
+        String externalRefundNo = externalRefs.get(request.idempotencyKey());
+        return externalRefundNo == null
+                ? Optional.empty()
+                : Optional.of(RefundGatewayResult.success(externalRefundNo));
+    }
+
+    @Override
+    public boolean supportsQuery() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsIdempotentRetry() {
+        return true;
     }
 }

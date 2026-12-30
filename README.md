@@ -273,7 +273,7 @@ curl -s -X POST http://localhost:8090/api/v1/evaluation/run \
 
 返回意图准确率、工具调用率、审批护栏通过率、回答关键事实准确率、引用命中率、引用忠实度、未授权承诺拦截率、澄清/拒答/转人工准确率、多轮槽位继承准确率、整体通过率与逐条明细（某指标无样本时返回 `null` 而非伪 100%）；`metadata` 包含运行模式（`deterministic` / `llm`）、模型名、Prompt 版本、知识库版本、数据集路径/条数/内容哈希（`datasetVersion`）、回流用例数（`feedbackCaseCount`）与向量检索是否启用。
 
-评估数据集默认 `classpath:evaluation/cases.jsonl`（当前 35 条，含 4 条多轮槽位承接用例、时效数字事实、越权/注入对抗与护栏措辞用例），可用 `EVALUATION_DATASET` 覆盖，不再硬编码 25 条。每条用例使用独立会话，支持 `followUpMessages`、`expectedTurnIntents`、`expectedAnswerContains/NotContains`、`expectedCitationSources`、`expectCitations`、`expectClarification`、`expectRefusal`、`expectedLastOrderNo`、`category`、`referenceAnswer` 等断言字段。每条 case 运行后立即清理 `eval-` 前缀会话数据（工单/消息/审批/退款/trace/用量）并清理会话记忆与槽位，结束后恢复预置订单快照，不会污染演示数据。
+评估数据集默认 `classpath:evaluation/cases.jsonl`（当前 35 条，含 4 条多轮槽位承接用例、时效数字事实、越权/注入对抗与护栏措辞用例），可用 `EVALUATION_DATASET` 覆盖，不再硬编码 25 条。写入式评估默认关闭（`app.evaluation.write-enabled=false`，`local` 与 `ai-evaluation` profile 默认开启，业务环境需显式配置 `EVALUATION_WRITE_ENABLED=true`），并发运行会被拒绝。每次运行生成随机 runId，用例在 `eval-run-<runId>-...` 独立会话中、基于本轮创建的合成订单（`ORD-EV...`，数据集中的订单号仅在内存中映射）执行；每条 case 后清理该会话，运行结束只清理由本轮登记的前缀数据与合成订单，不会改写或删除业务订单、在途退款或 `eval-...` 命名的既有会话。
 
 线上失败案例可一键回流为评估用例（仅 `ADMIN` / `SERVICE`），脱敏后持久化到 `evaluation_feedback_cases` 表，并在后续评估运行中与 JSONL 数据集一起执行：
 
@@ -370,7 +370,7 @@ curl -s 'http://localhost:8090/api/v1/usage/summary?from=2026-01-01T00:00:00Z&to
 - **活跃工单约束**：`tickets.active_key` 按“会话 + 客户 + 业务域（REFUND / ESCALATION / READONLY）”唯一标记活跃工单；`findOrCreateActiveTicket` 锁定会话行串行化 check-then-act，关闭/解决后自动释放唯一键。`conversations` 增加 `version` 乐观锁列，会话更新通过行锁串行化。
 - **会话边界**：`ConversationService.getOrCreate` 校验 `conversationId` 长度 ≤ 64 且仅允许 `[A-Za-z0-9._:-]`；传入其他客户的会话统一按 404“会话不存在”返回，不泄露会话存在性；同 ID 并发创建由 `REQUIRES_NEW` + 主键约束冲突回读收敛为同一会话。
 - **记忆并发**：`ConversationMemoryService` 通过 `ConversationMemoryLock` 串行化同一会话的读取-修改-写回；本地使用分段锁，Redis 使用 `SET NX` 分布式锁 + Lua 校验 token 释放，Redis 不可用时降级为无锁并保全请求可用性。
-- **数据库约束（Flyway V8）**：补充 `ticket_messages` / `agent_traces` / `approval_requests` / `refund_requests` 外键与组合索引；评估清理按外键依赖顺序删除并在开始/结束临时挂起并恢复评估订单上已有的在途退款，确保评估可重复执行。
+- **数据库约束（Flyway V8）**：补充 `ticket_messages` / `agent_traces` / `approval_requests` / `refund_requests` 外键与组合索引；评估改用 runId 隔离的 `eval-run-<runId>-...` 会话与每次运行创建的合成订单（`ORD-EV...`），只清理由本轮登记的会话前缀数据和合成订单，不再临时改写/恢复业务订单与在途退款。
 - **外部依赖防腐**：退款执行通过 `RefundGateway`（默认 `MockRefundGateway`，`REFUND_GATEWAY` 切换），物流查询通过 `LogisticsProvider`（默认 `LocalLogisticsProvider`，`LOGISTICS_PROVIDER` 切换）；提供方异常时物流查询自动降级为本地订单状态推导，退款网关异常交给 Outbox 重试/终态失败处理。
 - **部分退款**：`RefundService.createDraft` 支持传入部分退款金额，服务端校验金额 > 0、最多两位小数且不超过订单剩余可退金额；`draftPartialRefund` 工具与确定性 Agent（“部分退款 100 元”“申请退款30元”，无论是否出现“部分”）均按用户明确金额建单。建单前 `RefundRequestAnalyzer` 统一判断诉求类型（换货/维修/补偿/否定退款/政策咨询不建单）与金额状态：仅明确全额申请使用剩余可退金额；部分退款缺少金额、出现多个金额、超过两位小数或金额歧义时追问明确金额而不回退全额，多轮补充金额通过 `AWAITING_REFUND_AMOUNT` 与 `pendingRefundAmount` 槽位保留待处理订单、换单或重新提出明确退款请求时清除旧金额；负数与超上限金额仍交由 `RefundService` 校验拒绝。审批 payload 锁定金额/订单/退款单号，`RefundApprovalHandler` 在审批通过前校验锁定金额与退款单一致（不一致 fail-closed 回滚）；执行成功累计已退金额小于订单总额时订单进入 `PARTIALLY_REFUNDED`，退满后进入 `REFUNDED`。
 

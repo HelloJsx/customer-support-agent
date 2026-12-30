@@ -60,7 +60,7 @@ app:
     knowledge-path: knowledge
   agent:
     reviewer-enabled: true
-    seed-demo-data: true
+    seed-demo-data: ${SEED_DEMO_DATA:false}
     # Tool-calling loop requires AI_ENABLED=true; disabled by default so deterministic mode is unchanged.
     tool-loop-enabled: ${AGENT_TOOL_LOOP_ENABLED:false}
     max-tool-rounds: 4
@@ -108,6 +108,7 @@ app:
       batch-size: 20
       processing-timeout: ${REFUND_OUTBOX_PROCESSING_TIMEOUT:5m}
       reaper-interval-ms: ${REFUND_OUTBOX_REAPER_INTERVAL_MS:30000}
+      max-confirmation-attempts: ${REFUND_OUTBOX_MAX_CONFIRMATION_ATTEMPTS:3}
   logistics:
     # Bundled deterministic provider; plug in a real carrier adapter via this selector.
     provider: ${LOGISTICS_PROVIDER:local}
@@ -138,6 +139,7 @@ app:
     dataset: ${EVALUATION_DATASET:classpath:evaluation/cases.jsonl}
     customer-no: ${EVALUATION_CUSTOMER_NO:CUST-001}
     llm-judge-enabled: ${EVALUATION_LLM_JUDGE:false}
+    write-enabled: ${EVALUATION_WRITE_ENABLED:false}
 
 management:
   endpoints:

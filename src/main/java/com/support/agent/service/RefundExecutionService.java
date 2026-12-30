@@ -88,20 +88,28 @@ public class RefundExecutionService {
         if (refund.getStatus() == RefundStatus.EXECUTED) {
             return;
         }
+        CustomerOrder order = orderRepository.findByOrderNo(refund.getOrderNo())
+                .orElseThrow(() -> BusinessException.notFound("未查询到订单: " + refund.getOrderNo()));
+        java.math.BigDecimal alreadyExecuted = refundRepository.sumAmountByOrderNoAndStatus(
+                refund.getOrderNo(), RefundStatus.EXECUTED);
+        java.math.BigDecimal executedBefore = alreadyExecuted == null
+                ? java.math.BigDecimal.ZERO : alreadyExecuted;
+        if (refund.getAmount() == null
+                || executedBefore.add(refund.getAmount()).compareTo(order.getTotalAmount()) > 0) {
+            throw BusinessException.invalidState("累计退款金额超过订单金额，拒绝完成退款: " + refundNo);
+        }
         refund.setStatus(RefundStatus.EXECUTED);
         refund.setExternalRefundNo(result.externalRefundNo());
         refund.setExecutedAt(Instant.now());
         refund.setFailureReason(null);
         refundRepository.saveAndFlush(refund);
 
-        orderRepository.findByOrderNo(refund.getOrderNo()).ifPresent(order -> {
-            java.math.BigDecimal executedTotal = refundRepository.sumAmountByOrderNoAndStatus(
-                    refund.getOrderNo(), RefundStatus.EXECUTED);
-            boolean fullyRefunded = executedTotal != null
-                    && executedTotal.compareTo(order.getTotalAmount()) >= 0;
-            order.setStatus(fullyRefunded ? OrderStatus.REFUNDED : OrderStatus.PARTIALLY_REFUNDED);
-            orderRepository.save(order);
-        });
+        java.math.BigDecimal executedTotal = refundRepository.sumAmountByOrderNoAndStatus(
+                refund.getOrderNo(), RefundStatus.EXECUTED);
+        boolean fullyRefunded = executedTotal != null
+                && executedTotal.compareTo(order.getTotalAmount()) >= 0;
+        order.setStatus(fullyRefunded ? OrderStatus.REFUNDED : OrderStatus.PARTIALLY_REFUNDED);
+        orderRepository.save(order);
 
         ticketRepository.findById(refund.getTicketId()).ifPresent(ticket -> {
             ticket.setResolution(SUCCESS_MESSAGE_PREFIX + refund.getRefundNo()
@@ -142,13 +150,15 @@ public class RefundExecutionService {
         if (!finalFailure) {
             return;
         }
+        restoreOrderAfterFinalFailure(refund);
         ticketRepository.findById(refund.getTicketId()).ifPresent(ticket -> {
             ticketService.appendMessage(
                     ticket.getId(),
                     ticket.getConversationId(),
                     MessageRole.SYSTEM,
                     FAILURE_MESSAGE_PREFIX + "退款单号 " + refund.getRefundNo()
-                            + "，原因：" + safeReason + "，已转人工处理。",
+                            + "，原因：" + safeReason
+                            + "，已转人工处理。退款申请已关闭，订单状态已恢复，可在符合条件时重新申请退款。",
                     List.of(),
                     "refund-execution");
             if (ticket.getStatus() != TicketStatus.RESOLVED
@@ -162,6 +172,77 @@ public class RefundExecutionService {
                     ticket.getId(), ticket.getConversationId(), AgentType.REFUND,
                     "refund_execute", refund.getRefundNo(), "FAILED: " + safeReason,
                     "failed", 0);
+        });
+    }
+
+    @Transactional
+    public void markPendingConfirmation(String refundNo, String reason) {
+        String safeReason = StringUtils.hasText(reason) ? reason : "渠道结果待确认";
+        RefundRequest refund = refundRepository.findByRefundNoForUpdate(refundNo)
+                .orElseThrow(() -> BusinessException.notFound("退款申请不存在: " + refundNo));
+        if (refund.getStatus() == RefundStatus.EXECUTED) {
+            return;
+        }
+        refund.setFailureReason(truncate("退款结果待确认：" + safeReason, 500));
+        refundRepository.save(refund);
+    }
+
+    /**
+     * Stops automatic resend for an unknown channel outcome and hands the refund to manual
+     * reconciliation. The refund stays EXECUTING so the order cannot be re-refunded by a duplicate
+     * application while reconciliation is pending.
+     */
+    @Transactional
+    public void recordManualReconciliation(String refundNo, String reason) {
+        String safeReason = StringUtils.hasText(reason) ? reason : "渠道结果未知";
+        RefundRequest refund = refundRepository.findByRefundNoForUpdate(refundNo)
+                .orElseThrow(() -> BusinessException.notFound("退款申请不存在: " + refundNo));
+        if (refund.getStatus() == RefundStatus.EXECUTED) {
+            return;
+        }
+        refund.setFailureReason(truncate("退款结果待人工对账：" + safeReason, 500));
+        refundRepository.save(refund);
+        ticketRepository.findById(refund.getTicketId()).ifPresent(ticket -> {
+            ticketService.appendMessage(
+                    ticket.getId(),
+                    ticket.getConversationId(),
+                    MessageRole.SYSTEM,
+                    "退款单号 " + refund.getRefundNo() + " 的渠道结果未知，已暂停自动重试并转人工对账，"
+                            + "请勿重复退款。原因：" + safeReason,
+                    List.of(),
+                    "refund-execution");
+            if (ticket.getStatus() != TicketStatus.RESOLVED
+                    && ticket.getStatus() != TicketStatus.CLOSED
+                    && ticket.getStatus() != TicketStatus.ESCALATED) {
+                ticket.setPriority(TicketPriority.HIGH);
+                ticket.setAssignee("human-queue");
+                ticketService.transition(ticket, TicketStatus.ESCALATED);
+            }
+            agentTraceService.recordNext(
+                    ticket.getId(), ticket.getConversationId(), AgentType.REFUND,
+                    "refund_execute", refund.getRefundNo(),
+                    "MANUAL_RECONCILIATION: " + safeReason,
+                    "manual_reconciliation", 0);
+        });
+    }
+
+    private void restoreOrderAfterFinalFailure(RefundRequest refund) {
+        orderRepository.findByOrderNo(refund.getOrderNo()).ifPresent(order -> {
+            if (order.getStatus() != OrderStatus.REFUNDING) {
+                return;
+            }
+            java.math.BigDecimal executed = refundRepository.sumAmountByOrderNoAndStatus(
+                    refund.getOrderNo(), RefundStatus.EXECUTED);
+            if (executed != null && executed.compareTo(java.math.BigDecimal.ZERO) > 0) {
+                order.setStatus(OrderStatus.PARTIALLY_REFUNDED);
+            } else if (order.getDeliveredAt() != null) {
+                order.setStatus(OrderStatus.DELIVERED);
+            } else if (StringUtils.hasText(order.getTrackingNo())) {
+                order.setStatus(OrderStatus.SHIPPED);
+            } else {
+                order.setStatus(OrderStatus.PAID);
+            }
+            orderRepository.save(order);
         });
     }
 

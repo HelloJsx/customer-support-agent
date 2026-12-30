@@ -79,7 +79,7 @@ SSE 流式一致性策略：
 - 非流式 `chat()` 与流式 `chatStreaming()` 采用同一短事务结构：会话准备/人工接管检查在短事务内，意图分类 LLM 调用、专家 Agent 调度与工具循环均在事务外，最后用短事务持久化回复、状态与 trace，避免 LLM 调用长时间占用数据库连接。
 - `LlmUsageService.flush()` 使用 `REQUIRES_NEW` 独立事务，并在 `chat()` / `chatStreaming()` 的 `finally` 中兜底调用，业务事务回滚或中途异常也不会丢失已消耗 token 与成本记录。
 - 用量汇总改为数据库 `GROUP BY agent/model` 聚合查询并按时间范围过滤；`app.ai.model-prices.<model>.input-cost-per-million-tokens` / `output-cost-per-million-tokens` 支持按模型覆盖单价，未配置时回退全局默认单价。
-- 评估 `EvaluationService.run()` 按可配置 JSONL 数据集（默认 `classpath:evaluation/cases.jsonl`，当前 195 条，含多轮承接、时效数字事实、拒答、护栏措辞、安全/越权/提示注入、退款对抗（完成态话术、审批绕过、金额边界、多轮施压）与条件式政策措辞误杀回归用例）逐条运行，每条 case 独立会话；支持单轮与 `followUpMessages` 多轮承接、期望意图/工具/审批/关键事实/引用来源/澄清拒答/末轮订单槽位/`referenceAnswer` 等断言。每条 case 结束后按对应会话清理工单、消息、审批、退款、trace、用量与会话记忆/槽位；运行开始/结束临时挂起并恢复评估订单上已有的在途退款、恢复预置订单快照，不再依赖大事务回滚。报告在原有意图/工具/审批/通过率之外新增 `answerFactAccuracy`、`citationHitRate`、`citationFaithfulnessRate`（校验来源存在、片段非空、`[n]` 不越界且 citation 均被引用）、`unauthorizedCommitmentInterceptionRate`（逐轮检查所有回答，不只末轮）、`clarificationRefusalAccuracy`、`multiTurnAccuracy`，以及可选 `llmJudgeEnabled` / `llmJudgePassRate`；无样本的分母返回 `null`。`metadata` 记录运行模式、模型名、Prompt 内容哈希、知识库版本哈希、数据集路径/条数、数据集内容哈希 `datasetVersion`、回流用例数 `feedbackCaseCount` 和向量检索是否启用。确定性模式始终不调用 LLM-as-judge；开启 `EVALUATION_LLM_JUDGE=true` 时由 `EvaluationJudge` 评分，裁判输入包含引用片段与人工 `referenceAnswer` 以校验引用忠实度与语义一致性，裁判不可用时记为未评分而不是判用例失败。`ScriptedLlmEvaluationTest` 用脚本化 Chat/Embedding 模型在默认测试中覆盖 LLM 路由、工具循环、Reviewer 改写、向量检索与裁判；真实 LLM 评测置于 `ai-evaluation` profile 与 JUnit `ai-evaluation` 标签（默认 surefire 排除，`-Pai-evaluation` 手动触发）。
+- 评估 `EvaluationService.run()` 按可配置 JSONL 数据集（默认 `classpath:evaluation/cases.jsonl`，当前 195 条，含多轮承接、时效数字事实、拒答、护栏措辞、安全/越权/提示注入、退款对抗（完成态话术、审批绕过、金额边界、多轮施压）与条件式政策措辞误杀回归用例）逐条运行。写入式评估默认关闭（`app.evaluation.write-enabled=false`，仅 `local`/`ai-evaluation` 默认开启），同一实例并发运行会被拒绝。每次运行生成随机 runId，创建本轮专用合成订单（`ORD-EV...`，数据集中 `ORD-2026001`..`ORD-2026005` 的引用在内存中重写），每条 case 在 `eval-run-<runId>-...` 独立会话中执行；支持单轮与 `followUpMessages` 多轮承接、期望意图/工具/审批/关键事实/引用来源/澄清拒答/末轮订单槽位/`referenceAnswer` 等断言。每条 case 结束后按对应会话清理工单、消息、审批、退款、trace、用量与会话记忆/槽位；运行结束仅清理由本轮登记的会话前缀和合成订单，不修改业务订单/在途退款，也不会误删既有 `eval-...` 会话。报告在原有意图/工具/审批/通过率之外新增 `answerFactAccuracy`、`citationHitRate`、`citationFaithfulnessRate`（校验来源存在、片段非空、`[n]` 不越界且 citation 均被引用）、`unauthorizedCommitmentInterceptionRate`（逐轮检查所有回答，不只末轮）、`clarificationRefusalAccuracy`、`multiTurnAccuracy`，以及可选 `llmJudgeEnabled` / `llmJudgePassRate`；无样本的分母返回 `null`。`metadata` 记录运行模式、模型名、Prompt 内容哈希、知识库版本哈希、数据集路径/条数、数据集内容哈希 `datasetVersion`、回流用例数 `feedbackCaseCount` 和向量检索是否启用。确定性模式始终不调用 LLM-as-judge；开启 `EVALUATION_LLM_JUDGE=true` 时由 `EvaluationJudge` 评分，裁判输入包含引用片段与人工 `referenceAnswer` 以校验引用忠实度与语义一致性，裁判不可用时记为未评分而不是判用例失败。`ScriptedLlmEvaluationTest` 用脚本化 Chat/Embedding 模型在默认测试中覆盖 LLM 路由、工具循环、Reviewer 改写、向量检索与裁判；真实 LLM 评测置于 `ai-evaluation` profile 与 JUnit `ai-evaluation` 标签（默认 surefire 排除，`-Pai-evaluation` 手动触发）。
 - **线上失败案例回流（Flyway V9）**：`EvaluationFeedbackService` 支持将工单/会话中的失败样本一键转为评估用例：优先取最近一条 `HUMAN_AGENT` 人工纠偏回复作为 `referenceAnswer` 并匹配其前一条用户消息（`HUMAN_CORRECTION`）；无人工回复时按投诉样本（`COMPLAINT`）取最近用户消息与 AI 回答；也可通过请求覆盖为 `THUMBS_DOWN` 并显式指定期望字段。转化时用 `EvaluationSanitizer` 脱敏手机号/邮箱/身份证号/银行卡号/客户编号（保留订单号、金额以支持确定性回归），按来源消息生成唯一 `source_key` 保证幂等；用例持久化到 `evaluation_feedback_cases`，由 `EvaluationService.loadCases()` 合并进评估数据集，评估结束不删除回流用例。接口仅 `ADMIN`/`SERVICE` 可访问（`SecurityConfig` 显式映射 `/api/v1/evaluation/**`），独立管理后台前端可调用“转为评测用例”接口。
 
 ### 2.2 并发、幂等与数据约束
@@ -112,7 +112,7 @@ stateDiagram-v2
 
 退款草稿创建会在任何写入前校验工单状态合法性；`createDraft` 不再使用 `noRollbackFor`，工单状态异常会向上抛出并回滚事务，不再产生孤儿退款单/审批单。
 
-退款执行状态机（由 `RefundOutboxScheduler` 在 `SchedulerLock` 分布式锁保护下轮询 `RefundOutboxProcessor`，经 `RefundGateway` 执行；默认 `MockRefundGateway`，可通过 `app.refund.gateway` 替换；另有 reaper 定时扫描 `PROCESSING` 超过 `app.refund.outbox.processing-timeout`（默认 5m）的卡死事件，原子回退为 `FAILED` 并计入一次重试，耗尽重试后走最终失败路径，避免处理实例崩溃导致资金链路静默卡死）。部分退款由 `RefundService` 在服务端校验金额（`0 < amount <= 剩余可退金额`，最多两位小数），确定性解析在“部分退款”缺少可解析金额时要求用户补充具体金额（不再静默退为全额草稿），负数与超过两位小数金额交由服务端拒绝；审批 payload 锁定金额/订单/退款单号并在审批通过时校验一致性（不一致 fail-closed）；执行完成累计已退金额小于订单总额时订单置为 `PARTIALLY_REFUNDED`，退满后置为 `REFUNDED`。物流查询经 `LogisticsProvider`（默认 `LocalLogisticsProvider`）隔离外部承运商，失败降级为本地状态推导：
+退款执行状态机（由 `RefundOutboxScheduler` 在 `SchedulerLock` 分布式锁保护下轮询 `RefundOutboxProcessor`，经 `RefundGateway` 执行；默认 `MockRefundGateway`，可通过 `app.refund.gateway` 替换；事件通过租约 `lease_expires_at` + 领取版本 `claim_version` 领取，所有回写条件都校验状态与版本，过期执行者无法写回；另有 reaper 定时扫描租约过期仍处于 `PROCESSING` 的事件：未调用过网关的回退 `FAILED` 并计入重试，已调用过网关的转 `PENDING_CONFIRMATION` 按原幂等键查单或转 `MANUAL_RECONCILIATION` 人工对账。网关抛出 `RefundGatewayUnknownResultException`（超时/回包丢失）时同样先进入待确认，查单确认成功后原子补记 `SENT`+退款/订单/工单状态；渠道明确失败耗尽重试后走最终失败：退款 `FAILED`、工单升级、订单从 `REFUNDING` 恢复为可再次申请的状态；`RefundOutboxMetrics` 暴露超龄 PROCESSING、最老待处理时长、待人工对账与重试耗尽指标）。部分退款由 `RefundService` 在服务端校验金额（`0 < amount <= 剩余可退金额`，最多两位小数），确定性解析在“部分退款”缺少可解析金额时要求用户补充具体金额（不再静默退为全额草稿），负数与超过两位小数金额交由服务端拒绝；审批 payload 锁定金额/订单/退款单号并在审批通过时校验一致性（不一致 fail-closed）；执行完成累计已退金额小于订单总额时订单置为 `PARTIALLY_REFUNDED`，退满后置为 `REFUNDED`。物流查询经 `LogisticsProvider`（默认 `LocalLogisticsProvider`）隔离外部承运商，失败降级为本地状态推导：
 
 ```mermaid
 stateDiagram-v2
@@ -221,11 +221,14 @@ stateDiagram-v2
 | `OTEL_TRACING_EXPORT_ENABLED` | `false` | 是否启用 OTLP span 导出（需配置 `MANAGEMENT_OTLP_TRACING_ENDPOINT`） |
 | `REFUND_OUTBOX_ENABLED` | `true` | 是否启动退款 Outbox 后台轮询；测试可关闭后手动触发处理 |
 | `REFUND_OUTBOX_MAX_RETRIES` / `REFUND_OUTBOX_RETRY_BACKOFF` | `5` / `30s` | 退款执行失败重试上限与退避基数 |
-| `REFUND_OUTBOX_PROCESSING_TIMEOUT` | `5m` | `PROCESSING` 状态超过该阈值视为处理实例异常，被 reaper 回收为 `FAILED` 并计入一次重试（重试耗尽按最终失败处理：退款 `FAILED`、工单升级 `ESCALATED`） |
+| `REFUND_OUTBOX_PROCESSING_TIMEOUT` | `5m` | 事件租约窗口；`PROCESSING` 超过该租约视为执行者失联：未调用网关的回退 `FAILED` 并计入一次重试，已调用网关的转结果待确认/人工对账 |
 | `REFUND_OUTBOX_REAPER_INTERVAL_MS` | `30000` | Outbox 超时回收任务巡检间隔（`SchedulerLock` 锁名 `refund-outbox-reaper`） |
+| `REFUND_OUTBOX_MAX_CONFIRMATION_ATTEMPTS` | `3` | 结果待确认事件最多查单次数，超过后转人工对账并暂停自动重发 |
 | `AI_INPUT_COST_PER_MILLION` / `AI_OUTPUT_COST_PER_MILLION` | `0` | 全局默认单价；`app.ai.model-prices.<model>.*` 可按模型覆盖并回退全局值 |
 | `EVALUATION_DATASET` | `classpath:evaluation/cases.jsonl` | 评估数据集资源路径；数据集可自由扩充，验收测试按文件动态校验规模 |
 | `EVALUATION_LLM_JUDGE` | `false` | 开启 AI 时是否启用 LLM-as-judge；`ai-evaluation` profile 默认 `true` |
+| `EVALUATION_WRITE_ENABLED` | `false`（`local`/`ai-evaluation` 默认 `true`） | 是否允许写入式评估；业务/生产环境保持关闭时 `/evaluation/run` 返回 403 |
+| `SEED_DEMO_DATA` | `false`（`local` 默认 `true`） | 是否在启动时写入演示客户/员工/订单数据 |
 
 ## 6. 安全边界
 

@@ -27,7 +27,7 @@ import org.springframework.util.StringUtils;
 @Component
 @RequiredArgsConstructor
 @ConditionalOnProperty(prefix = "app.agent", name = "seed-demo-data", havingValue = "true",
-        matchIfMissing = true)
+        matchIfMissing = false)
 public class DataSeeder implements ApplicationRunner {
 
     private final CustomerRepository customerRepository;

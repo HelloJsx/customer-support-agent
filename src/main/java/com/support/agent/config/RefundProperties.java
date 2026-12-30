@@ -26,7 +26,10 @@ public class RefundProperties {
 
         private int batchSize = 20;
 
-        /** Events stuck in PROCESSING longer than this are reclaimed to FAILED and counted as a retry. */
+        /** Events stuck in PROCESSING longer than this lease window are reclaimed. */
         private Duration processingTimeout = Duration.ofMinutes(5);
+
+        /** Maximum query attempts before an unknown gateway outcome goes to manual reconciliation. */
+        private int maxConfirmationAttempts = 3;
     }
 }

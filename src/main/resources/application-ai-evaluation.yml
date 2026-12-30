@@ -4,5 +4,6 @@ app:
   agent:
     tool-loop-enabled: ${AGENT_TOOL_LOOP_ENABLED:true}
   evaluation:
+    write-enabled: ${EVALUATION_WRITE_ENABLED:true}
     llm-judge-enabled: ${EVALUATION_LLM_JUDGE:true}
     dataset: ${EVALUATION_DATASET:classpath:evaluation/cases.jsonl}

@@ -7,6 +7,7 @@ import com.support.agent.model.enums.OutboxStatus;
 import com.support.agent.payment.RefundGateway;
 import com.support.agent.payment.RefundGatewayRequest;
 import com.support.agent.payment.RefundGatewayResult;
+import com.support.agent.payment.RefundGatewayUnknownResultException;
 import com.support.agent.repository.OutboxEventRepository;
 import java.time.Duration;
 import java.time.Instant;
@@ -25,14 +26,19 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * Polls outbox events, claims each one atomically and executes the refund through the configured
- * {@link RefundGateway}. Failed attempts are retried with backoff until max retries is reached.
+ * Polls outbox events, claims each one with a lease and claim version, and executes the refund
+ * through the configured {@link RefundGateway}. Explicit failures are retried with backoff; an
+ * unknown gateway outcome (timeout / lost response) is confirmed via {@link RefundGateway#query}
+ * using the original idempotency key instead of being treated as a failure. Expired executors can
+ * never write back because every state transition checks the claim version.
  */
 @Component
 @RequiredArgsConstructor
 public class RefundOutboxProcessor {
 
     private static final Logger log = LoggerFactory.getLogger(RefundOutboxProcessor.class);
+    private static final Duration DEFAULT_LEASE = Duration.ofMinutes(5);
+    private static final int MAX_ERROR_LENGTH = 1000;
 
     private final OutboxEventRepository outboxRepository;
     private final RefundExecutionService refundExecutionService;
@@ -41,32 +47,37 @@ public class RefundOutboxProcessor {
     private final PlatformTransactionManager transactionManager;
     private final TraceSpans traceSpans;
 
+    private final String instanceId = UUID.randomUUID().toString().substring(0, 8);
+
     public int processDueEvents() {
         RefundProperties.Outbox config = properties.getOutbox();
         Instant now = Instant.now();
         List<OutboxEvent> due = outboxRepository.findDueEvents(
                 OutboxService.REFUND_EXECUTION_REQUESTED,
                 EnumSet.of(OutboxStatus.NEW, OutboxStatus.FAILED),
-                now,
+                OutboxStatus.PENDING_CONFIRMATION,
                 config.getMaxRetries(),
+                now,
                 PageRequest.of(0, config.getBatchSize()));
         int processed = 0;
-        for (OutboxEvent event : due) {
-            if (!claim(event.getId())) {
+        for (OutboxEvent candidate : due) {
+            String owner = "proc-" + instanceId + "-"
+                    + UUID.randomUUID().toString().substring(0, 8);
+            OutboxEvent claimed = claim(candidate.getId(), owner, now);
+            if (claimed == null) {
                 continue;
             }
-            processClaimed(event.getId(), event.getAggregateKey());
+            processClaimed(claimed);
             processed++;
         }
         return processed;
     }
 
     /**
-     * Reclaims outbox events stuck in {@code PROCESSING} beyond
-     * {@code app.refund.outbox.processing-timeout} (e.g. the processing instance crashed): each
-     * stale event is atomically moved back to {@code FAILED} with its retry count incremented, so
-     * it either retries with backoff or finalizes as a failed refund instead of blocking the
-     * refund flow silently.
+     * Reclaims outbox events whose lease expired while in {@code PROCESSING}. Events that never
+     * attempted the gateway call are safely retried (counting as a retry with backoff); events that
+     * may have reached the gateway switch to result confirmation (query by idempotency key) or
+     * manual reconciliation when the channel cannot query/idempotently retry.
      */
     public int reclaimStaleEvents() {
         RefundProperties.Outbox config = properties.getOutbox();
@@ -77,19 +88,278 @@ public class RefundOutboxProcessor {
         Instant now = Instant.now();
         List<OutboxEvent> stale = outboxRepository.findStaleEvents(
                 OutboxStatus.PROCESSING,
-                now.minus(timeout),
+                now,
+                now.minus(leaseDuration(config)),
                 PageRequest.of(0, config.getBatchSize()));
         int reclaimed = 0;
         for (OutboxEvent event : stale) {
-            if (reclaimStale(event, now, timeout)) {
+            boolean handled = event.getGatewayAttemptedAt() == null
+                    ? reclaimBeforeGatewayAttempt(event, now, timeout, config)
+                    : reclaimAfterGatewayAttempt(event, now, timeout);
+            if (handled) {
                 reclaimed++;
             }
         }
         return reclaimed;
     }
 
-    private boolean reclaimStale(OutboxEvent event, Instant now, Duration timeout) {
+    private OutboxEvent claim(UUID eventId, String owner, Instant now) {
         RefundProperties.Outbox config = properties.getOutbox();
+        Instant leaseExpiresAt = now.plus(leaseDuration(config));
+        return transactionManager().execute(status -> {
+            int updated = outboxRepository.claim(
+                    eventId,
+                    OutboxStatus.PROCESSING,
+                    EnumSet.of(OutboxStatus.NEW, OutboxStatus.FAILED),
+                    OutboxStatus.PENDING_CONFIRMATION,
+                    config.getMaxRetries(),
+                    owner,
+                    leaseExpiresAt,
+                    now);
+            if (updated <= 0) {
+                return null;
+            }
+            return outboxRepository.findById(eventId).orElse(null);
+        });
+    }
+
+    private void processClaimed(OutboxEvent event) {
+        if (event.getGatewayAttemptedAt() != null) {
+            processConfirmation(event);
+            return;
+        }
+        processFresh(event);
+    }
+
+    private void processFresh(OutboxEvent event) {
+        String refundNo = event.getAggregateKey();
+        long claimVersion = event.getClaimVersion();
+        RefundGatewayRequest request;
+        try {
+            Optional<RefundGatewayRequest> started = refundExecutionService.startExecution(refundNo);
+            if (started.isEmpty()) {
+                markSentOnly(event.getId(), claimVersion);
+                return;
+            }
+            request = started.get();
+        } catch (RuntimeException ex) {
+            handleFailure(event, refundNo, describe(ex));
+            return;
+        }
+
+        Boolean attempted = transactionManager().execute(status ->
+                outboxRepository.markGatewayAttempted(
+                        event.getId(), OutboxStatus.PROCESSING, claimVersion, Instant.now(), Instant.now()) > 0);
+        if (!Boolean.TRUE.equals(attempted)) {
+            log.warn("Skipping stale refund outbox executor before gateway call: eventId={}, refundNo={}, version={}",
+                    event.getId(), refundNo, claimVersion);
+            return;
+        }
+
+        RefundGatewayResult result;
+        try {
+            result = executeGateway(request);
+        } catch (RefundGatewayUnknownResultException ex) {
+            handleUnknownOutcome(event, refundNo, describe(ex));
+            return;
+        } catch (RuntimeException ex) {
+            result = RefundGatewayResult.failure(describe(ex));
+        }
+        completeOrFail(event, refundNo, result);
+    }
+
+    private void processConfirmation(OutboxEvent event) {
+        String refundNo = event.getAggregateKey();
+        long claimVersion = event.getClaimVersion();
+        RefundGatewayRequest request;
+        try {
+            Optional<RefundGatewayRequest> started = refundExecutionService.startExecution(refundNo);
+            if (started.isEmpty()) {
+                markSentOnly(event.getId(), claimVersion);
+                return;
+            }
+            request = started.get();
+        } catch (RuntimeException ex) {
+            handleFailure(event, refundNo, describe(ex));
+            return;
+        }
+
+        if (refundGateway.supportsQuery()) {
+            Optional<RefundGatewayResult> queried = queryGateway(request);
+            if (queried.isEmpty()) {
+                rescheduleOrManual(event, refundNo, "渠道查单暂未确认结果");
+                return;
+            }
+            completeOrFail(event, refundNo, queried.get());
+            return;
+        }
+        if (refundGateway.supportsIdempotentRetry()) {
+            RefundGatewayResult result;
+            try {
+                result = executeGateway(request);
+            } catch (RefundGatewayUnknownResultException ex) {
+                rescheduleOrManual(event, refundNo, describe(ex));
+                return;
+            } catch (RuntimeException ex) {
+                result = RefundGatewayResult.failure(describe(ex));
+            }
+            completeOrFail(event, refundNo, result);
+            return;
+        }
+        transitionManualReconciliation(event, refundNo,
+                "渠道不支持查单或可靠幂等，退款结果未知");
+    }
+
+    private void completeOrFail(OutboxEvent event, String refundNo, RefundGatewayResult result) {
+        if (result == null) {
+            handleFailure(event, refundNo, "退款网关返回为空");
+            return;
+        }
+        if (result.success()) {
+            completeSuccess(event, refundNo, result);
+        } else {
+            handleFailure(event, refundNo, result.failureReason());
+        }
+    }
+
+    private void completeSuccess(OutboxEvent event, String refundNo, RefundGatewayResult result) {
+        Boolean completed = transactionManager().execute(status -> {
+            int updated = outboxRepository.markSent(
+                    event.getId(), OutboxStatus.PROCESSING, OutboxStatus.SENT,
+                    event.getClaimVersion(), Instant.now());
+            if (updated <= 0) {
+                return false;
+            }
+            refundExecutionService.completeExecution(refundNo, result);
+            return true;
+        });
+        if (!Boolean.TRUE.equals(completed)) {
+            log.warn("Ignoring stale refund completion: eventId={}, refundNo={}, version={}",
+                    event.getId(), refundNo, event.getClaimVersion());
+        }
+    }
+
+    private void markSentOnly(UUID eventId, long claimVersion) {
+        transactionManager().execute(status -> outboxRepository.markSent(
+                eventId, OutboxStatus.PROCESSING, OutboxStatus.SENT, claimVersion, Instant.now()));
+    }
+
+    private void handleUnknownOutcome(OutboxEvent event, String refundNo, String reason) {
+        if (refundGateway.supportsQuery() || refundGateway.supportsIdempotentRetry()) {
+            transitionPendingConfirmation(event, refundNo, reason);
+        } else {
+            transitionManualReconciliation(event, refundNo, reason);
+        }
+    }
+
+    private void transitionPendingConfirmation(OutboxEvent event, String refundNo, String reason) {
+        Instant now = Instant.now();
+        String message = "退款结果待确认：" + safeReason(reason);
+        Boolean marked = transactionManager().execute(status -> {
+            int updated = outboxRepository.markPendingConfirmation(
+                    event.getId(), OutboxStatus.PROCESSING, OutboxStatus.PENDING_CONFIRMATION,
+                    event.getClaimVersion(), event.getConfirmationAttempts(),
+                    truncate(message), now, now);
+            if (updated <= 0) {
+                return false;
+            }
+            refundExecutionService.markPendingConfirmation(refundNo, reason);
+            return true;
+        });
+        if (Boolean.TRUE.equals(marked)) {
+            log.warn("Refund outcome unknown, awaiting confirmation: refundNo={}, reason={}", refundNo, reason);
+        } else {
+            log.warn("Ignoring stale refund unknown-outcome transition: eventId={}, refundNo={}",
+                    event.getId(), refundNo);
+        }
+    }
+
+    private void rescheduleOrManual(OutboxEvent event, String refundNo, String reason) {
+        RefundProperties.Outbox config = properties.getOutbox();
+        int attempts = event.getConfirmationAttempts() + 1;
+        if (attempts >= config.getMaxConfirmationAttempts()) {
+            transitionManualReconciliation(event, refundNo,
+                    "多次查单仍未确认退款结果（尝试 " + attempts + " 次）：" + safeReason(reason));
+            return;
+        }
+        Instant now = Instant.now();
+        Duration backoff = config.getRetryBackoff() == null ? Duration.ZERO : config.getRetryBackoff();
+        Instant nextRetryAt = now.plus(backoff.multipliedBy(attempts));
+        String message = "退款结果待确认（第 " + attempts + " 次查单未确认）：" + safeReason(reason);
+        Boolean marked = transactionManager().execute(status -> {
+            int updated = outboxRepository.markPendingConfirmation(
+                    event.getId(), OutboxStatus.PROCESSING, OutboxStatus.PENDING_CONFIRMATION,
+                    event.getClaimVersion(), attempts, truncate(message), nextRetryAt, now);
+            if (updated <= 0) {
+                return false;
+            }
+            refundExecutionService.markPendingConfirmation(refundNo, reason);
+            return true;
+        });
+        if (Boolean.TRUE.equals(marked)) {
+            log.warn("Refund result still unconfirmed ({}/{}): refundNo={}, reason={}",
+                    attempts, config.getMaxConfirmationAttempts(), refundNo, reason);
+        }
+    }
+
+    private void transitionManualReconciliation(OutboxEvent event, String refundNo, String reason) {
+        Instant now = Instant.now();
+        String message = truncate("需人工对账：" + safeReason(reason));
+        Boolean marked = transactionManager().execute(status -> {
+            int updated = outboxRepository.markManualReconciliation(
+                    event.getId(), OutboxStatus.PROCESSING, OutboxStatus.MANUAL_RECONCILIATION,
+                    event.getClaimVersion(), message, now);
+            if (updated <= 0) {
+                return false;
+            }
+            refundExecutionService.recordManualReconciliation(refundNo, reason);
+            return true;
+        });
+        if (Boolean.TRUE.equals(marked)) {
+            log.error("Refund moved to manual reconciliation: eventId={}, refundNo={}, reason={}",
+                    event.getId(), refundNo, reason);
+        }
+    }
+
+    private void handleFailure(OutboxEvent event, String refundNo, String reason) {
+        RefundProperties.Outbox config = properties.getOutbox();
+        String safeReason = reason == null ? "未知错误" : reason;
+        int newRetryCount = event.getRetryCount() + 1;
+        boolean finalFailure = newRetryCount >= config.getMaxRetries();
+        Instant now = Instant.now();
+        Instant nextRetryAt = null;
+        if (!finalFailure) {
+            Duration backoff = config.getRetryBackoff() == null ? Duration.ZERO : config.getRetryBackoff();
+            nextRetryAt = now.plus(backoff.multipliedBy(newRetryCount));
+        }
+        Instant finalNextRetryAt = nextRetryAt;
+        Boolean applied = transactionManager().execute(status -> {
+            int updated = outboxRepository.failAttempt(
+                    event.getId(), OutboxStatus.PROCESSING, OutboxStatus.FAILED,
+                    event.getClaimVersion(), newRetryCount, truncate(safeReason),
+                    finalNextRetryAt, now);
+            if (updated <= 0) {
+                return false;
+            }
+            refundExecutionService.recordFailure(refundNo, safeReason, finalFailure);
+            return true;
+        });
+        if (!Boolean.TRUE.equals(applied)) {
+            log.warn("Ignoring stale refund failure update: eventId={}, refundNo={}, version={}",
+                    event.getId(), refundNo, event.getClaimVersion());
+            return;
+        }
+        if (finalFailure) {
+            log.error("Refund outbox event exhausted retries: eventId={}, refundNo={}, error={}",
+                    event.getId(), refundNo, safeReason);
+        } else {
+            log.warn("Refund execution failed, scheduling retry {}/{}: refundNo={}, error={}",
+                    newRetryCount, config.getMaxRetries(), refundNo, safeReason);
+        }
+    }
+
+    private boolean reclaimBeforeGatewayAttempt(OutboxEvent event, Instant now, Duration timeout,
+                                                RefundProperties.Outbox config) {
         int newRetryCount = event.getRetryCount() + 1;
         boolean finalFailure = newRetryCount >= config.getMaxRetries();
         String reason = "事件处理超时（PROCESSING 超过 " + Math.max(1L, timeout.toSeconds()) + " 秒未完成）";
@@ -101,7 +371,7 @@ public class RefundOutboxProcessor {
                     event.getId(),
                     OutboxStatus.FAILED,
                     OutboxStatus.PROCESSING,
-                    event.getRetryCount(),
+                    event.getClaimVersion(),
                     newRetryCount,
                     reason,
                     nextRetryAt,
@@ -119,48 +389,48 @@ public class RefundOutboxProcessor {
             log.error("Stale refund outbox event exhausted retries: eventId={}, refundNo={}",
                     event.getId(), refundNo);
         } else {
-            log.warn("Reclaimed stale refund outbox event: eventId={}, refundNo={}, retry {}/{}",
+            log.warn("Reclaimed stale refund outbox event before gateway call: eventId={}, refundNo={}, retry {}/{}",
                     event.getId(), refundNo, newRetryCount, config.getMaxRetries());
         }
         return true;
     }
 
-    private boolean claim(UUID eventId) {
-        Integer updated = transactionManager().execute(status -> outboxRepository.claim(
-                eventId,
-                OutboxStatus.PROCESSING,
-                EnumSet.of(OutboxStatus.NEW, OutboxStatus.FAILED),
-                Instant.now()));
-        return updated != null && updated > 0;
-    }
-
-    private void processClaimed(UUID eventId, String refundNo) {
-        RefundGatewayResult result;
-        try {
-            Optional<RefundGatewayRequest> request = refundExecutionService.startExecution(refundNo);
-            if (request.isEmpty()) {
-                transactionManager().executeWithoutResult(status -> markSentInternal(eventId));
-                return;
-            }
-            try {
-                result = executeGateway(request.get());
-            } catch (RuntimeException ex) {
-                result = RefundGatewayResult.failure(describe(ex));
-            }
-        } catch (RuntimeException ex) {
-            result = RefundGatewayResult.failure(describe(ex));
-        }
-
-        RefundGatewayResult finalResult = result;
-        if (finalResult.success()) {
-            transactionManager().executeWithoutResult(status -> {
-                refundExecutionService.completeExecution(refundNo, finalResult);
-                markSentInternal(eventId);
+    private boolean reclaimAfterGatewayAttempt(OutboxEvent event, Instant now, Duration timeout) {
+        String refundNo = event.getAggregateKey();
+        String reason = "事件处理超时且已发起退款渠道调用，结果待确认（PROCESSING 超过 "
+                + Math.max(1L, timeout.toSeconds()) + " 秒未完成）";
+        if (refundGateway.supportsQuery() || refundGateway.supportsIdempotentRetry()) {
+            Boolean reclaimed = transactionManager().execute(status -> {
+                int updated = outboxRepository.reclaimToPendingConfirmation(
+                        event.getId(), OutboxStatus.PROCESSING, OutboxStatus.PENDING_CONFIRMATION,
+                        event.getClaimVersion(), truncate(reason), now, now);
+                if (updated <= 0) {
+                    return false;
+                }
+                refundExecutionService.markPendingConfirmation(refundNo, reason);
+                return true;
             });
-        } else {
-            transactionManager().executeWithoutResult(status ->
-                    handleFailureInternal(eventId, refundNo, finalResult.failureReason()));
+            if (Boolean.TRUE.equals(reclaimed)) {
+                log.warn("Expired executor had a gateway attempt, moved to confirmation: eventId={}, refundNo={}",
+                        event.getId(), refundNo);
+            }
+            return Boolean.TRUE.equals(reclaimed);
         }
+        Boolean reclaimed = transactionManager().execute(status -> {
+            int updated = outboxRepository.reclaimToManualReconciliation(
+                    event.getId(), OutboxStatus.PROCESSING, OutboxStatus.MANUAL_RECONCILIATION,
+                    event.getClaimVersion(), truncate("需人工对账：" + reason), now);
+            if (updated <= 0) {
+                return false;
+            }
+            refundExecutionService.recordManualReconciliation(refundNo, reason);
+            return true;
+        });
+        if (Boolean.TRUE.equals(reclaimed)) {
+            log.error("Expired executor with unknown channel result moved to manual reconciliation: "
+                    + "eventId={}, refundNo={}", event.getId(), refundNo);
+        }
+        return Boolean.TRUE.equals(reclaimed);
     }
 
     private RefundGatewayResult executeGateway(RefundGatewayRequest request) {
@@ -177,6 +447,9 @@ public class RefundOutboxProcessor {
                 }
                 traceSpans.tagCurrent("refund.gateway.status", result.success() ? "ok" : "failed");
                 return result;
+            } catch (RefundGatewayUnknownResultException ex) {
+                traceSpans.tagCurrent("refund.gateway.status", "unknown");
+                throw ex;
             } catch (RuntimeException ex) {
                 traceSpans.tagCurrent("refund.gateway.status", "error");
                 throw ex;
@@ -184,42 +457,37 @@ public class RefundOutboxProcessor {
         });
     }
 
-    private void markSentInternal(UUID eventId) {
-        outboxRepository.findById(eventId).ifPresent(event -> {
-            if (event.getStatus() == OutboxStatus.SENT) {
-                return;
+    private Optional<RefundGatewayResult> queryGateway(RefundGatewayRequest request) {
+        Map<String, String> tags = new LinkedHashMap<>();
+        tags.put("refund.no", request.refundNo());
+        tags.put("order.no", request.orderNo());
+        tags.put("refund.gateway", properties.getGateway());
+        return traceSpans.observe("refund.gateway_query", tags, () -> {
+            try {
+                Optional<RefundGatewayResult> result = refundGateway.query(request);
+                traceSpans.tagCurrent("refund.gateway.status",
+                        result == null || result.isEmpty() ? "unknown" : (result.get().success() ? "ok" : "failed"));
+                return result == null ? Optional.empty() : result;
+            } catch (RuntimeException ex) {
+                traceSpans.tagCurrent("refund.gateway.status", "unknown");
+                log.warn("Refund gateway query failed: refundNo={}, error={}", request.refundNo(), describe(ex));
+                return Optional.empty();
             }
-            event.setStatus(OutboxStatus.SENT);
-            event.setLastError(null);
-            event.setNextRetryAt(null);
-            outboxRepository.save(event);
         });
     }
 
-    private void handleFailureInternal(UUID eventId, String refundNo, String reason) {
-        OutboxEvent event = outboxRepository.findById(eventId).orElse(null);
-        if (event == null) {
-            return;
-        }
-        String safeReason = reason == null ? "未知错误" : reason;
-        int newRetryCount = event.getRetryCount() + 1;
-        RefundProperties.Outbox config = properties.getOutbox();
-        boolean finalFailure = newRetryCount >= config.getMaxRetries();
-        event.setRetryCount(newRetryCount);
-        event.setStatus(OutboxStatus.FAILED);
-        event.setLastError(safeReason.length() <= 1000 ? safeReason : safeReason.substring(0, 1000));
-        if (finalFailure) {
-            event.setNextRetryAt(null);
-            log.error("Refund outbox event exhausted retries: eventId={}, refundNo={}, error={}",
-                    eventId, refundNo, safeReason);
-        } else {
-            Duration backoff = config.getRetryBackoff() == null ? Duration.ZERO : config.getRetryBackoff();
-            event.setNextRetryAt(Instant.now().plus(backoff.multipliedBy(newRetryCount)));
-            log.warn("Refund execution failed, scheduling retry {}/{}: refundNo={}, error={}",
-                    newRetryCount, config.getMaxRetries(), refundNo, safeReason);
-        }
-        outboxRepository.save(event);
-        refundExecutionService.recordFailure(refundNo, safeReason, finalFailure);
+    private Duration leaseDuration(RefundProperties.Outbox config) {
+        Duration configured = config.getProcessingTimeout();
+        return configured == null || configured.isZero() || configured.isNegative()
+                ? DEFAULT_LEASE : configured;
+    }
+
+    private String safeReason(String reason) {
+        return reason == null || reason.isBlank() ? "未知原因" : reason;
+    }
+
+    private String truncate(String value) {
+        return value.length() <= MAX_ERROR_LENGTH ? value : value.substring(0, MAX_ERROR_LENGTH);
     }
 
     private TransactionTemplate transactionManager() {
