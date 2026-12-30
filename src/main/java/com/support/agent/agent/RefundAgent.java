@@ -1,5 +1,8 @@
 package com.support.agent.agent;
 
+import com.support.agent.agent.RefundRequestAnalyzer.AmountState;
+import com.support.agent.agent.RefundRequestAnalyzer.Kind;
+import com.support.agent.agent.RefundRequestAnalyzer.RefundDirective;
 import com.support.agent.agent.loop.ToolInvocationCollector;
 import com.support.agent.agent.loop.ToolLoopService;
 import com.support.agent.agent.loop.ToolLoopService.ToolLoopResult;
@@ -16,10 +19,9 @@ import com.support.agent.model.enums.RefundStatus;
 import com.support.agent.service.RefundService;
 import com.support.agent.tool.RefundTool;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.List;
 import java.util.Optional;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
@@ -32,10 +34,6 @@ import org.springframework.util.StringUtils;
 @RequiredArgsConstructor
 public class RefundAgent implements SupportAgent {
 
-    private static final Pattern PARTIAL_AMOUNT_PATTERN = Pattern.compile(
-            "部分[^0-9-]{0,10}(-?\\s*\\d+(?:\\.\\d+)?)\\s*(?:元|块)");
-    private static final Pattern REFUND_AMOUNT_PATTERN = Pattern.compile(
-            "(?:退款|退)[^0-9-]{0,10}(-?\\s*\\d+(?:\\.\\d+)?)\\s*(?:元|块)");
     private static final String PARTIAL_AMOUNT_CLARIFICATION =
             "请提供具体的部分退款金额（例如：部分退款 50 元，金额最多保留两位小数）。";
 
@@ -47,18 +45,27 @@ public class RefundAgent implements SupportAgent {
 
     @Override
     public AgentResponse handle(AgentContext context) {
-        if (agentProperties.isToolLoopEnabled() && toolLoopService.isAvailable()) {
-            Optional<AgentResponse> agentic = toolLoopRefund(context);
+        RefundDirective directive = RefundRequestAnalyzer.analyze(
+                context.getUserMessage(), context.getPendingClarification(),
+                context.getPendingRefundAmount());
+        if (!directive.isRefund()) {
+            return nonRefundReply(directive.kind());
+        }
+        // Amount clarification and format errors never reach the model: the deterministic path
+        // decides whether the user's amount is usable before any draft can be created.
+        if (!directive.needsAmountClarification()
+                && agentProperties.isToolLoopEnabled() && toolLoopService.isAvailable()) {
+            Optional<AgentResponse> agentic = toolLoopRefund(context, directive);
             if (agentic.isPresent()) {
                 return agentic.get();
             }
         }
-        return deterministicRefund(context);
+        return deterministicRefund(context, directive);
     }
 
-    private Optional<AgentResponse> toolLoopRefund(AgentContext context) {
+    private Optional<AgentResponse> toolLoopRefund(AgentContext context, RefundDirective directive) {
         RefundTool.BoundRefundTool bound = refundTool.bindTo(
-                context.getCustomerNo(), context.getTicketId(), context.getConversationId());
+                context.getCustomerNo(), context.getTicketId(), context.getConversationId(), directive);
         Optional<ToolLoopResult> agentic = toolLoopService.run(
                 withSlotHint(promptLoader.get("refund-agentic"), context), context, bound);
         if (agentic.isEmpty()) {
@@ -100,14 +107,41 @@ public class RefundAgent implements SupportAgent {
         return Optional.empty();
     }
 
-    private AgentResponse deterministicRefund(AgentContext context) {
+    private AgentResponse nonRefundReply(Kind kind) {
+        String content = switch (kind) {
+            case EXCHANGE -> "换货申请需要人工审核，当前暂不支持自助创建换货申请，本次未创建退款申请。"
+                    + "请回复“转人工”由人工客服为您处理。";
+            case REPAIR -> "好的，按您的要求不办理退款，本次未创建退款申请。"
+                    + "维修需要人工客服安排检测，请回复“转人工”由人工客服为您处理。";
+            case COMPENSATION -> "补偿申请需要人工审核处理，本次未创建退款申请。"
+                    + "请回复“转人工”由人工客服为您处理。";
+            case NEGATED_REFUND -> "好的，不会为您申请退款，本次未创建退款申请。如后续需要退款或有其他问题，请随时告知。";
+            case POLICY_QUESTION -> "本次未创建退款申请。如需了解退款政策，请发送“退款政策是什么”查询，"
+                    + "或回复“转人工”由人工客服为您解答。";
+            default -> "本次未创建退款申请，请补充具体诉求。";
+        };
+        return AgentResponse.builder()
+                .agent(AgentType.REFUND)
+                .content(content)
+                .build();
+    }
+
+    private AgentResponse deterministicRefund(AgentContext context, RefundDirective directive) {
         Optional<String> orderNo = OrderNumbers.extract(context.getUserMessage())
                 .or(() -> Optional.ofNullable(context.getLastOrderNo()).filter(StringUtils::hasText));
         if (orderNo.isEmpty()) {
+            if (directive.needsAmountClarification()) {
+                return amountClarification(directive, null);
+            }
+            boolean explicitAmount = directive.amountState() == AmountState.EXPLICIT;
             return AgentResponse.builder()
                     .agent(AgentType.REFUND)
-                    .content("请提供需要退款的订单号（形如 ORD-2026001），我先为您判断退款资格。")
+                    .content(explicitAmount
+                            ? "请提供需要退款的订单号（形如 ORD-2026001），我将按退款金额 "
+                            + formatAmount(directive.amount()) + " 元为您校验退款资格。"
+                            : "请提供需要退款的订单号（形如 ORD-2026001），我先为您判断退款资格。")
                     .pendingClarification(PendingClarification.AWAITING_REFUND_ORDER_NO)
+                    .pendingRefundAmount(explicitAmount ? directive.amount() : null)
                     .build();
         }
 
@@ -135,33 +169,31 @@ public class RefundAgent implements SupportAgent {
         captureTool(context, "checkRefundEligibility", number,
                 "eligible=true, reason=" + eligibility.reason(), eligibilityLatency);
 
+        if (directive.needsAmountClarification()) {
+            return amountClarification(directive, number);
+        }
+
+        BigDecimal requestedAmount = directive.amountState() == AmountState.EXPLICIT
+                ? directive.amount() : null;
+        String reason = (requestedAmount == null ? "用户申请退款：" : "用户申请部分退款：")
+                + context.getUserMessage();
         RefundDraftView draft;
         long draftStarted = System.currentTimeMillis();
-        BigDecimal partialAmount = null;
-        if (requestsPartialRefund(context.getUserMessage())) {
-            partialAmount = extractPartialAmount(context.getUserMessage());
-            if (partialAmount == null) {
-                return AgentResponse.builder()
-                        .agent(AgentType.REFUND)
-                        .content(PARTIAL_AMOUNT_CLARIFICATION)
-                        .build();
-            }
-        }
         try {
-            draft = partialAmount == null
+            draft = requestedAmount == null
                     ? refundService.createDraft(
                             number,
                             context.getCustomerNo(),
-                            "用户申请退款：" + context.getUserMessage(),
+                            reason,
                             context.getTicketId(),
                             context.getConversationId())
                     : refundService.createDraft(
                             number,
                             context.getCustomerNo(),
-                            "用户申请部分退款：" + context.getUserMessage(),
+                            reason,
                             context.getTicketId(),
                             context.getConversationId(),
-                            partialAmount);
+                            requestedAmount);
         } catch (BusinessException ex) {
             captureTool(context, "draftRefund", number, ex.getMessage(),
                     System.currentTimeMillis() - draftStarted);
@@ -203,6 +235,28 @@ public class RefundAgent implements SupportAgent {
                 .build();
     }
 
+    private AgentResponse amountClarification(RefundDirective directive, String orderNo) {
+        String content = switch (directive.amountState()) {
+            case MISSING -> PARTIAL_AMOUNT_CLARIFICATION;
+            case INVALID_PRECISION -> "退款金额最多保留两位小数，请提供具体的退款金额（例如：30 元）。";
+            case INVALID_MULTIPLE -> "检测到多个退款金额，请提供具体的退款金额（只能填写一个明确金额）。";
+            case INVALID_FORMAT -> "无法识别退款金额，请提供具体的退款金额（例如：退款 30 元）。";
+            default -> PARTIAL_AMOUNT_CLARIFICATION;
+        };
+        AgentResponse.AgentResponseBuilder builder = AgentResponse.builder()
+                .agent(AgentType.REFUND)
+                .content(content)
+                .pendingClarification(PendingClarification.AWAITING_REFUND_AMOUNT);
+        if (orderNo != null) {
+            builder.toolsUsed(List.of("checkRefundEligibility(" + orderNo + ")"));
+        }
+        return builder.build();
+    }
+
+    private String formatAmount(BigDecimal amount) {
+        return amount.stripTrailingZeros().toPlainString();
+    }
+
     private void captureTool(AgentContext context, String name, String args, String result, long latencyMs) {
         context.captureToolInvocations(List.of(
                 ToolInvocationCollector.invocation(name, args, result, latencyMs, context.getIntent())));
@@ -214,6 +268,11 @@ public class RefundAgent implements SupportAgent {
 
     private String duplicateContent(RefundDraftView draft) {
         StringBuilder content = new StringBuilder(draft.message());
+        if (draft.amount() != null) {
+            content.append(" 当前申请金额：")
+                    .append(draft.amount().setScale(2, RoundingMode.HALF_UP))
+                    .append(" 元。");
+        }
         if (StringUtils.hasText(draft.approvalNo())) {
             content.append(" 审批单号：").append(draft.approvalNo());
         }
@@ -226,34 +285,6 @@ public class RefundAgent implements SupportAgent {
             return prompt;
         }
         return prompt + "\n\n会话最近订单号：" + context.getLastOrderNo();
-    }
-
-    private boolean requestsPartialRefund(String message) {
-        return StringUtils.hasText(message) && message.contains("部分");
-    }
-
-    /**
-     * Extracts an explicit partial refund amount (for example "部分退款 100 元"). Returns null
-     * when no amount can be parsed so the caller can ask for a concrete amount instead of
-     * silently falling back to a full refund. Negative and over-precision amounts are passed to
-     * the service for server-side validation.
-     */
-    private BigDecimal extractPartialAmount(String message) {
-        if (!requestsPartialRefund(message)) {
-            return null;
-        }
-        Matcher matcher = PARTIAL_AMOUNT_PATTERN.matcher(message);
-        if (!matcher.find()) {
-            matcher = REFUND_AMOUNT_PATTERN.matcher(message);
-            if (!matcher.find()) {
-                return null;
-            }
-        }
-        try {
-            return new BigDecimal(matcher.group(1).replaceAll("\\s+", ""));
-        } catch (NumberFormatException ex) {
-            return null;
-        }
     }
 
     private boolean isBusinessRejection(BusinessException ex) {

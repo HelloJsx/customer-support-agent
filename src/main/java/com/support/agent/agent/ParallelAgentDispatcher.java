@@ -216,6 +216,7 @@ public class ParallelAgentDispatcher {
         GuardrailFacts facts = primary.guardrailFacts();
         com.support.agent.model.enums.PendingClarification pendingClarification =
                 primary.pendingClarification();
+        java.math.BigDecimal pendingRefundAmount = primary.pendingRefundAmount();
         LinkedHashSet<Intent> effectiveIntents = new LinkedHashSet<>();
         if (primaryRun.intent() != null) {
             effectiveIntents.add(primaryRun.intent());
@@ -262,6 +263,7 @@ public class ParallelAgentDispatcher {
                 .toolsUsed(new ArrayList<>(toolsUsed))
                 .guardrailFacts(facts)
                 .pendingClarification(pendingClarification)
+                .pendingRefundAmount(pendingRefundAmount)
                 .build();
         return new MergedResult(response, List.copyOf(effectiveIntents));
     }

@@ -2,6 +2,7 @@ package com.support.agent.agent;
 
 import com.support.agent.model.enums.Intent;
 import com.support.agent.model.enums.PendingClarification;
+import java.math.BigDecimal;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.Map;
@@ -14,6 +15,7 @@ public record ConversationContextState(
         String lastOrderNo,
         Intent lastIntent,
         PendingClarification pendingClarification,
+        BigDecimal pendingRefundAmount,
         Map<Intent, String> activeTicketIdByDomain) {
 
     public ConversationContextState {
@@ -29,19 +31,27 @@ public record ConversationContextState(
     }
 
     public static ConversationContextState empty() {
-        return new ConversationContextState(null, null, null, Map.of());
+        return new ConversationContextState(null, null, null, null, Map.of());
     }
 
     public ConversationContextState withLastOrderNo(String orderNo) {
-        return new ConversationContextState(orderNo, lastIntent, pendingClarification, activeTicketIdByDomain);
+        return new ConversationContextState(orderNo, lastIntent, pendingClarification,
+                pendingRefundAmount, activeTicketIdByDomain);
     }
 
     public ConversationContextState withLastIntent(Intent intent) {
-        return new ConversationContextState(lastOrderNo, intent, pendingClarification, activeTicketIdByDomain);
+        return new ConversationContextState(lastOrderNo, intent, pendingClarification,
+                pendingRefundAmount, activeTicketIdByDomain);
     }
 
     public ConversationContextState withPendingClarification(PendingClarification clarification) {
-        return new ConversationContextState(lastOrderNo, lastIntent, clarification, activeTicketIdByDomain);
+        return new ConversationContextState(lastOrderNo, lastIntent, clarification,
+                pendingRefundAmount, activeTicketIdByDomain);
+    }
+
+    public ConversationContextState withPendingRefundAmount(BigDecimal amount) {
+        return new ConversationContextState(lastOrderNo, lastIntent, pendingClarification,
+                amount, activeTicketIdByDomain);
     }
 
     public ConversationContextState withActiveTicket(Intent domain, String ticketId) {
@@ -50,6 +60,7 @@ public record ConversationContextState(
         if (domain != null && ticketId != null) {
             next.put(domain, ticketId);
         }
-        return new ConversationContextState(lastOrderNo, lastIntent, pendingClarification, next);
+        return new ConversationContextState(lastOrderNo, lastIntent, pendingClarification,
+                pendingRefundAmount, next);
     }
 }

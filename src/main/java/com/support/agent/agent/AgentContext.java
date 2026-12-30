@@ -2,7 +2,9 @@ package com.support.agent.agent;
 
 import com.support.agent.agent.loop.ToolInvocationCollector.ToolInvocation;
 import com.support.agent.model.enums.Intent;
+import com.support.agent.model.enums.PendingClarification;
 import dev.langchain4j.data.message.ChatMessage;
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -21,6 +23,8 @@ public class AgentContext {
     private final String customerNo;
     private final String userMessage;
     private final String lastOrderNo;
+    private final PendingClarification pendingClarification;
+    private final BigDecimal pendingRefundAmount;
     private final Intent intent;
     private final double confidence;
     private final String routingReason;
@@ -40,6 +44,8 @@ public class AgentContext {
                 .customerNo(customerNo)
                 .userMessage(userMessage)
                 .lastOrderNo(lastOrderNo)
+                .pendingClarification(pendingClarification)
+                .pendingRefundAmount(pendingRefundAmount)
                 .intent(intent)
                 .confidence(confidence)
                 .routingReason(routingReason)
@@ -71,6 +77,8 @@ public class AgentContext {
                 .customerNo(customerNo)
                 .userMessage(userMessage)
                 .lastOrderNo(lastOrderNo)
+                .pendingClarification(pendingClarification)
+                .pendingRefundAmount(pendingRefundAmount)
                 .intent(intent)
                 .confidence(confidence)
                 .routingReason(routingReason)
@@ -95,6 +103,8 @@ public class AgentContext {
                 .customerNo(customerNo)
                 .userMessage(userMessage)
                 .lastOrderNo(lastOrderNo)
+                .pendingClarification(pendingClarification)
+                .pendingRefundAmount(pendingRefundAmount)
                 .intent(targetIntent)
                 .confidence(confidence)
                 .routingReason(routingReason)

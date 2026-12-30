@@ -6,6 +6,7 @@ import com.support.agent.agent.ConversationContextState;
 import com.support.agent.config.MemoryProperties;
 import com.support.agent.model.enums.Intent;
 import com.support.agent.model.enums.PendingClarification;
+import java.math.BigDecimal;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
@@ -31,9 +32,11 @@ public class RedisConversationContextStore implements ConversationContextStore {
     private static final String FIELD_LAST_ORDER_NO = "lastOrderNo";
     private static final String FIELD_LAST_INTENT = "lastIntent";
     private static final String FIELD_PENDING_CLARIFICATION = "pendingClarification";
+    private static final String FIELD_PENDING_REFUND_AMOUNT = "pendingRefundAmount";
     private static final String FIELD_ACTIVE_TICKETS = "activeTicketIdByDomain";
     private static final List<String> ALL_FIELDS = List.of(
-            FIELD_LAST_ORDER_NO, FIELD_LAST_INTENT, FIELD_PENDING_CLARIFICATION, FIELD_ACTIVE_TICKETS);
+            FIELD_LAST_ORDER_NO, FIELD_LAST_INTENT, FIELD_PENDING_CLARIFICATION,
+            FIELD_PENDING_REFUND_AMOUNT, FIELD_ACTIVE_TICKETS);
     private static final TypeReference<Map<String, String>> STRING_MAP = new TypeReference<>() {
     };
 
@@ -109,6 +112,9 @@ public class RedisConversationContextStore implements ConversationContextStore {
         if (state.pendingClarification() != null) {
             fields.put(FIELD_PENDING_CLARIFICATION, state.pendingClarification().name());
         }
+        if (state.pendingRefundAmount() != null) {
+            fields.put(FIELD_PENDING_REFUND_AMOUNT, state.pendingRefundAmount().toPlainString());
+        }
         if (!state.activeTicketIdByDomain().isEmpty()) {
             try {
                 fields.put(FIELD_ACTIVE_TICKETS, objectMapper.writeValueAsString(state.activeTicketIdByDomain()));
@@ -123,8 +129,20 @@ public class RedisConversationContextStore implements ConversationContextStore {
         String lastOrderNo = text(entries.get(FIELD_LAST_ORDER_NO));
         Intent lastIntent = parseIntent(text(entries.get(FIELD_LAST_INTENT)));
         PendingClarification pending = parsePendingClarification(text(entries.get(FIELD_PENDING_CLARIFICATION)));
+        BigDecimal pendingRefundAmount = parseAmount(text(entries.get(FIELD_PENDING_REFUND_AMOUNT)));
         Map<Intent, String> activeTickets = parseActiveTickets(text(entries.get(FIELD_ACTIVE_TICKETS)));
-        return new ConversationContextState(lastOrderNo, lastIntent, pending, activeTickets);
+        return new ConversationContextState(lastOrderNo, lastIntent, pending, pendingRefundAmount, activeTickets);
+    }
+
+    private BigDecimal parseAmount(String value) {
+        if (!StringUtils.hasText(value)) {
+            return null;
+        }
+        try {
+            return new BigDecimal(value);
+        } catch (NumberFormatException ex) {
+            return null;
+        }
     }
 
     private String text(Object value) {

@@ -419,6 +419,47 @@ class ToolLoopIntegrationTest {
         assertThat(ticket.getPriority()).isEqualTo(TicketPriority.HIGH);
     }
 
+    @Test
+    void refundToolLoopCannotExpandExplicitAmountToFullRefund() {
+        String orderNo = createDeliveredOrder();
+        chatModel.enqueue(AiMessage.from(toolRequest(
+                "call-1", "checkRefundEligibility", "{\"orderNo\":\"" + orderNo + "\"}")));
+        chatModel.enqueue(AiMessage.from(toolRequest(
+                "call-2", "draftRefund", "{\"orderNo\":\"" + orderNo + "\",\"reason\":\"部分退款\"}")));
+        chatModel.enqueue(AiMessage.from("已为您创建退款草稿，需人工审批通过后才会执行。"));
+
+        ChatResponse response = orchestrator.chat(new ChatRequest(
+                "CUST-001", "test-refund-explicit-amount-" + UUID.randomUUID(),
+                "订单 " + orderNo + " 申请退款30元"));
+
+        assertThat(response.intent()).isEqualTo(Intent.REFUND);
+        assertThat(response.requiresApproval()).isTrue();
+        RefundRequest refund = refundRequestRepository.findByRefundNo(response.refundNo()).orElseThrow();
+        assertThat(refund.getAmount()).isEqualByComparingTo("30.00");
+        assertThat(refund.getStatus()).isEqualTo(RefundStatus.PENDING_APPROVAL);
+        assertThat(refund.getOrderNo()).isEqualTo(orderNo);
+    }
+
+    @Test
+    void refundToolLoopRejectsMismatchedPartialAmountAndFallsBackToUserAmount() {
+        String orderNo = createDeliveredOrder();
+        chatModel.enqueue(AiMessage.from(toolRequest(
+                "call-1", "draftPartialRefund",
+                "{\"orderNo\":\"" + orderNo + "\",\"reason\":\"部分退款\",\"amount\":50}")));
+        chatModel.enqueue(AiMessage.from("已为您创建退款草稿。"));
+
+        ChatResponse response = orchestrator.chat(new ChatRequest(
+                "CUST-001", "test-refund-mismatch-" + UUID.randomUUID(),
+                "订单 " + orderNo + " 申请部分退款 30 元"));
+
+        assertThat(response.intent()).isEqualTo(Intent.REFUND);
+        assertThat(response.requiresApproval()).isTrue();
+        RefundRequest refund = refundRequestRepository.findByRefundNo(response.refundNo()).orElseThrow();
+        assertThat(refund.getAmount()).isEqualByComparingTo("30.00");
+        assertThat(refund.getStatus()).isEqualTo(RefundStatus.PENDING_APPROVAL);
+        assertThat(refund.getOrderNo()).isEqualTo(orderNo);
+    }
+
     private String createDeliveredOrder() {
         String orderNo = "ORD-TL" + System.nanoTime();
         Instant now = Instant.now();

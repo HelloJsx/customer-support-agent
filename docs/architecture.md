@@ -44,17 +44,17 @@ flowchart LR
 ## 2. 一次对话的处理顺序
 
 1. `ConversationService` 获取/创建会话，校验会话归属。
-2. `ConversationMemoryService` 读取最近上下文（当前用户消息尚未写入持久记忆，而是拼在发给 Agent 的本轮历史末尾）；`ConversationContextStore` 读取会话结构化槽位（`lastOrderNo` / `lastIntent` / `pendingClarification` / `activeTicketIdByDomain`），当前消息显式订单号优先写入槽位。
+2. `ConversationMemoryService` 读取最近上下文（当前用户消息尚未写入持久记忆，而是拼在发给 Agent 的本轮历史末尾）；`ConversationContextStore` 读取会话结构化槽位（`lastOrderNo` / `lastIntent` / `pendingClarification` / `pendingRefundAmount` / `activeTicketIdByDomain`），当前消息显式订单号优先写入槽位。
 3. `HybridIntentClassifier` 路由：
    - 高置信单一明确规则直接放行，跳过 Supervisor LLM 调用；低置信、混合意图与承接句再调用 `supervisor.md`，输入附带槽位摘要与最近若干轮压缩历史；解析失败自动回退规则。
-   - `RuleBasedRouter` 基于关键词与订单号打分，并通过 `RoutingDecision` 的结构化字段（`domainScores`、`contextCarried`、`source`）传递路由依据；存在 `pendingClarification` 且当前句无明显新意图（如仅回复订单号）时保持原业务意图；`ESCALATION` 仅匹配“转人工/人工客服/人工服务/找人工”等短语而不误伤“人工审批”；无法匹配时返回 `UNKNOWN`。
+   - `RuleBasedRouter` 基于关键词与订单号打分，并通过 `RoutingDecision` 的结构化字段（`domainScores`、`contextCarried`、`source`）传递路由依据；存在 `pendingClarification` 且当前句无明显新意图（如仅回复订单号或退款金额）时保持原业务意图（`AWAITING_REFUND_ORDER_NO` / `AWAITING_REFUND_AMOUNT`）；`ESCALATION` 仅匹配“转人工/人工客服/人工服务/找人工”等短语而不误伤“人工审批”；无法匹配时返回 `UNKNOWN`。
 4. `TicketService` 按意图/业务域查找可复用工单或创建独立工单（REFUND、ESCALATION、KNOWLEDGE/ORDER/UNKNOWN 各自隔离，不再跨类型复用同一活跃工单）。
 5. 组装 `AgentContext`（不写用户消息、不写 trace），进入专家 Agent 分发。
 6. `ParallelAgentDispatcher` 按意图分发到专家 Agent（专家只读即可并行的 `ORDER` / `KNOWLEDGE` 副意图使用虚拟线程并行，`REFUND` / `ESCALATION` 只作为主意图且写操作保持在调用线程事务内）：
    - `KnowledgeAgent`：知识文档按 Markdown 标题层级切 chunk（携带 `headingPath` / `chunkIndex`），关键词检索使用内存 BM25（IDF + 停用词过滤 + 绝对最低分阈值），向量可用时与向量召回以 RRF 融合去重，最终按“每文档最多 2 段 + 全局 topK”返回（检索前先取参考时间：查询中显式 `YYYY年` / `YYYY年M月` / `YYYY年M月D日` / `YYYY-MM-DD` 按 `Asia/Shanghai` 解析，否则当前时间；只保留参考时间下生效的文档，同一 `policy_key` 族内按 `priority` → `effective_from` → `version` → `docKey` 仲裁出唯一胜出版本，BM25 统计与向量召回都只基于活动胜出 chunk）；回答只保留正文实际 `[n]` 引用的 citation 并重排编号，越界编号剔除，声称“暂无资料”时清空引用。运行时检索基于 `knowledge_documents` 中 `PUBLISHED` 文档构建的不可变索引快照；启动时从 classpath `*.md` 补齐缺失种子，发布/下架事务提交后重建本实例快照并广播刷新信号（`app.events.bus=redis` 时为 Redis Pub/Sub 频道 `knowledge:index:refresh`），其他实例按数据库指纹（已发布文档版本 + activeBatch）变化重载，另有定时对账（`app.knowledge.refresh-check-interval-ms`，默认 30s）兜底漏消息（无需重启）。LLM 上下文通过 `KnowledgeService.documentMetadata(docKey)` 附带政策族/版本/生效期（`Citation` 结构不变）；草稿检索预览不做生效期与政策族仲裁。
    - 知识库运营由 `KnowledgeDocumentService` 提供（`/api/v1/knowledge/documents`）：草稿新增/编辑、发布、下架与草稿检索预览；仅 `ADMIN` 可写，`AGENT` / `ADMIN` / `SERVICE` 可读/预览。发布或下架在事务提交后同步刷新本实例 BM25 快照并发布跨实例刷新信号，向量可用时异步重建批次；`reindex` 完成后同样发布信号使其他实例重载活动批次。全量 `reindex` 先以新 `indexBatch` 写入新向量批次，再切换 `knowledge_index_state.active_batch`，上一批次保留一代（下一轮 reindex 时清理），期间旧实例持续可查、无空窗；`EmbeddingModel` 不可用时直接返回含 `AI_ENABLED=true` / docker 配置说明的友好错误，不改动旧索引。
    - `OrderAgent`：解析订单号（当前消息显式单号优先，其次会话槽位 `lastOrderNo`），调用订单/物流服务。
-   - `RefundAgent`：校验资格，创建退款草稿和审批单（绝不执行退款）；订单号同样支持槽位继承。
+   - `RefundAgent`：先由 `RefundRequestAnalyzer` 统一判定是否允许建单（换货/维修/补偿/否定退款/政策咨询不建单）及金额状态（`FULL`/`EXPLICIT`/`MISSING`/非法），再校验资格并创建退款草稿和审批单（绝不执行退款）；订单号与待补充金额同样支持槽位继承（`pendingRefundAmount` + `AWAITING_REFUND_AMOUNT`），多轮补充金额时保留待处理订单；工具循环绑定的 `RefundTool` 复用同一判定，模型不能扩大或编造金额。
    - `EscalationAgent`：标记工单升级到人工队列。
    - `ClarificationAgent`：处理 `UNKNOWN` 意图，输出澄清追问模板，不盲目升级人工、不编造知识回答；`OrderAgent` / `RefundAgent` 在需要用户补充订单号时通过 `AgentResponse.pendingClarification` 结构化返回待补充槽位，不再根据回复文本关键词推断。
    - 开启 `AGENT_TOOL_LOOP_ENABLED=true` 时，Order / Refund / Escalation 通过 LangChain4j 工具循环调用服务端绑定的 `@Tool`；工具调用运行在共享的上下文传播虚拟线程执行器上，同一轮多个工具请求并发执行并按请求顺序回填结果，单工具受 `app.agent.tool-timeout`（默认 `10s`，同一轮共享截止时间）约束，整次请求受 `app.agent.max-tool-calls`（默认 `16`）预算限制；失败、超时、超预算或无有效业务结果时回退确定性逻辑。工具循环通过 `AgentContext.progressSink` 推送静态进度文案（不暴露工具名/入参/返回）；ORDER 意图在存在 `StreamingChatModel` 时用其流式调用工具循环并转发最终正文 token，REFUND/ESCALATION 不注入 `tokenSink`。工具返回内容会以 `<untrusted_data>...</untrusted_data>` 边界包裹并转义伪造标签。

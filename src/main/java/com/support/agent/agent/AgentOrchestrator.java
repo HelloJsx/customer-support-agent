@@ -283,6 +283,8 @@ public class AgentOrchestrator {
                 .customerNo(request.customerNo())
                 .userMessage(request.message())
                 .lastOrderNo(contextState.lastOrderNo())
+                .pendingClarification(contextState.pendingClarification())
+                .pendingRefundAmount(contextState.pendingRefundAmount())
                 .intent(routing.intent())
                 .confidence(routing.confidence())
                 .routingReason(routing.reason())
@@ -501,6 +503,7 @@ public class AgentOrchestrator {
                 .withLastOrderNo(lastOrderNo)
                 .withLastIntent(lastIntent)
                 .withPendingClarification(pending)
+                .withPendingRefundAmount(reviewed.pendingRefundAmount())
                 .withActiveTicket(ticket.getIntent(), ticket.getId().toString());
     }
 
@@ -547,6 +550,7 @@ public class AgentOrchestrator {
                 .toolsUsed(response.toolsUsed())
                 .guardrailFacts(response.guardrailFacts())
                 .pendingClarification(response.pendingClarification())
+                .pendingRefundAmount(response.pendingRefundAmount())
                 .build();
     }
 

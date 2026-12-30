@@ -372,7 +372,7 @@ curl -s 'http://localhost:8090/api/v1/usage/summary?from=2026-01-01T00:00:00Z&to
 - **记忆并发**：`ConversationMemoryService` 通过 `ConversationMemoryLock` 串行化同一会话的读取-修改-写回；本地使用分段锁，Redis 使用 `SET NX` 分布式锁 + Lua 校验 token 释放，Redis 不可用时降级为无锁并保全请求可用性。
 - **数据库约束（Flyway V8）**：补充 `ticket_messages` / `agent_traces` / `approval_requests` / `refund_requests` 外键与组合索引；评估清理按外键依赖顺序删除并在开始/结束临时挂起并恢复评估订单上已有的在途退款，确保评估可重复执行。
 - **外部依赖防腐**：退款执行通过 `RefundGateway`（默认 `MockRefundGateway`，`REFUND_GATEWAY` 切换），物流查询通过 `LogisticsProvider`（默认 `LocalLogisticsProvider`，`LOGISTICS_PROVIDER` 切换）；提供方异常时物流查询自动降级为本地订单状态推导，退款网关异常交给 Outbox 重试/终态失败处理。
-- **部分退款**：`RefundService.createDraft` 支持传入部分退款金额，服务端校验金额 > 0、最多两位小数且不超过订单剩余可退金额；`draftPartialRefund` 工具与确定性 Agent（“部分退款 100 元”）均可发起，缺少可解析金额时引导用户补充具体金额，负数与超精度金额按服务端校验拒绝。审批 payload 锁定金额/订单/退款单号，`RefundApprovalHandler` 在审批通过前校验锁定金额与退款单一致（不一致 fail-closed 回滚）；执行成功累计已退金额小于订单总额时订单进入 `PARTIALLY_REFUNDED`，退满后进入 `REFUNDED`。
+- **部分退款**：`RefundService.createDraft` 支持传入部分退款金额，服务端校验金额 > 0、最多两位小数且不超过订单剩余可退金额；`draftPartialRefund` 工具与确定性 Agent（“部分退款 100 元”“申请退款30元”，无论是否出现“部分”）均按用户明确金额建单。建单前 `RefundRequestAnalyzer` 统一判断诉求类型（换货/维修/补偿/否定退款/政策咨询不建单）与金额状态：仅明确全额申请使用剩余可退金额；部分退款缺少金额、出现多个金额、超过两位小数或金额歧义时追问明确金额而不回退全额，多轮补充金额通过 `AWAITING_REFUND_AMOUNT` 与 `pendingRefundAmount` 槽位保留待处理订单、换单或重新提出明确退款请求时清除旧金额；负数与超上限金额仍交由 `RefundService` 校验拒绝。审批 payload 锁定金额/订单/退款单号，`RefundApprovalHandler` 在审批通过前校验锁定金额与退款单一致（不一致 fail-closed 回滚）；执行成功累计已退金额小于订单总额时订单进入 `PARTIALLY_REFUNDED`，退满后进入 `REFUNDED`。
 
 ## 6. 数据模型
 

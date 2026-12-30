@@ -67,6 +67,11 @@ public class RuleBasedRouter {
                 return contextDecision(Intent.REFUND, "pending_refund_order_no",
                         escalation, refund, order, knowledge);
             }
+            if (context.pendingClarification() == PendingClarification.AWAITING_REFUND_AMOUNT
+                    && refund == 0 && knowledge == 0 && orderKeywords == 0) {
+                return contextDecision(Intent.REFUND, "pending_refund_amount",
+                        escalation, refund, order, knowledge);
+            }
             if (context.pendingClarification() == PendingClarification.AWAITING_ORDER_NO
                     && refund == 0 && knowledge == 0 && orderKeywords == 0) {
                 return contextDecision(Intent.ORDER, "pending_order_no",

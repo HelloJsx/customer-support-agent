@@ -116,6 +116,20 @@ class RuleBasedRouterTest {
     }
 
     @Test
+    void pendingRefundAmountClarificationKeepsRefundIntentForAmountReply() {
+        ConversationContextState state = ConversationContextState.empty()
+                .withLastIntent(Intent.REFUND)
+                .withLastOrderNo("ORD-2026001")
+                .withPendingClarification(PendingClarification.AWAITING_REFUND_AMOUNT);
+
+        RoutingDecision decision = router.route("30 元", state);
+
+        assertThat(decision.intent()).isEqualTo(Intent.REFUND);
+        assertThat(decision.reason()).startsWith("rule:context=pending_refund_amount");
+        assertThat(decision.contextCarried()).isTrue();
+    }
+
+    @Test
     void pendingOrderClarificationKeepsOrderIntentForOrderNumberReply() {
         ConversationContextState state = ConversationContextState.empty()
                 .withLastIntent(Intent.ORDER)
