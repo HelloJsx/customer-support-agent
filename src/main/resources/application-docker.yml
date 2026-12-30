@@ -17,6 +17,8 @@ app:
     store: ${MEMORY_STORE:redis}
   events:
     bus: ${EVENT_BUS:redis}
+  scheduler:
+    lock-store: ${SCHEDULER_LOCK_STORE:redis}
   chat:
     limits:
       store: ${CHAT_LIMITS_STORE:redis}

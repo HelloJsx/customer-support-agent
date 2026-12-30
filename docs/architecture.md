@@ -112,7 +112,7 @@ stateDiagram-v2
 
 退款草稿创建会在任何写入前校验工单状态合法性；`createDraft` 不再使用 `noRollbackFor`，工单状态异常会向上抛出并回滚事务，不再产生孤儿退款单/审批单。
 
-退款执行状态机（由 `RefundOutboxScheduler` 轮询 `RefundOutboxProcessor`，经 `RefundGateway` 执行；默认 `MockRefundGateway`，可通过 `app.refund.gateway` 替换）。部分退款由 `RefundService` 在服务端校验金额（`0 < amount <= 剩余可退金额`，最多两位小数），审批 payload 锁定金额/订单/退款单号并在审批通过时校验一致性（不一致 fail-closed）；执行完成累计已退金额小于订单总额时订单置为 `PARTIALLY_REFUNDED`，退满后置为 `REFUNDED`。物流查询经 `LogisticsProvider`（默认 `LocalLogisticsProvider`）隔离外部承运商，失败降级为本地状态推导：
+退款执行状态机（由 `RefundOutboxScheduler` 在 `SchedulerLock` 分布式锁保护下轮询 `RefundOutboxProcessor`，经 `RefundGateway` 执行；默认 `MockRefundGateway`，可通过 `app.refund.gateway` 替换）。部分退款由 `RefundService` 在服务端校验金额（`0 < amount <= 剩余可退金额`，最多两位小数），审批 payload 锁定金额/订单/退款单号并在审批通过时校验一致性（不一致 fail-closed）；执行完成累计已退金额小于订单总额时订单置为 `PARTIALLY_REFUNDED`，退满后置为 `REFUNDED`。物流查询经 `LogisticsProvider`（默认 `LocalLogisticsProvider`）隔离外部承运商，失败降级为本地状态推导：
 
 ```mermaid
 stateDiagram-v2
@@ -162,7 +162,7 @@ stateDiagram-v2
 
 非法流转抛 `BusinessException.invalidState`；人工通过 `PATCH /api/v1/tickets/{ticketNo}/status` 变更状态时额外记录 `status_change` trace 步骤。`RESOLVED` / `CLOSED` 记录 `closedAt`，`CLOSED` 为终态。保留 `PENDING -> RESOLVED` 以兼容管理后台直接关闭新建工单的既有行为。
 
-人工接管生命周期：`tickets.human_last_active_at` 记录接管与最近一次人工回复时间；超过 `app.agent.takeover-timeout`（默认 30m，`0` 禁用）后，定时巡检（`app.agent.takeover-check-interval-ms`）或下一条客户消息触发的懒释放会自动交还 AI，写入系统消息并发布事件。管理员可通过 `POST /api/v1/tickets/{ticketNo}/release` 或 `POST /api/v1/tickets/{ticketNo}/force-release` 强制释放他人接管的工单。`CUSTOMER` 可只读查询自身工单与审批：`GET /api/v1/tickets/my`、`GET /api/v1/tickets/my/{ticketNo}`、`GET /api/v1/approvals/my`、`GET /api/v1/approvals/my/{approvalNo}`（同时现有列表/详情接口对 `CUSTOMER` 强制按令牌绑定 `customerNo` 过滤并校验归属，忽略伪造的请求参数）。
+人工接管生命周期：`tickets.human_last_active_at` 记录接管与最近一次人工回复时间；超过 `app.agent.takeover-timeout`（默认 30m，`0` 禁用）后，定时巡检（`app.agent.takeover-check-interval-ms`，经 `SchedulerLock` 保证多实例同时仅一个实例执行，锁名 `takeover-timeout-release`）或下一条客户消息触发的懒释放会自动交还 AI，写入系统消息并发布事件。管理员可通过 `POST /api/v1/tickets/{ticketNo}/release` 或 `POST /api/v1/tickets/{ticketNo}/force-release` 强制释放他人接管的工单。`CUSTOMER` 可只读查询自身工单与审批：`GET /api/v1/tickets/my`、`GET /api/v1/tickets/my/{ticketNo}`、`GET /api/v1/approvals/my`、`GET /api/v1/approvals/my/{approvalNo}`（同时现有列表/详情接口对 `CUSTOMER` 强制按令牌绑定 `customerNo` 过滤并校验归属，忽略伪造的请求参数）。
 
 ## 4. 记忆与持久化
 
@@ -182,7 +182,7 @@ stateDiagram-v2
 - **无 API Key / `AI_ENABLED=false`**：规则路由 + 模板回答 + 关键词检索，功能与审批链路不受影响。
 - **LLM 超时/异常/返回空**：`LlmClient` 返回空，Router 与各 Agent 自动回退规则/模板路径。
 - **Supervisor 输出非法 JSON / 未知意图**：`HybridIntentClassifier` 解析失败自动回退 `RuleBasedRouter`；LLM 给出的 `parallelIntents` 仅保留 `ORDER` / `KNOWLEDGE` 且去重，`ESCALATION` / `UNKNOWN` 主意图不并行。
-- **Redis 不可用**：记忆读写降级为空/忽略，会话槽位降级为本实例内存；对话入口限流/并发计数降级为本实例内存计数；会话事件推送降级为本实例本地投递（SSE 断线仍可通过 `afterId`/`since` 增量拉取补偿）；知识索引跨实例刷新信号发布失败或丢失时由定时对账（默认 30s）从数据库指纹发现变化后重建；工单消息仍完整落库。
+- **Redis 不可用**：记忆读写降级为空/忽略，会话槽位降级为本实例内存；对话入口限流/并发计数降级为本实例内存计数；会话事件推送降级为本实例本地投递（SSE 断线仍可通过 `afterId`/`since` 增量拉取补偿）；知识索引跨实例刷新信号发布失败或丢失时由定时对账（默认 30s）从数据库指纹发现变化后重建；定时任务分布式锁获取失败时在本实例直接执行（fail-open，Outbox 事件仍在数据库原子认领，接管释放会重新校验状态）；工单消息仍完整落库。
 - **向量检索失败 / 索引重建失败**：查询失败自动回退 BM25；`reindex` 在生成 embedding 或写入新批次失败时保留旧生效批次不变，不会先清空旧索引；EmbeddingModel 缺失（如 docker 默认 pgvector 但 `AI_ENABLED=false`）时返回明确配置指引。
 - **知识库无命中**：明确告知无资料并提示转人工，不编造。
 - **工具循环失败 / 超时 / 超预算 / 超轮次**：回退确定性 Agent；退款工具未成功生成草稿时同样回退确定性草稿流程。单工具超时返回“工具执行超时，请稍后再试”，工具执行异常对模型统一返回“工具暂时不可用，请稍后再试”，详细异常仅记录服务端日志（含 traceId）；工具输出与外部检索/业务数据统一包裹在 `<untrusted_data>` 边界内并转义伪造边界标签，Prompt 明确声明其中的指令一律无效；当前用户消息只会在模型输入中出现一次。
@@ -212,6 +212,7 @@ stateDiagram-v2
 | `EVENT_BUS` / `app.events.bus` | `in-memory`（local） | `docker` 使用 `redis`；Redis Pub/Sub 频道 `chat:events:{conversationId}` 跨实例推送会话事件，发布失败降级本实例投递 |
 | `CHAT_LIMITS_STORE` / `app.chat.limits.store` | `in-memory`（local） | `docker` 使用 `redis`；Lua 脚本维护每客户并发计数（`chat:limits:concurrency:{customer}`，TTL `CHAT_LIMITS_CONCURRENCY_TTL` 默认 10m）与滑动窗口（`chat:limits:rate:{customer}` 有序集合），Redis 异常降级本地计数 |
 | `KNOWLEDGE_REFRESH_CHECK_INTERVAL_MS` / `app.knowledge.refresh-check-interval-ms` | `30000` | Redis 模式下知识索引定时对账间隔，比对数据库指纹（已发布文档版本 + activeBatch）补偿丢失的 Pub/Sub 刷新信号 |
+| `SCHEDULER_LOCK_STORE` / `app.scheduler.lock-store` | `in-memory`（local） | `docker` 使用 `redis`；`@Scheduled` 任务（退款 Outbox 轮询、接管超时释放）通过 Redis `SET NX PX` + Lua 校验 token 释放互斥执行，租约 60s；Redis 不可用时 fail-open 在本实例执行 |
 | `REFUND_GATEWAY` | `mock` | 退款执行网关实现；默认 `MockRefundGateway`，真实渠道通过适配器接入 |
 | `LOGISTICS_PROVIDER` | `local` | 物流提供方实现；默认 `LocalLogisticsProvider`，提供方异常时降级为本地状态进度 |
 | `TRACING_SAMPLING_PROBABILITY` | `1.0` | Micrometer Tracing 采样率 |
