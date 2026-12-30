@@ -10,13 +10,16 @@ import java.util.Map;
 /**
  * Structured per-conversation slots used for multi-turn understanding. Kept separate from raw chat
  * memory so routing and agents can rely on deterministic state instead of parsing transcripts.
+ * {@code turnSeq} is the monotonic conversation turn sequence that last committed these slots;
+ * older turns must not overwrite newer slots.
  */
 public record ConversationContextState(
         String lastOrderNo,
         Intent lastIntent,
         PendingClarification pendingClarification,
         BigDecimal pendingRefundAmount,
-        Map<Intent, String> activeTicketIdByDomain) {
+        Map<Intent, String> activeTicketIdByDomain,
+        long turnSeq) {
 
     public ConversationContextState {
         EnumMap<Intent, String> copy = new EnumMap<>(Intent.class);
@@ -31,27 +34,27 @@ public record ConversationContextState(
     }
 
     public static ConversationContextState empty() {
-        return new ConversationContextState(null, null, null, null, Map.of());
+        return new ConversationContextState(null, null, null, null, Map.of(), 0L);
     }
 
     public ConversationContextState withLastOrderNo(String orderNo) {
         return new ConversationContextState(orderNo, lastIntent, pendingClarification,
-                pendingRefundAmount, activeTicketIdByDomain);
+                pendingRefundAmount, activeTicketIdByDomain, turnSeq);
     }
 
     public ConversationContextState withLastIntent(Intent intent) {
         return new ConversationContextState(lastOrderNo, intent, pendingClarification,
-                pendingRefundAmount, activeTicketIdByDomain);
+                pendingRefundAmount, activeTicketIdByDomain, turnSeq);
     }
 
     public ConversationContextState withPendingClarification(PendingClarification clarification) {
         return new ConversationContextState(lastOrderNo, lastIntent, clarification,
-                pendingRefundAmount, activeTicketIdByDomain);
+                pendingRefundAmount, activeTicketIdByDomain, turnSeq);
     }
 
     public ConversationContextState withPendingRefundAmount(BigDecimal amount) {
         return new ConversationContextState(lastOrderNo, lastIntent, pendingClarification,
-                amount, activeTicketIdByDomain);
+                amount, activeTicketIdByDomain, turnSeq);
     }
 
     public ConversationContextState withActiveTicket(Intent domain, String ticketId) {
@@ -61,6 +64,11 @@ public record ConversationContextState(
             next.put(domain, ticketId);
         }
         return new ConversationContextState(lastOrderNo, lastIntent, pendingClarification,
-                pendingRefundAmount, next);
+                pendingRefundAmount, next, turnSeq);
+    }
+
+    public ConversationContextState withTurnSeq(long seq) {
+        return new ConversationContextState(lastOrderNo, lastIntent, pendingClarification,
+                pendingRefundAmount, activeTicketIdByDomain, seq);
     }
 }

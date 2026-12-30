@@ -87,6 +87,12 @@ app:
     # How often Redis-mode instances compare the DB fingerprint to recover missed refresh signals.
     refresh-check-interval-ms: ${KNOWLEDGE_REFRESH_CHECK_INTERVAL_MS:30000}
   chat:
+    consistency:
+      turn-lock-store: ${CHAT_TURN_LOCK_STORE:in-memory}
+      turn-lock-wait: ${CHAT_TURN_LOCK_WAIT:60s}
+      turn-lock-lease: ${CHAT_TURN_LOCK_LEASE:150s}
+      idempotency-wait: ${CHAT_IDEMPOTENCY_WAIT:30s}
+      idempotency-processing-timeout: ${CHAT_IDEMPOTENCY_PROCESSING_TIMEOUT:5m}
     limits:
       enabled: ${CHAT_LIMITS_ENABLED:true}
       store: ${CHAT_LIMITS_STORE:in-memory}

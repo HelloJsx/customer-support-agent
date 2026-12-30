@@ -13,5 +13,12 @@ public record ChatRequest(
 
         @NotBlank(message = "message 不能为空")
         @Size(max = 2000, message = "message 长度不能超过 2000")
-        String message) {
+        String message,
+
+        @Size(max = 128, message = "clientMessageId 长度不能超过 128")
+        String clientMessageId) {
+
+    public ChatRequest(String customerNo, String conversationId, String message) {
+        this(customerNo, conversationId, message, null);
+    }
 }

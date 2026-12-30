@@ -39,6 +39,9 @@ public class Conversation {
     @Column(name = "last_message_at")
     private Instant lastMessageAt;
 
+    @Column(name = "turn_seq", nullable = false)
+    private long turnSeq;
+
     @Version
     @Column(name = "version", nullable = false)
     private long version;

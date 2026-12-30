@@ -54,6 +54,23 @@ public class ConversationMemoryService {
         });
     }
 
+    /**
+     * Replaces the short-term memory with messages rebuilt from the durable transcript (used when
+     * the post-commit memory update failed).
+     */
+    public void replaceHistory(String conversationId, List<ChatMessage> messages) {
+        conversationMemoryLock.execute(conversationId, () -> {
+            ChatMemory memory = memory(conversationId);
+            memory.clear();
+            if (messages != null) {
+                for (ChatMessage message : messages) {
+                    memory.add(message);
+                }
+            }
+            return null;
+        });
+    }
+
     public void clear(String conversationId) {
         conversationMemoryLock.execute(conversationId, () -> {
             memory(conversationId).clear();

@@ -81,7 +81,8 @@ public class ChatController {
 
     private ChatRequest toCommand(ChatMessageRequest request) {
         String customerNo = accessGuard.resolveCustomerNo(request.customerNo());
-        return new ChatRequest(customerNo, request.conversationId(), request.message());
+        return new ChatRequest(customerNo, request.conversationId(), request.message(),
+                request.clientMessageId());
     }
 
     @Operation(summary = "查询会话消息历史",

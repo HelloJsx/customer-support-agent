@@ -20,6 +20,8 @@ app:
   scheduler:
     lock-store: ${SCHEDULER_LOCK_STORE:redis}
   chat:
+    consistency:
+      turn-lock-store: ${CHAT_TURN_LOCK_STORE:redis}
     limits:
       store: ${CHAT_LIMITS_STORE:redis}
   rag:

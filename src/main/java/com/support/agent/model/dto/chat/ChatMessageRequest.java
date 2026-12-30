@@ -21,5 +21,10 @@ public record ChatMessageRequest(
         @Schema(description = "用户消息内容，不能为空", example = "我的订单 ORD-2026001 想退款")
         @NotBlank(message = "message 不能为空")
         @Size(max = 2000, message = "message 长度不能超过 2000")
-        String message) {
+        String message,
+
+        @Schema(description = "客户端消息幂等 ID（可选）；同一客户重复提交相同 ID 时只处理一次并返回原响应",
+                example = "3f4d9a6e-5b7c-4c1e-9a2f-1b0c2d3e4f50")
+        @Size(max = 128, message = "clientMessageId 长度不能超过 128")
+        String clientMessageId) {
 }

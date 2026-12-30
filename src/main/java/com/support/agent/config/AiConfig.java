@@ -23,7 +23,8 @@ import org.springframework.util.StringUtils;
  */
 @Configuration
 @EnableConfigurationProperties({AiProperties.class, RagProperties.class, MemoryProperties.class,
-        AgentProperties.class, ChatLimitProperties.class, RefundProperties.class, LogisticsProperties.class,
+        AgentProperties.class, ChatLimitProperties.class, ChatConsistencyProperties.class,
+        RefundProperties.class, LogisticsProperties.class,
         SecurityProperties.class, EvaluationProperties.class})
 public class AiConfig {
 

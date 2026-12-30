@@ -10,20 +10,27 @@ import com.support.agent.common.util.OrderNumbers;
 import com.support.agent.model.dto.chat.AgentStepView;
 import com.support.agent.model.dto.chat.ChatRequest;
 import com.support.agent.model.dto.chat.ChatResponse;
+import com.support.agent.model.dto.chat.MessageView;
 import com.support.agent.model.dto.chat.StreamMeta;
 import com.support.agent.model.entity.Conversation;
+import com.support.agent.model.entity.RefundRequest;
 import com.support.agent.model.entity.Ticket;
 import com.support.agent.model.enums.AgentType;
 import com.support.agent.model.enums.Intent;
 import com.support.agent.model.enums.MessageRole;
 import com.support.agent.model.enums.PendingClarification;
+import com.support.agent.model.enums.RefundStatus;
 import com.support.agent.model.enums.TicketStatus;
+import com.support.agent.repository.RefundRequestRepository;
 import com.support.agent.service.AgentTraceService;
+import com.support.agent.service.ChatIdempotencyService;
 import com.support.agent.service.ConversationContextStore;
 import com.support.agent.service.ConversationMemoryService;
 import com.support.agent.service.ConversationService;
+import com.support.agent.service.ConversationTurnLock;
 import com.support.agent.service.LlmUsageService;
 import com.support.agent.service.TicketService;
+import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.UserMessage;
 import java.util.ArrayList;
@@ -39,6 +46,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -53,7 +61,10 @@ import org.springframework.util.StringUtils;
  * route intent -> create/attach ticket -> specialist agent -> reviewer -> persist -> respond
  * </pre>
  *
- * Every step is persisted in {@code agent_traces} for auditability.
+ * Every step is persisted in {@code agent_traces} for auditability. Model calls (routing, agents,
+ * reviewer revision) always run outside database transactions; persistence is a short transaction.
+ * Turns of the same conversation are serialized by a non-database turn lock and carry a monotonic
+ * conversation turn sequence; client message ids make retries idempotent.
  */
 @Slf4j
 @Service
@@ -79,46 +90,38 @@ public class AgentOrchestrator {
     private final ConversationContextStore conversationContextStore;
     private final PlatformTransactionManager transactionManager;
     private final TraceSpans traceSpans;
+    private final ChatIdempotencyService chatIdempotencyService;
+    private final ConversationTurnLock conversationTurnLock;
+    private final RefundRequestRepository refundRequestRepository;
 
     /**
-     * Non-streaming variant: preparation and persistence run in short transactions while the
-     * agent dispatch (including LLM calls) runs outside any database transaction.
+     * Non-streaming variant: preparation and persistence run in short transactions while routing,
+     * agent dispatch and reviewer revision (including all LLM calls) run outside any transaction.
      */
     public ChatResponse chat(ChatRequest request) {
         llmUsageService.begin();
-        UUID usageTicketId = null;
-        String usageConversationId = null;
+        TurnUsage usage = new TurnUsage();
+        ChatIdempotencyService.Reservation reservation = null;
         try {
-            TransactionTemplate tx = new TransactionTemplate(transactionManager);
-            Prepared prepared = prepare(request, null, null, null, tx);
-            if (prepared == null) {
-                throw new IllegalStateException("Failed to prepare chat request");
+            reservation = chatIdempotencyService.reserve(request);
+            if (reservation.replay()) {
+                return reservation.replayResponse();
             }
-            if (prepared.ticket() != null) {
-                usageTicketId = prepared.ticket().getId();
-            }
-            usageConversationId = prepared.conversationId();
-            if (prepared.humanResponse() != null) {
-                return prepared.humanResponse();
-            }
-            long agentStarted = System.currentTimeMillis();
-            DispatchOutcome outcome = dispatchWithSpan(prepared);
-            long agentLatency = System.currentTimeMillis() - agentStarted;
-            Persisted persisted = tx.execute(status -> persistResponse(prepared, outcome, agentLatency));
-            if (persisted == null) {
-                throw new IllegalStateException("Failed to persist chat response");
-            }
-            completeTurn(prepared.conversationId(), request.message(), persisted);
-            return persisted.response();
+            ChatIdempotencyService.Reservation activeReservation = reservation;
+            return executeLocked(request, () -> chatLocked(request, activeReservation, usage));
+        } catch (RuntimeException ex) {
+            releaseReservation(reservation);
+            throw ex;
         } finally {
-            flushUsage(usageTicketId, usageConversationId);
+            flushUsage(usage.ticketId, usage.conversationId);
             llmUsageService.clear();
         }
     }
 
     /**
-     * Streaming variant: preparation and persistence run in short transactions while the agent
-     * dispatch (including LLM token streaming) runs outside any database transaction.
+     * Streaming variant: preparation and persistence run in short transactions while routing,
+     * agent dispatch (including LLM token streaming) and reviewer revision run outside any
+     * database transaction.
      *
      * <p>Only low-risk read-only non-tool-loop answers may stream model tokens directly. Sensitive
      * (REFUND / ESCALATION), tool-loop and parallel paths suppress token streaming until the
@@ -128,68 +131,192 @@ public class AgentOrchestrator {
      */
     public ChatResponse chatStreaming(ChatRequest request, ChatStreamListener listener) {
         llmUsageService.begin();
-        UUID usageTicketId = null;
-        String usageConversationId = null;
+        TurnUsage usage = new TurnUsage();
+        ChatIdempotencyService.Reservation reservation = null;
         try {
-            TransactionTemplate tx = new TransactionTemplate(transactionManager);
-            StringBuilder streamedContent = new StringBuilder();
-            Long streamDeadlineNanos = System.nanoTime() + agentProperties.getStreamTimeout().toNanos();
-            Prepared prepared = prepare(request, listener, streamedContent, streamDeadlineNanos, tx);
-            if (prepared == null) {
-                throw new IllegalStateException("Failed to prepare chat request");
+            reservation = chatIdempotencyService.reserve(request);
+            if (reservation.replay()) {
+                return replayStreaming(reservation.replayResponse(), listener);
             }
-            if (prepared.ticket() != null) {
-                usageTicketId = prepared.ticket().getId();
-            }
-            usageConversationId = prepared.conversationId();
-            if (prepared.humanResponse() != null) {
-                ChatResponse human = prepared.humanResponse();
-                listener.onMeta(new StreamMeta(human.conversationId(), human.ticketNo(),
-                        human.intent(), human.confidence(), human.routingReason()));
-                emitChunks(human.answer(), listener);
-                listener.onDone(human);
-                return human;
-            }
-            boolean directStreaming = prepared.context().getTokenSink() != null;
-            listener.onMeta(new StreamMeta(prepared.conversationId(), prepared.ticket().getTicketNo(),
-                    prepared.routing().intent(), prepared.routing().confidence(), prepared.routing().reason()));
-            if (!directStreaming) {
-                listener.onProgress(progressFor(prepared.routing().intent()));
-            }
-            long agentStarted = System.currentTimeMillis();
-            DispatchOutcome outcome = dispatchWithSpan(prepared);
-            long agentLatency = System.currentTimeMillis() - agentStarted;
-            if (!directStreaming && agentProperties.isReviewerEnabled()) {
-                listener.onProgress("正在安全审查回复内容");
-            }
-            Persisted persisted = tx.execute(status -> persistResponse(prepared, outcome, agentLatency));
-            if (persisted == null) {
-                throw new IllegalStateException("Failed to persist chat response");
-            }
-            completeTurn(prepared.conversationId(), request.message(), persisted);
-            ChatResponse response = persisted.response();
-            String finalAnswer = response.answer();
-            if (directStreaming) {
-                String streamed = streamedContent.toString();
-                if (!StringUtils.hasText(streamed)) {
-                    emitChunks(finalAnswer, listener);
-                } else if (!streamed.equals(finalAnswer)) {
-                    listener.onReplace(finalAnswer);
-                }
-            } else {
-                emitChunks(finalAnswer, listener);
-            }
-            listener.onDone(response);
-            return response;
+            ChatIdempotencyService.Reservation activeReservation = reservation;
+            return executeLocked(request,
+                    () -> streamingLocked(request, listener, activeReservation, usage));
+        } catch (RuntimeException ex) {
+            releaseReservation(reservation);
+            throw ex;
         } finally {
-            flushUsage(usageTicketId, usageConversationId);
+            flushUsage(usage.ticketId, usage.conversationId);
             llmUsageService.clear();
         }
     }
 
+    private ChatResponse executeLocked(ChatRequest request, Supplier<ChatResponse> action) {
+        if (StringUtils.hasText(request.conversationId())) {
+            return conversationTurnLock.execute(request.conversationId(), action);
+        }
+        return action.get();
+    }
+
+    private void releaseReservation(ChatIdempotencyService.Reservation reservation) {
+        if (reservation != null && reservation.tracked()) {
+            chatIdempotencyService.release(reservation.recordId());
+        }
+    }
+
+    private ChatResponse chatLocked(ChatRequest request,
+                                    ChatIdempotencyService.Reservation reservation,
+                                    TurnUsage usage) {
+        TransactionTemplate tx = new TransactionTemplate(transactionManager);
+        Prepared prepared = prepare(request, null, null, null, tx);
+        if (prepared == null) {
+            throw new IllegalStateException("Failed to prepare chat request");
+        }
+        usage.ticketId = prepared.ticket() == null ? null : prepared.ticket().getId();
+        usage.conversationId = prepared.conversationId();
+        if (prepared.humanResponse() != null) {
+            ChatResponse human = prepared.humanResponse();
+            appendUserMessageMemoryAfterCommit(prepared.conversationId(), request.message());
+            chatIdempotencyService.completeStandalone(
+                    reservation.recordId(), prepared.conversationId(), human);
+            return human;
+        }
+        long agentStarted = System.currentTimeMillis();
+        DispatchOutcome outcome = dispatchWithSpan(prepared);
+        long agentLatency = System.currentTimeMillis() - agentStarted;
+        ReviewOutcome reviewOutcome = reviewOutsideTransaction(prepared, outcome);
+        Persisted persisted = tx.execute(status -> persistResponse(
+                prepared, outcome, agentLatency, reviewOutcome, reservation.recordId()));
+        if (persisted == null) {
+            throw new IllegalStateException("Failed to persist chat response");
+        }
+        completeTurn(prepared.conversationId(), request.message(), persisted);
+        return persisted.response();
+    }
+
+    private ChatResponse streamingLocked(ChatRequest request, ChatStreamListener listener,
+                                         ChatIdempotencyService.Reservation reservation,
+                                         TurnUsage usage) {
+        TransactionTemplate tx = new TransactionTemplate(transactionManager);
+        StringBuilder streamedContent = new StringBuilder();
+        Long streamDeadlineNanos = System.nanoTime() + agentProperties.getStreamTimeout().toNanos();
+        Prepared prepared = prepare(request, listener, streamedContent, streamDeadlineNanos, tx);
+        if (prepared == null) {
+            throw new IllegalStateException("Failed to prepare chat request");
+        }
+        usage.ticketId = prepared.ticket() == null ? null : prepared.ticket().getId();
+        usage.conversationId = prepared.conversationId();
+        if (prepared.humanResponse() != null) {
+            ChatResponse human = prepared.humanResponse();
+            appendUserMessageMemoryAfterCommit(prepared.conversationId(), request.message());
+            chatIdempotencyService.completeStandalone(
+                    reservation.recordId(), prepared.conversationId(), human);
+            listener.onMeta(new StreamMeta(human.conversationId(), human.ticketNo(),
+                    human.intent(), human.confidence(), human.routingReason()));
+            emitChunks(human.answer(), listener);
+            listener.onDone(human);
+            return human;
+        }
+        boolean directStreaming = prepared.context().getTokenSink() != null;
+        listener.onMeta(new StreamMeta(prepared.conversationId(), prepared.ticket().getTicketNo(),
+                prepared.routing().intent(), prepared.routing().confidence(), prepared.routing().reason()));
+        if (!directStreaming) {
+            listener.onProgress(progressFor(prepared.routing().intent()));
+        }
+        long agentStarted = System.currentTimeMillis();
+        DispatchOutcome outcome = dispatchWithSpan(prepared);
+        long agentLatency = System.currentTimeMillis() - agentStarted;
+        if (!directStreaming && agentProperties.isReviewerEnabled()) {
+            listener.onProgress("正在安全审查回复内容");
+        }
+        ReviewOutcome reviewOutcome = reviewOutsideTransaction(prepared, outcome);
+        Persisted persisted = tx.execute(status -> persistResponse(
+                prepared, outcome, agentLatency, reviewOutcome, reservation.recordId()));
+        if (persisted == null) {
+            throw new IllegalStateException("Failed to persist chat response");
+        }
+        completeTurn(prepared.conversationId(), request.message(), persisted);
+        ChatResponse response = persisted.response();
+        String finalAnswer = response.answer();
+        if (directStreaming) {
+            String streamed = streamedContent.toString();
+            if (!StringUtils.hasText(streamed)) {
+                emitChunks(finalAnswer, listener);
+            } else if (!streamed.equals(finalAnswer)) {
+                listener.onReplace(finalAnswer);
+            }
+        } else {
+            emitChunks(finalAnswer, listener);
+        }
+        listener.onDone(response);
+        return response;
+    }
+
+    private void appendUserMessageMemoryAfterCommit(String conversationId, String userMessage) {
+        try {
+            conversationMemoryService.addUserMessage(conversationId, userMessage);
+        } catch (RuntimeException ex) {
+            log.warn("Failed to update chat memory after human-handled turn; rebuilding: {}",
+                    ex.getMessage());
+            try {
+                rebuildMemoryFromPersisted(conversationId);
+            } catch (RuntimeException rebuildEx) {
+                log.warn("Failed to rebuild chat memory for {}: {}", conversationId, rebuildEx.getMessage());
+            }
+        }
+    }
+
+    private ChatResponse replayStreaming(ChatResponse response, ChatStreamListener listener) {
+        listener.onMeta(new StreamMeta(response.conversationId(), response.ticketNo(),
+                response.intent(), response.confidence(), response.routingReason()));
+        emitChunks(response.answer(), listener);
+        listener.onDone(response);
+        return response;
+    }
+
     private void completeTurn(String conversationId, String userMessage, Persisted persisted) {
-        conversationMemoryService.addTurn(conversationId, userMessage, persisted.response().answer());
-        conversationContextStore.save(conversationId, persisted.contextState());
+        ConversationContextState nextState = persisted.contextState();
+        ConversationContextState current = conversationContextStore.get(conversationId);
+        boolean stale = nextState.turnSeq() < current.turnSeq();
+        if (stale) {
+            log.warn("Skipping stale conversation context update: conversationId={}, turnSeq={} < {}",
+                    conversationId, nextState.turnSeq(), current.turnSeq());
+        } else {
+            try {
+                conversationContextStore.save(conversationId, nextState);
+            } catch (RuntimeException ex) {
+                log.warn("Failed to save conversation context {}: {}", conversationId, ex.getMessage());
+            }
+        }
+        try {
+            if (stale) {
+                rebuildMemoryFromPersisted(conversationId);
+            } else {
+                conversationMemoryService.addTurn(conversationId, userMessage, persisted.response().answer());
+            }
+        } catch (RuntimeException ex) {
+            log.warn("Failed to update chat memory; rebuilding from persisted messages: {}", ex.getMessage());
+            try {
+                rebuildMemoryFromPersisted(conversationId);
+            } catch (RuntimeException rebuildEx) {
+                log.warn("Failed to rebuild chat memory for {}: {}", conversationId, rebuildEx.getMessage());
+            }
+        }
+    }
+
+    private void rebuildMemoryFromPersisted(String conversationId) {
+        List<ChatMessage> rebuilt = new ArrayList<>();
+        for (MessageView message : ticketService.messages(conversationId)) {
+            if (!StringUtils.hasText(message.content())) {
+                continue;
+            }
+            if (message.role() == MessageRole.USER) {
+                rebuilt.add(UserMessage.from(message.content()));
+            } else if (message.role() == MessageRole.ASSISTANT
+                    || message.role() == MessageRole.HUMAN_AGENT) {
+                rebuilt.add(AiMessage.from(message.content()));
+            }
+        }
+        conversationMemoryService.replaceHistory(conversationId, rebuilt);
     }
 
     private DispatchOutcome dispatchWithSpan(Prepared prepared) {
@@ -218,7 +345,8 @@ public class AgentOrchestrator {
         }
         if (preparation.humanResponse() != null) {
             return new Prepared(preparation.conversationId(), request, null, null, null,
-                    ConversationContextState.empty(), preparation.humanResponse(), 0);
+                    ConversationContextState.empty().withTurnSeq(preparation.turnSeq()),
+                    preparation.humanResponse(), 0, preparation.turnSeq());
         }
 
         ConversationContextState contextState = conversationContextStore.get(preparation.conversationId());
@@ -245,18 +373,19 @@ public class AgentOrchestrator {
     private ConversationPreparation prepareConversation(ChatRequest request) {
         Conversation conversation = conversationService.getOrCreate(request.conversationId(), request.customerNo());
         String conversationId = conversation.getId();
+        long turnSeq = conversationService.nextTurnSeq(conversationId);
         List<ChatMessage> history = conversationMemoryService.history(conversationId);
 
         Optional<Ticket> humanTicket = ticketService.findHumanHandledActiveTicket(conversationId);
         if (humanTicket.isPresent()) {
             ChatResponse human = handleHumanHandled(humanTicket.get(), conversationId, request);
-            return new ConversationPreparation(conversationId, List.of(), human);
+            return new ConversationPreparation(conversationId, List.of(), human, turnSeq);
         }
         // The current user message is only added to durable memory after the reply is persisted;
         // agents still receive a turn history ending with it.
         List<ChatMessage> turnHistory = new ArrayList<>(history);
         turnHistory.add(UserMessage.from(request.message()));
-        return new ConversationPreparation(conversationId, List.copyOf(turnHistory), null);
+        return new ConversationPreparation(conversationId, List.copyOf(turnHistory), null, turnSeq);
     }
 
     private Prepared attachTicket(ChatRequest request, ConversationPreparation preparation,
@@ -296,7 +425,8 @@ public class AgentOrchestrator {
                 .streamDeadlineNanos(streamDeadlineNanos)
                 .toolInvocationSink(new CopyOnWriteArrayList<>())
                 .build();
-        return new Prepared(conversationId, request, routing, ticket, context, contextState, null, routeLatency);
+        return new Prepared(conversationId, request, routing, ticket, context, contextState, null,
+                routeLatency, preparation.turnSeq());
     }
 
     /**
@@ -327,7 +457,8 @@ public class AgentOrchestrator {
         };
     }
 
-    private Persisted persistResponse(Prepared prepared, DispatchOutcome outcome, long agentLatency) {
+    private Persisted persistResponse(Prepared prepared, DispatchOutcome outcome, long agentLatency,
+                                      ReviewOutcome reviewOutcome, UUID idempotencyRecordId) {
         Ticket ticket = prepared.ticket();
         String conversationId = prepared.conversationId();
         String userMessage = prepared.request().message();
@@ -419,12 +550,15 @@ public class AgentOrchestrator {
                 userMessage, draft.content(),
                 draft.requiresApproval() ? "approval_required" : "answered", draftLatencyMs));
 
-        AgentResponse reviewed = draft;
-        if (agentProperties.isReviewerEnabled()) {
-            AgentContext reviewContext = prepared.context().withAdditionalIntents(outcome.effectiveIntents());
-            reviewed = reviewWithCorrection(
-                    ticket.getId(), conversationId, turnNo, reviewContext, draft, steps, counter);
+        // Reviewer model calls and deterministic guards already ran outside the transaction; the
+        // short persistence transaction only re-verifies sensitive facts and writes the outcome.
+        for (ReviewStep reviewStep : reviewOutcome.steps()) {
+            steps.add(agentTraceService.record(
+                    ticket.getId(), conversationId, turnNo, counter.next(),
+                    reviewStep.agent(), reviewStep.action(), reviewStep.inputSummary(),
+                    reviewStep.outputSummary(), reviewStep.decision(), reviewStep.latencyMs()));
         }
+        AgentResponse reviewed = verifySensitiveFacts(reviewOutcome.reviewed());
         List<String> effectiveToolsUsed = mergeToolsUsed(reviewed.toolsUsed(), unconsumedInvocations);
 
         ticketService.appendMessage(
@@ -447,7 +581,65 @@ public class AgentOrchestrator {
                 effectiveToolsUsed,
                 List.copyOf(steps),
                 false);
+        chatIdempotencyService.completeInTransaction(idempotencyRecordId, conversationId, response);
         return new Persisted(response, nextState);
+    }
+
+    /**
+     * Re-checks sensitive refund facts at commit time. If the draft amount or status changed while
+     * the reply was being generated/reviewed, the response is replaced with conservative wording
+     * instead of persisting stale approval facts.
+     */
+    private AgentResponse verifySensitiveFacts(AgentResponse reviewed) {
+        GuardrailFacts facts = reviewed.guardrailFacts();
+        if (facts == null || !facts.refundDraftCreated() || !StringUtils.hasText(facts.refundDraftNo())) {
+            return reviewed;
+        }
+        RefundRequest refund = refundRequestRepository
+                .findByRefundNoForUpdate(facts.refundDraftNo()).orElse(null);
+        if (refund == null) {
+            return sensitiveFactResponse(reviewed, facts,
+                    "退款申请状态已变化，请刷新后查看最新审批进度。", false, facts.refundAmount());
+        }
+        boolean amountMatches = facts.refundAmount() == null
+                ? refund.getAmount() == null
+                : refund.getAmount() != null && facts.refundAmount().compareTo(refund.getAmount()) == 0;
+        boolean pendingApproval = refund.getStatus() == RefundStatus.PENDING_APPROVAL;
+        if (amountMatches && pendingApproval) {
+            return reviewed;
+        }
+        String content = amountMatches
+                ? "退款申请状态已更新，请刷新后查看最新审批与退款进度。"
+                : "退款申请金额已更新，请以审批单显示的金额为准。";
+        return sensitiveFactResponse(reviewed, facts, content,
+                pendingApproval && reviewed.requiresApproval(), refund.getAmount());
+    }
+
+    private AgentResponse sensitiveFactResponse(AgentResponse reviewed, GuardrailFacts facts,
+                                                String content, boolean requiresApproval,
+                                                java.math.BigDecimal actualAmount) {
+        GuardrailFacts updatedFacts = GuardrailFacts.builder()
+                .refundDraftCreated(true)
+                .refundDraftNo(StringUtils.hasText(reviewed.refundNo())
+                        ? reviewed.refundNo() : facts.refundDraftNo())
+                .approvalNo(StringUtils.hasText(reviewed.approvalNo())
+                        ? reviewed.approvalNo() : facts.approvalNo())
+                .refundAmount(actualAmount)
+                .refundExecuted(false)
+                .confirmedOrderNos(facts.confirmedOrderNos())
+                .build();
+        return AgentResponse.builder()
+                .agent(reviewed.agent())
+                .content(content)
+                .citations(reviewed.citations())
+                .requiresApproval(requiresApproval)
+                .approvalNo(reviewed.approvalNo())
+                .refundNo(reviewed.refundNo())
+                .toolsUsed(reviewed.toolsUsed())
+                .guardrailFacts(updatedFacts)
+                .pendingClarification(reviewed.pendingClarification())
+                .pendingRefundAmount(reviewed.pendingRefundAmount())
+                .build();
     }
 
     private ToolInvocation findActualTool(List<ToolInvocation> captured, Set<ToolInvocation> consumed, String tool) {
@@ -504,20 +696,25 @@ public class AgentOrchestrator {
                 .withLastIntent(lastIntent)
                 .withPendingClarification(pending)
                 .withPendingRefundAmount(reviewed.pendingRefundAmount())
-                .withActiveTicket(ticket.getIntent(), ticket.getId().toString());
+                .withActiveTicket(ticket.getIntent(), ticket.getId().toString())
+                .withTurnSeq(prepared.turnSeq());
     }
 
-    private AgentResponse reviewWithCorrection(UUID ticketId, String conversationId, int turnNo,
-                                               AgentContext context, AgentResponse draft,
-                                               List<AgentStepView> steps, StepCounter counter) {
+    private ReviewOutcome reviewOutsideTransaction(Prepared prepared, DispatchOutcome outcome) {
+        AgentResponse draft = outcome.response();
+        if (!agentProperties.isReviewerEnabled()) {
+            return new ReviewOutcome(draft, List.of());
+        }
         long reviewStarted = System.currentTimeMillis();
         AgentResponse current = draft;
         int round = 0;
-        Optional<String> violation = reviewerAgent.violation(context, current);
+        List<ReviewStep> steps = new ArrayList<>();
+        AgentContext reviewContext = prepared.context().withAdditionalIntents(outcome.effectiveIntents());
+        Optional<String> violation = reviewerAgent.violation(reviewContext, current);
         while (violation.isPresent() && round < agentProperties.getMaxReviewRounds()
                 && reviewerAgent.canRevise()) {
             long reviseStarted = System.currentTimeMillis();
-            Optional<String> revised = reviewerAgent.revise(context, current, violation.get());
+            Optional<String> revised = reviewerAgent.revise(reviewContext, current, violation.get());
             if (revised.isEmpty()) {
                 break;
             }
@@ -525,18 +722,16 @@ public class AgentOrchestrator {
             AgentResponse previous = current;
             current = withContent(current, revised.get());
             long reviseLatency = System.currentTimeMillis() - reviseStarted;
-            steps.add(agentTraceService.record(
-                    ticketId, conversationId, turnNo, counter.next(), current.agent(), "review_revision",
-                    previous.content(), current.content(), "revised_" + round, reviseLatency));
-            violation = reviewerAgent.violation(context, current);
+            steps.add(new ReviewStep(current.agent(), "review_revision", previous.content(),
+                    current.content(), "revised_" + round, reviseLatency));
+            violation = reviewerAgent.violation(reviewContext, current);
         }
-        AgentResponse reviewed = reviewerAgent.review(context, current);
+        AgentResponse reviewed = reviewerAgent.review(reviewContext, current);
         long reviewLatency = System.currentTimeMillis() - reviewStarted;
-        steps.add(agentTraceService.record(
-                ticketId, conversationId, turnNo, counter.next(), AgentType.REVIEWER, "review_answer",
-                current.content(), reviewed.content(),
-                reviewed.requiresApproval() ? "approval_required" : "approved", reviewLatency));
-        return reviewed;
+        steps.add(new ReviewStep(AgentType.REVIEWER, "review_answer", current.content(),
+                reviewed.content(), reviewed.requiresApproval() ? "approval_required" : "approved",
+                reviewLatency));
+        return new ReviewOutcome(reviewed, steps);
     }
 
     private AgentResponse withContent(AgentResponse response, String content) {
@@ -565,7 +760,6 @@ public class AgentOrchestrator {
 
     private ChatResponse handleHumanHandled(Ticket ticket, String conversationId, ChatRequest request) {
         conversationService.touch(conversationId, request.message());
-        conversationMemoryService.addUserMessage(conversationId, request.message());
         ticketService.appendMessage(ticket.getId(), conversationId, MessageRole.USER,
                 request.message(), List.of(), null);
         AgentStepView step = agentTraceService.recordNext(
@@ -638,7 +832,8 @@ public class AgentOrchestrator {
     private record ConversationPreparation(
             String conversationId,
             List<ChatMessage> history,
-            ChatResponse humanResponse) {
+            ChatResponse humanResponse,
+            long turnSeq) {
     }
 
     private record Prepared(
@@ -649,10 +844,28 @@ public class AgentOrchestrator {
             AgentContext context,
             ConversationContextState contextState,
             ChatResponse humanResponse,
-            long routeLatencyMs) {
+            long routeLatencyMs,
+            long turnSeq) {
     }
 
     private record Persisted(ChatResponse response, ConversationContextState contextState) {
+    }
+
+    private record ReviewStep(
+            AgentType agent,
+            String action,
+            String inputSummary,
+            String outputSummary,
+            String decision,
+            long latencyMs) {
+    }
+
+    private record ReviewOutcome(AgentResponse reviewed, List<ReviewStep> steps) {
+    }
+
+    private static final class TurnUsage {
+        private UUID ticketId;
+        private String conversationId;
     }
 
     private static final class StepCounter {

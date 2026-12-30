@@ -191,7 +191,7 @@ curl -s -X POST http://localhost:8090/api/v1/chat \
   -d '{"message":"我的订单 ORD-2026001 到哪了？"}'
 ```
 
-返回包含 `conversationId`、`ticketNo`、`intent`、`answer`、`citations`、`toolsUsed` 与 `trace`。后续对话带上 `conversationId` 即可延续记忆。
+返回包含 `conversationId`、`ticketNo`、`intent`、`answer`、`citations`、`toolsUsed` 与 `trace`。后续对话带上 `conversationId` 即可延续记忆；请求可附带 `clientMessageId`，同一客户重复提交相同 ID 只产生一个业务轮次并返回原响应（首轮无 `conversationId` 的重复请求返回原会话），相同 ID 对应不同消息内容或显式不同会话会返回 400。同一会话的请求按到达顺序串行处理，后发起但较晚返回的旧响应不会覆盖新的订单槽位。
 
 ### 5.2 退款（触发人工审批）
 
@@ -468,6 +468,9 @@ mvn test
 | `CHAT_LIMITS_ENABLED` | `true` | 对话入口（`/chat`、`/chat/stream`）按有效 `customerNo` 启用限流与并发控制；`false` 关闭 |
 | `CHAT_MAX_REQUESTS_PER_WINDOW` / `CHAT_RATE_LIMIT_WINDOW` | `30` / `1m` | 每个客户在滑动窗口内的最大对话请求数；超限返回 HTTP 429 / `42900` |
 | `CHAT_MAX_CONCURRENT_PER_CUSTOMER` | `2` | 每个客户同时进行的对话请求上限，含流式请求整个管道生命周期；超限返回 HTTP 429 / `42901`（`<=0` 表示不启用该项） |
+| `CHAT_TURN_LOCK_STORE` | `in-memory` | 同会话轮次串行锁：`docker` 默认 `redis`（多实例共享），本地默认进程内公平锁；不占用数据库锁 |
+| `CHAT_TURN_LOCK_WAIT` / `CHAT_TURN_LOCK_LEASE` | `60s` / `150s` | 等待前一轮完成的最长时间与 Redis 锁租约（应大于流式对话上限） |
+| `CHAT_IDEMPOTENCY_WAIT` / `CHAT_IDEMPOTENCY_PROCESSING_TIMEOUT` | `30s` / `5m` | 等待并发重复请求完成的最长时间，以及 `PROCESSING` 幂等记录被判定为遗弃并可重新接管的时长 |
 | `AGENT_TAKEOVER_TIMEOUT` | `30m` | 人工接管空闲超时自动交还 AI（`0` 禁用）；下一条客户消息会触发懒释放 |
 | `AGENT_TAKEOVER_CHECK_INTERVAL_MS` | `300000` | 接管超时定时巡检间隔 |
 | `LOGISTICS_PROVIDER` | `local` | 物流提供方实现；默认 `LocalLogisticsProvider` 根据订单状态输出确定性进度，真实承运商通过 `LogisticsProvider` 适配器接入 |

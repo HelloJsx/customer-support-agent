@@ -38,6 +38,19 @@ public class ConversationService {
         return createWithRetry(UUID.randomUUID().toString(), customerNo);
     }
 
+    /**
+     * Allocates the next monotonic turn sequence for a conversation in a short transaction.
+     * Callers serialize turns per conversation with a non-database lock; this sequence is also
+     * stored in the context state so an older turn can never overwrite newer slots.
+     */
+    @Transactional
+    public long nextTurnSeq(String conversationId) {
+        if (conversationRepository.incrementTurnSeq(conversationId) <= 0) {
+            throw BusinessException.notFound("会话不存在: " + conversationId);
+        }
+        return conversationRepository.findTurnSeqById(conversationId);
+    }
+
     @Transactional
     public void touch(String conversationId, String title) {
         conversationRepository.findByIdForUpdate(conversationId).ifPresent(conversation -> {
