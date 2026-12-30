@@ -21,6 +21,7 @@ public class RefundOutboxScheduler {
 
     private static final Logger log = LoggerFactory.getLogger(RefundOutboxScheduler.class);
     private static final String LOCK_NAME = "refund-outbox-poll";
+    private static final String REAPER_LOCK_NAME = "refund-outbox-reaper";
     private static final Duration LOCK_LEASE = Duration.ofSeconds(60);
 
     private final RefundOutboxProcessor processor;
@@ -31,6 +32,11 @@ public class RefundOutboxScheduler {
         schedulerLock.runExclusive(LOCK_NAME, LOCK_LEASE, this::pollLocked);
     }
 
+    @Scheduled(fixedDelayString = "${app.refund.outbox.reaper-interval-ms:30000}")
+    public void reapStaleEvents() {
+        schedulerLock.runExclusive(REAPER_LOCK_NAME, LOCK_LEASE, this::reapStaleEventsLocked);
+    }
+
     private void pollLocked() {
         try {
             int processed = processor.processDueEvents();
@@ -39,6 +45,17 @@ public class RefundOutboxScheduler {
             }
         } catch (Exception ex) {
             log.error("Refund outbox poll failed", ex);
+        }
+    }
+
+    private void reapStaleEventsLocked() {
+        try {
+            int reclaimed = processor.reclaimStaleEvents();
+            if (reclaimed > 0) {
+                log.warn("Reclaimed {} refund outbox event(s) stuck in PROCESSING", reclaimed);
+            }
+        } catch (Exception ex) {
+            log.error("Refund outbox stale event reaper failed", ex);
         }
     }
 }

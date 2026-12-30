@@ -25,5 +25,8 @@ public class RefundProperties {
         private Duration retryBackoff = Duration.ofSeconds(30);
 
         private int batchSize = 20;
+
+        /** Events stuck in PROCESSING longer than this are reclaimed to FAILED and counted as a retry. */
+        private Duration processingTimeout = Duration.ofMinutes(5);
     }
 }

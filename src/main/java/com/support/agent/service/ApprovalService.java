@@ -14,12 +14,9 @@ import com.support.agent.model.enums.TicketStatus;
 import com.support.agent.repository.ApprovalRequestRepository;
 import com.support.agent.repository.TicketRepository;
 import java.time.Instant;
-import java.time.LocalDate;
-import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ThreadLocalRandom;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -39,21 +36,20 @@ import org.springframework.util.StringUtils;
 public class ApprovalService {
 
     private static final Logger log = LoggerFactory.getLogger(ApprovalService.class);
-    private static final DateTimeFormatter APPROVAL_DATE = DateTimeFormatter.ofPattern("yyyyMMdd");
 
     private final ApprovalRequestRepository approvalRepository;
     private final TicketRepository ticketRepository;
     private final TicketService ticketService;
     private final List<ApprovalActionHandler> actionHandlers;
     private final ObjectMapper objectMapper;
+    private final BusinessNumberGenerator numberGenerator;
 
     @Transactional
     public ApprovalRequest request(ApprovalActionType actionType, UUID ticketId, String conversationId,
                                    String summary, Map<String, Object> payload, String requestedBy) {
         ApprovalRequest request = new ApprovalRequest();
-        request.setApprovalNo(nextApprovalNo());
-        request.setTicketId(ticketId);
-        request.setConversationId(conversationId);
+        request.setApprovalNo(numberGenerator.nextApprovalNo());
+        request.setTicketId(ticketId);        request.setConversationId(conversationId);
         request.setActionType(actionType);
         request.setSummary(summary);
         request.setPayload(writePayload(payload));
@@ -184,16 +180,5 @@ public class ApprovalService {
             log.warn("Failed to serialize approval payload", ex);
             return "{}";
         }
-    }
-
-    private String nextApprovalNo() {
-        for (int attempt = 0; attempt < 10; attempt++) {
-            String candidate = "AP" + LocalDate.now().format(APPROVAL_DATE) + "-"
-                    + Integer.toString(ThreadLocalRandom.current().nextInt(100000, 1000000));
-            if (!approvalRepository.existsByApprovalNo(candidate)) {
-                return candidate;
-            }
-        }
-        throw BusinessException.invalidState("无法生成唯一审批单号，请重试");
     }
 }

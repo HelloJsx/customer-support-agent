@@ -33,4 +33,20 @@ class RefundOutboxSchedulerTest {
 
         verify(processor).processDueEvents();
     }
+
+    @Test
+    void reaperRunsThroughSchedulerLock() {
+        RefundOutboxScheduler scheduler = new RefundOutboxScheduler(processor, schedulerLock);
+        ArgumentCaptor<Runnable> task = ArgumentCaptor.forClass(Runnable.class);
+
+        scheduler.reapStaleEvents();
+
+        verify(schedulerLock).runExclusive(eq("refund-outbox-reaper"), eq(Duration.ofSeconds(60)),
+                task.capture());
+        verifyNoInteractions(processor);
+
+        task.getValue().run();
+
+        verify(processor).reclaimStaleEvents();
+    }
 }

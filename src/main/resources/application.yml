@@ -106,6 +106,8 @@ app:
       max-retries: ${REFUND_OUTBOX_MAX_RETRIES:5}
       retry-backoff: ${REFUND_OUTBOX_RETRY_BACKOFF:30s}
       batch-size: 20
+      processing-timeout: ${REFUND_OUTBOX_PROCESSING_TIMEOUT:5m}
+      reaper-interval-ms: ${REFUND_OUTBOX_REAPER_INTERVAL_MS:30000}
   logistics:
     # Bundled deterministic provider; plug in a real carrier adapter via this selector.
     provider: ${LOGISTICS_PROVIDER:local}

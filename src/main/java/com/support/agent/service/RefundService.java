@@ -18,13 +18,10 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.LocalDate;
-import java.time.format.DateTimeFormatter;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ThreadLocalRandom;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -38,7 +35,6 @@ import org.springframework.transaction.annotation.Transactional;
 public class RefundService {
 
     private static final Duration RETURN_WINDOW = Duration.ofDays(7);
-    private static final DateTimeFormatter REFUND_DATE = DateTimeFormatter.ofPattern("yyyyMMdd");
     private static final EnumSet<RefundStatus> OPEN_STATUSES = EnumSet.of(
             RefundStatus.PENDING_APPROVAL, RefundStatus.APPROVED, RefundStatus.EXECUTING);
 
@@ -46,6 +42,7 @@ public class RefundService {
     private final RefundRequestRepository refundRepository;
     private final TicketService ticketService;
     private final ApprovalService approvalService;
+    private final BusinessNumberGenerator numberGenerator;
 
     @Transactional(readOnly = true, noRollbackFor = BusinessException.class)
     public RefundEligibilityView checkEligibility(String orderNo, String customerNo) {
@@ -106,7 +103,7 @@ public class RefundService {
         }
 
         RefundRequest refund = new RefundRequest();
-        refund.setRefundNo(nextRefundNo());
+        refund.setRefundNo(numberGenerator.nextRefundNo());
         refund.setTicketId(ticketId);
         refund.setOrderNo(orderNo);
         refund.setCustomerNo(customerNo);
@@ -208,16 +205,5 @@ public class RefundService {
 
     private RefundEligibilityView ineligible(String reason) {
         return new RefundEligibilityView(false, reason, BigDecimal.ZERO);
-    }
-
-    private String nextRefundNo() {
-        for (int attempt = 0; attempt < 10; attempt++) {
-            String candidate = "R" + LocalDate.now().format(REFUND_DATE) + "-"
-                    + Integer.toString(ThreadLocalRandom.current().nextInt(100000, 1000000));
-            if (!refundRepository.existsByRefundNo(candidate)) {
-                return candidate;
-            }
-        }
-        throw BusinessException.invalidState("无法生成唯一退款单号，请重试");
     }
 }

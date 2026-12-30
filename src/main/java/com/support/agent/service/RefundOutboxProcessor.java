@@ -61,6 +61,70 @@ public class RefundOutboxProcessor {
         return processed;
     }
 
+    /**
+     * Reclaims outbox events stuck in {@code PROCESSING} beyond
+     * {@code app.refund.outbox.processing-timeout} (e.g. the processing instance crashed): each
+     * stale event is atomically moved back to {@code FAILED} with its retry count incremented, so
+     * it either retries with backoff or finalizes as a failed refund instead of blocking the
+     * refund flow silently.
+     */
+    public int reclaimStaleEvents() {
+        RefundProperties.Outbox config = properties.getOutbox();
+        Duration timeout = config.getProcessingTimeout();
+        if (timeout == null || timeout.isZero() || timeout.isNegative()) {
+            return 0;
+        }
+        Instant now = Instant.now();
+        List<OutboxEvent> stale = outboxRepository.findStaleEvents(
+                OutboxStatus.PROCESSING,
+                now.minus(timeout),
+                PageRequest.of(0, config.getBatchSize()));
+        int reclaimed = 0;
+        for (OutboxEvent event : stale) {
+            if (reclaimStale(event, now, timeout)) {
+                reclaimed++;
+            }
+        }
+        return reclaimed;
+    }
+
+    private boolean reclaimStale(OutboxEvent event, Instant now, Duration timeout) {
+        RefundProperties.Outbox config = properties.getOutbox();
+        int newRetryCount = event.getRetryCount() + 1;
+        boolean finalFailure = newRetryCount >= config.getMaxRetries();
+        String reason = "事件处理超时（PROCESSING 超过 " + Math.max(1L, timeout.toSeconds()) + " 秒未完成）";
+        Duration backoff = config.getRetryBackoff() == null ? Duration.ZERO : config.getRetryBackoff();
+        Instant nextRetryAt = finalFailure ? null : now.plus(backoff.multipliedBy(newRetryCount));
+        String refundNo = event.getAggregateKey();
+        Boolean reclaimed = transactionManager().execute(status -> {
+            int updated = outboxRepository.reclaimStale(
+                    event.getId(),
+                    OutboxStatus.FAILED,
+                    OutboxStatus.PROCESSING,
+                    event.getRetryCount(),
+                    newRetryCount,
+                    reason,
+                    nextRetryAt,
+                    now);
+            if (updated <= 0) {
+                return false;
+            }
+            refundExecutionService.recordFailure(refundNo, reason, finalFailure);
+            return true;
+        });
+        if (!Boolean.TRUE.equals(reclaimed)) {
+            return false;
+        }
+        if (finalFailure) {
+            log.error("Stale refund outbox event exhausted retries: eventId={}, refundNo={}",
+                    event.getId(), refundNo);
+        } else {
+            log.warn("Reclaimed stale refund outbox event: eventId={}, refundNo={}, retry {}/{}",
+                    event.getId(), refundNo, newRetryCount, config.getMaxRetries());
+        }
+        return true;
+    }
+
     private boolean claim(UUID eventId) {
         Integer updated = transactionManager().execute(status -> outboxRepository.claim(
                 eventId,

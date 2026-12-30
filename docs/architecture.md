@@ -112,7 +112,7 @@ stateDiagram-v2
 
 退款草稿创建会在任何写入前校验工单状态合法性；`createDraft` 不再使用 `noRollbackFor`，工单状态异常会向上抛出并回滚事务，不再产生孤儿退款单/审批单。
 
-退款执行状态机（由 `RefundOutboxScheduler` 在 `SchedulerLock` 分布式锁保护下轮询 `RefundOutboxProcessor`，经 `RefundGateway` 执行；默认 `MockRefundGateway`，可通过 `app.refund.gateway` 替换）。部分退款由 `RefundService` 在服务端校验金额（`0 < amount <= 剩余可退金额`，最多两位小数），审批 payload 锁定金额/订单/退款单号并在审批通过时校验一致性（不一致 fail-closed）；执行完成累计已退金额小于订单总额时订单置为 `PARTIALLY_REFUNDED`，退满后置为 `REFUNDED`。物流查询经 `LogisticsProvider`（默认 `LocalLogisticsProvider`）隔离外部承运商，失败降级为本地状态推导：
+退款执行状态机（由 `RefundOutboxScheduler` 在 `SchedulerLock` 分布式锁保护下轮询 `RefundOutboxProcessor`，经 `RefundGateway` 执行；默认 `MockRefundGateway`，可通过 `app.refund.gateway` 替换；另有 reaper 定时扫描 `PROCESSING` 超过 `app.refund.outbox.processing-timeout`（默认 5m）的卡死事件，原子回退为 `FAILED` 并计入一次重试，耗尽重试后走最终失败路径，避免处理实例崩溃导致资金链路静默卡死）。部分退款由 `RefundService` 在服务端校验金额（`0 < amount <= 剩余可退金额`，最多两位小数），审批 payload 锁定金额/订单/退款单号并在审批通过时校验一致性（不一致 fail-closed）；执行完成累计已退金额小于订单总额时订单置为 `PARTIALLY_REFUNDED`，退满后置为 `REFUNDED`。物流查询经 `LogisticsProvider`（默认 `LocalLogisticsProvider`）隔离外部承运商，失败降级为本地状态推导：
 
 ```mermaid
 stateDiagram-v2
@@ -221,6 +221,8 @@ stateDiagram-v2
 | `OTEL_TRACING_EXPORT_ENABLED` | `false` | 是否启用 OTLP span 导出（需配置 `MANAGEMENT_OTLP_TRACING_ENDPOINT`） |
 | `REFUND_OUTBOX_ENABLED` | `true` | 是否启动退款 Outbox 后台轮询；测试可关闭后手动触发处理 |
 | `REFUND_OUTBOX_MAX_RETRIES` / `REFUND_OUTBOX_RETRY_BACKOFF` | `5` / `30s` | 退款执行失败重试上限与退避基数 |
+| `REFUND_OUTBOX_PROCESSING_TIMEOUT` | `5m` | `PROCESSING` 状态超过该阈值视为处理实例异常，被 reaper 回收为 `FAILED` 并计入一次重试（重试耗尽按最终失败处理：退款 `FAILED`、工单升级 `ESCALATED`） |
+| `REFUND_OUTBOX_REAPER_INTERVAL_MS` | `30000` | Outbox 超时回收任务巡检间隔（`SchedulerLock` 锁名 `refund-outbox-reaper`） |
 | `AI_INPUT_COST_PER_MILLION` / `AI_OUTPUT_COST_PER_MILLION` | `0` | 全局默认单价；`app.ai.model-prices.<model>.*` 可按模型覆盖并回退全局值 |
 | `EVALUATION_DATASET` | `classpath:evaluation/cases.jsonl` | 评估数据集资源路径；数据集可自由扩充，验收测试按文件动态校验规模 |
 | `EVALUATION_LLM_JUDGE` | `false` | 开启 AI 时是否启用 LLM-as-judge；`ai-evaluation` profile 默认 `true` |

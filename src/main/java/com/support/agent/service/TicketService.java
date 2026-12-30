@@ -28,8 +28,6 @@ import com.support.agent.repository.TicketMessageRepository;
 import com.support.agent.repository.TicketRepository;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.LocalDate;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
@@ -38,7 +36,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ThreadLocalRandom;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -80,7 +77,6 @@ public class TicketService {
                     TicketStatus.IN_PROGRESS, TicketStatus.RESOLVED, TicketStatus.CLOSED),
             TicketStatus.RESOLVED, EnumSet.of(TicketStatus.CLOSED),
             TicketStatus.CLOSED, EnumSet.noneOf(TicketStatus.class));
-    private static final DateTimeFormatter TICKET_DATE = DateTimeFormatter.ofPattern("yyyyMMdd");
     private static final TypeReference<List<Citation>> CITATION_LIST = new TypeReference<>() {
     };
 
@@ -95,6 +91,7 @@ public class TicketService {
     private final ConversationMemoryService conversationMemoryService;
     private final ConversationEventBus conversationEventBus;
     private final AgentProperties agentProperties;
+    private final BusinessNumberGenerator numberGenerator;
 
     /**
      * Finds or creates a ticket for the current intent instead of reusing any active ticket in the
@@ -120,7 +117,7 @@ public class TicketService {
         };
         return existing.orElseGet(() -> {
             Ticket ticket = new Ticket();
-            ticket.setTicketNo(nextTicketNo());
+            ticket.setTicketNo(numberGenerator.nextTicketNo());
             ticket.setConversationId(conversationId);
             ticket.setCustomerNo(customerNo);
             ticket.setSubject(truncate(StringUtils.hasText(message) ? message : "新的客户咨询", 255));
@@ -134,7 +131,7 @@ public class TicketService {
     @Transactional
     public Ticket createTicket(CreateTicketRequest request) {
         Ticket ticket = new Ticket();
-        ticket.setTicketNo(nextTicketNo());
+        ticket.setTicketNo(numberGenerator.nextTicketNo());
         ticket.setConversationId(StringUtils.hasText(request.conversationId())
                 ? request.conversationId()
                 : "manual-" + UUID.randomUUID());
@@ -521,17 +518,6 @@ public class TicketService {
             log.warn("Failed to deserialize citations", ex);
             return List.of();
         }
-    }
-
-    private String nextTicketNo() {
-        for (int attempt = 0; attempt < 10; attempt++) {
-            String candidate = "T" + LocalDate.now().format(TICKET_DATE) + "-"
-                    + Integer.toString(ThreadLocalRandom.current().nextInt(100000, 1000000));
-            if (!ticketRepository.existsByTicketNo(candidate)) {
-                return candidate;
-            }
-        }
-        throw BusinessException.invalidState("无法生成唯一工单号，请重试");
     }
 
     private String truncate(String text, int maxLength) {

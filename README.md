@@ -460,7 +460,9 @@ mvn test
 | `CHAT_LIMITS_STORE` | `in-memory` | `docker` 使用 `redis`（跨实例共享限流/并发配额）；Redis 不可用时降级本地计数 |
 | `CHAT_LIMITS_CONCURRENCY_TTL` | `10m` | Redis 并发计数键 TTL，防止实例崩溃后槽位永久泄漏 |
 | `KNOWLEDGE_REFRESH_CHECK_INTERVAL_MS` | `30000` | Redis 模式下知识索引定时对账间隔（毫秒），补偿丢失的跨实例刷新信号 |
-| `SCHEDULER_LOCK_STORE` | `in-memory` | `docker` 使用 `redis`；退款 Outbox 轮询与接管超时释放任务通过分布式锁保证多实例每轮仅一个实例执行，Redis 不可用时降级本实例执行 |
+| `SCHEDULER_LOCK_STORE` | `in-memory` | `docker` 使用 `redis`；退款 Outbox 轮询、超时事件回收与接管超时释放任务通过分布式锁保证多实例每轮仅一个实例执行，Redis 不可用时降级本实例执行 |
+| `REFUND_OUTBOX_PROCESSING_TIMEOUT` | `5m` | Outbox 事件停留在 `PROCESSING` 超过该时长后由 reaper 回收为 `FAILED` 并计入一次重试 |
+| `REFUND_OUTBOX_REAPER_INTERVAL_MS` | `30000` | Outbox 卡死事件回收任务巡检间隔（毫秒） |
 | `AGENT_CONVERSATION_EVENTS_HEARTBEAT` | `15s` | 会话事件 SSE（`/chat/{conversationId}/events`）空闲心跳间隔，发送 SSE 注释帧防止代理断开；`0` 关闭 |
 | `AGENT_CONVERSATION_EVENTS_TIMEOUT` | `30m` | 会话事件 SSE 订阅超时，与流式对话的 `AGENT_SSE_TIMEOUT`（120s）独立 |
 | `CHAT_LIMITS_ENABLED` | `true` | 对话入口（`/chat`、`/chat/stream`）按有效 `customerNo` 启用限流与并发控制；`false` 关闭 |
