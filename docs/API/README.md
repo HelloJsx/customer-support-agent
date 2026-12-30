@@ -17,13 +17,13 @@
 
 1. 本地启动应用（默认 `local` profile，H2 内存库，确定性模式）：`./mvnw spring-boot:run`
 2. 在 Apifox 新建项目，选择「导入 → OpenAPI/Swagger」：
-   - 导入 URL：`http://localhost:8080/v3/api-docs`
-   - 若云端导入无法访问本机端口，先导出文件再导入：`curl -s http://localhost:8080/v3/api-docs -o openapi.json`
+   - 导入 URL：`http://localhost:8090/v3/api-docs`
+   - 若云端导入无法访问本机端口，先导出文件再导入：`curl -s http://localhost:8090/v3/api-docs -o openapi.json`
 3. 新建环境 `local`，配置环境变量：
 
    | 变量 | 示例值 | 说明 |
    |---|---|---|
-   | `baseUrl` | `http://localhost:8080` | 服务地址 |
+   | `baseUrl` | `http://localhost:8090` | 服务地址 |
    | `customerNo` | `CUST-001` | 演示客户号 |
    | `customerToken` | 登录后自动写入 | 客户 JWT |
    | `staffToken` | 登录后自动写入 | 员工（AGENT）JWT |

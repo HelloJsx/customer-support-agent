@@ -88,9 +88,9 @@ docs/                 # 架构说明、决策轨迹示例
 # Windows: mvnw.cmd spring-boot:run
 ```
 
-- API：<http://localhost:8080>
-- Swagger：<http://localhost:8080/swagger-ui.html>
-- H2 Console：<http://localhost:8080/h2-console>
+- API：<http://localhost:8090>
+- Swagger：<http://localhost:8090/swagger-ui.html>
+- H2 Console：<http://localhost:8090/h2-console>
   - JDBC URL：`jdbc:h2:mem:customer_support`
   - 用户名：`sa`，密码留空
 
@@ -118,7 +118,7 @@ cp .env.example .env      # 可选：填入 AI_API_KEY
 docker compose up --build
 ```
 
-- 应用：<http://localhost:8080>
+- 应用：<http://localhost:8090>
 - PostgreSQL：`localhost:5432`，库 `customer_support`
 - Redis：`localhost:6379`
 
@@ -145,7 +145,7 @@ OpenAI 兼容端点均可，只需修改 `AI_BASE_URL`。使用 Ollama 时可指
 ```bash
 export RAG_VECTOR_STORE=pgvector
 # 启动后执行一次索引
-curl -X POST http://localhost:8080/api/v1/knowledge/reindex \
+curl -X POST http://localhost:8090/api/v1/knowledge/reindex \
   -H 'X-Service-Key: demo-service-key'
 ```
 
@@ -167,7 +167,7 @@ curl -X POST http://localhost:8080/api/v1/knowledge/reindex \
 客户登录（`CUST-001` / `CUST-002`，默认密码 `demo123456`）：
 
 ```bash
-curl -s -X POST http://localhost:8080/api/v1/auth/customer/login \
+curl -s -X POST http://localhost:8090/api/v1/auth/customer/login \
   -H 'Content-Type: application/json' \
   -d '{"customerNo":"CUST-001","password":"demo123456"}'
 # 记下 data.accessToken，后续客户接口使用 -H "Authorization: Bearer $CUSTOMER_TOKEN"
@@ -176,16 +176,16 @@ curl -s -X POST http://localhost:8080/api/v1/auth/customer/login \
 员工登录（`staff-agent` / `staff-admin`，默认密码 `demo123456`）：
 
 ```bash
-curl -s -X POST http://localhost:8080/api/v1/auth/staff/login \
+curl -s -X POST http://localhost:8090/api/v1/auth/staff/login \
   -H 'Content-Type: application/json' \
   -d '{"username":"staff-agent","password":"demo123456"}'
-curl -s http://localhost:8080/api/v1/auth/staff/me -H "Authorization: Bearer $STAFF_TOKEN"
+curl -s http://localhost:8090/api/v1/auth/staff/me -H "Authorization: Bearer $STAFF_TOKEN"
 ```
 
 ### 5.1 多轮对话
 
 ```bash
-curl -s -X POST http://localhost:8080/api/v1/chat \
+curl -s -X POST http://localhost:8090/api/v1/chat \
   -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $CUSTOMER_TOKEN" \
   -d '{"message":"我的订单 ORD-2026001 到哪了？"}'
@@ -196,7 +196,7 @@ curl -s -X POST http://localhost:8080/api/v1/chat \
 ### 5.2 退款（触发人工审批）
 
 ```bash
-curl -s -X POST http://localhost:8080/api/v1/chat \
+curl -s -X POST http://localhost:8090/api/v1/chat \
   -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $CUSTOMER_TOKEN" \
   -d '{"message":"我要退款，订单 ORD-2026001"}'
@@ -205,10 +205,10 @@ curl -s -X POST http://localhost:8080/api/v1/chat \
 响应中 `requiresApproval=true`，并返回 `approvalNo`。审批列表与决策：
 
 ```bash
-curl -s 'http://localhost:8080/api/v1/approvals?status=PENDING' \
+curl -s 'http://localhost:8090/api/v1/approvals?status=PENDING' \
   -H 'X-API-Key: demo-agent-key'
 
-curl -s -X POST http://localhost:8080/api/v1/approvals/{approvalNo}/decision \
+curl -s -X POST http://localhost:8090/api/v1/approvals/{approvalNo}/decision \
   -H 'Content-Type: application/json' \
   -H 'X-API-Key: demo-admin-key' \
   -d '{"approved":true,"decidedBy":"admin","comment":"符合 7 天无理由退货"}'
@@ -219,17 +219,17 @@ curl -s -X POST http://localhost:8080/api/v1/approvals/{approvalNo}/decision \
 ### 5.3 工单与轨迹
 
 ```bash
-curl -s 'http://localhost:8080/api/v1/tickets?status=WAITING_APPROVAL' \
+curl -s 'http://localhost:8090/api/v1/tickets?status=WAITING_APPROVAL' \
   -H 'X-API-Key: demo-agent-key'
-curl -s http://localhost:8080/api/v1/tickets/{ticketNo} -H 'X-API-Key: demo-agent-key'
-curl -s http://localhost:8080/api/v1/tickets/{ticketNo}/traces -H 'X-API-Key: demo-agent-key'
-curl -s http://localhost:8080/api/v1/tickets/stats -H 'X-API-Key: demo-agent-key'
+curl -s http://localhost:8090/api/v1/tickets/{ticketNo} -H 'X-API-Key: demo-agent-key'
+curl -s http://localhost:8090/api/v1/tickets/{ticketNo}/traces -H 'X-API-Key: demo-agent-key'
+curl -s http://localhost:8090/api/v1/tickets/stats -H 'X-API-Key: demo-agent-key'
 ```
 
 ### 5.4 知识库检索
 
 ```bash
-curl -s -X POST http://localhost:8080/api/v1/knowledge/search \
+curl -s -X POST http://localhost:8090/api/v1/knowledge/search \
   -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $CUSTOMER_TOKEN" \
   -d '{"query":"退款多久到账？","topK":3}'
@@ -243,21 +243,21 @@ curl -s -X POST http://localhost:8080/api/v1/knowledge/search \
 
 ```bash
 # 新增草稿 / 编辑草稿
-curl -s -X POST http://localhost:8080/api/v1/knowledge/documents \
+curl -s -X POST http://localhost:8090/api/v1/knowledge/documents \
   -H 'Content-Type: application/json' -H 'X-API-Key: demo-admin-key' \
   -d '{"docKey":"vip-policy.md","title":"会员政策","contentMd":"# 会员政策\n\n## 权益\n\n会员可享受专属权益。"}'
-curl -s -X PUT http://localhost:8080/api/v1/knowledge/documents/vip-policy.md \
+curl -s -X PUT http://localhost:8090/api/v1/knowledge/documents/vip-policy.md \
   -H 'Content-Type: application/json' -H 'X-API-Key: demo-admin-key' \
   -d '{"title":"会员政策 V2","contentMd":"# 会员政策\n\n## 权益\n\n会员可享受升级后的专属权益。"}'
 
 # 发布（立即生效，无需重启）/ 下架
-curl -s -X POST http://localhost:8080/api/v1/knowledge/documents/vip-policy.md/publish \
+curl -s -X POST http://localhost:8090/api/v1/knowledge/documents/vip-policy.md/publish \
   -H 'X-API-Key: demo-admin-key'
-curl -s -X POST http://localhost:8080/api/v1/knowledge/documents/vip-policy.md/archive \
+curl -s -X POST http://localhost:8090/api/v1/knowledge/documents/vip-policy.md/archive \
   -H 'X-API-Key: demo-admin-key'
 
 # 预览草稿检索效果（不改变在线索引）
-curl -s -X POST http://localhost:8080/api/v1/knowledge/documents/vip-policy.md/preview \
+curl -s -X POST http://localhost:8090/api/v1/knowledge/documents/vip-policy.md/preview \
   -H 'Content-Type: application/json' -H 'X-API-Key: demo-agent-key' \
   -d '{"query":"会员专属权益","topK":3}'
 ```
@@ -267,7 +267,7 @@ curl -s -X POST http://localhost:8080/api/v1/knowledge/documents/vip-policy.md/p
 ### 5.5 评估
 
 ```bash
-curl -s -X POST http://localhost:8080/api/v1/evaluation/run \
+curl -s -X POST http://localhost:8090/api/v1/evaluation/run \
   -H 'X-API-Key: demo-admin-key'
 ```
 
@@ -279,15 +279,15 @@ curl -s -X POST http://localhost:8080/api/v1/evaluation/run \
 
 ```bash
 # 由工单转化（优先取最近一条人工纠偏回复 HUMAN_AGENT，否则按投诉样本处理）
-curl -s -X POST http://localhost:8080/api/v1/evaluation/cases/from-ticket/T20261228-123456 \
+curl -s -X POST http://localhost:8090/api/v1/evaluation/cases/from-ticket/T20261228-123456 \
   -H 'X-API-Key: demo-admin-key'
 # 由会话转化（可带可选 JSON 覆盖 expectedIntent / expectedTool / expectApproval / expectedAnswerContains 等）
-curl -s -X POST http://localhost:8080/api/v1/evaluation/cases/from-conversation/<conversationId> \
+curl -s -X POST http://localhost:8090/api/v1/evaluation/cases/from-conversation/<conversationId> \
   -H 'X-API-Key: demo-admin-key' -H 'Content-Type: application/json' \
   -d '{"sourceType":"THUMBS_DOWN","expectedIntent":"ORDER","expectedTool":"queryOrder"}'
 # 查看 / 删除回流用例
-curl -s http://localhost:8080/api/v1/evaluation/cases -H 'X-API-Key: demo-admin-key'
-curl -s -X DELETE http://localhost:8080/api/v1/evaluation/cases/FB-XXXXXXXXXX -H 'X-API-Key: demo-admin-key'
+curl -s http://localhost:8090/api/v1/evaluation/cases -H 'X-API-Key: demo-admin-key'
+curl -s -X DELETE http://localhost:8090/api/v1/evaluation/cases/FB-XXXXXXXXXX -H 'X-API-Key: demo-admin-key'
 ```
 
 回流时 `EvaluationSanitizer` 会脱敏手机号、邮箱、身份证号、银行卡号与客户编号（保留订单号、金额等回归所需业务事实）；同一来源消息重复转化幂等返回已有用例。确定性模式默认不启用 LLM-as-judge；开启 AI 后可设置 `EVALUATION_LLM_JUDGE=true` 启用 LLM 裁判（裁判输入包含引用片段与 `referenceAnswer` 供忠实度校验，裁判不可用时记为未评分而非直接判用例失败）。独立 `ai-evaluation` profile（`application-ai-evaluation.yml`，默认开启 AI、工具循环与裁判）用于真实 LLM 离线评测，可用测试标签手动运行，不影响默认 `mvn test`：
@@ -299,7 +299,7 @@ AI_API_KEY=sk-... AGENT_TOOL_LOOP_ENABLED=true mvn -Pai-evaluation -Dtest=AiEval
 ### 5.6 流式输出（SSE）
 
 ```bash
-curl -N -X POST http://localhost:8080/api/v1/chat/stream \
+curl -N -X POST http://localhost:8090/api/v1/chat/stream \
   -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $CUSTOMER_TOKEN" \
   -d '{"message":"我的订单 ORD-2026001 到哪了？"}'
@@ -314,11 +314,11 @@ curl -N -X POST http://localhost:8080/api/v1/chat/stream \
 对应接口（`AGENT` / `ADMIN`，服务密钥不可调用接管/回复）：
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/tickets/{ticketNo}/takeover -H 'X-API-Key: demo-agent-key'
-curl -X POST http://localhost:8080/api/v1/tickets/{ticketNo}/messages \
+curl -X POST http://localhost:8090/api/v1/tickets/{ticketNo}/takeover -H 'X-API-Key: demo-agent-key'
+curl -X POST http://localhost:8090/api/v1/tickets/{ticketNo}/messages \
   -H 'Content-Type: application/json' -H 'X-API-Key: demo-agent-key' \
   -d '{"content":"您好，人工客服正在为您处理。"}'
-curl -X POST http://localhost:8080/api/v1/tickets/{ticketNo}/release -H 'X-API-Key: demo-agent-key'
+curl -X POST http://localhost:8090/api/v1/tickets/{ticketNo}/release -H 'X-API-Key: demo-agent-key'
 ```
 
 接管后工单 `humanHandled=true`、`assignee/handledBy` 记录当前客服，客户继续发消息时 AI 暂停自动回复（仅落库并提示等待人工），人工回复以 `HUMAN_AGENT` 角色写入会话并同步记忆。点击“交还 AI”后恢复自动处理；管理员可调用 `POST /api/v1/tickets/{ticketNo}/force-release`（或直接调用 `release`）强制释放他人接管的工单。接管空闲超过 `AGENT_TAKEOVER_TIMEOUT`（默认 `30m`，`0` 禁用）会在定时巡检或下一条客户消息时自动交还 AI 并写入系统消息。
@@ -327,26 +327,26 @@ curl -X POST http://localhost:8080/api/v1/tickets/{ticketNo}/release -H 'X-API-K
 
 ```bash
 # SSE 订阅（先收到 connected 事件，后续推 message 事件，data 为 MessageView JSON）
-curl -N http://localhost:8080/api/v1/chat/{conversationId}/events -H "Authorization: Bearer $CUSTOMER_TOKEN"
+curl -N http://localhost:8090/api/v1/chat/{conversationId}/events -H "Authorization: Bearer $CUSTOMER_TOKEN"
 
 # 断线重连补偿：按消息游标或时间增量拉取
-curl -s 'http://localhost:8080/api/v1/chat/{conversationId}/messages?afterId={messageId}&limit=100' \
+curl -s 'http://localhost:8090/api/v1/chat/{conversationId}/messages?afterId={messageId}&limit=100' \
   -H "Authorization: Bearer $CUSTOMER_TOKEN"
-curl -s 'http://localhost:8080/api/v1/chat/{conversationId}/messages?since=2026-01-01T00:00:00Z' \
+curl -s 'http://localhost:8090/api/v1/chat/{conversationId}/messages?since=2026-01-01T00:00:00Z' \
   -H "Authorization: Bearer $CUSTOMER_TOKEN"
 
 # 客户查询自身工单与审批进度
-curl -s 'http://localhost:8080/api/v1/tickets/my?size=20' -H "Authorization: Bearer $CUSTOMER_TOKEN"
-curl -s http://localhost:8080/api/v1/tickets/my/{ticketNo} -H "Authorization: Bearer $CUSTOMER_TOKEN"
-curl -s 'http://localhost:8080/api/v1/approvals/my?size=20' -H "Authorization: Bearer $CUSTOMER_TOKEN"
-curl -s http://localhost:8080/api/v1/approvals/my/{approvalNo} -H "Authorization: Bearer $CUSTOMER_TOKEN"
+curl -s 'http://localhost:8090/api/v1/tickets/my?size=20' -H "Authorization: Bearer $CUSTOMER_TOKEN"
+curl -s http://localhost:8090/api/v1/tickets/my/{ticketNo} -H "Authorization: Bearer $CUSTOMER_TOKEN"
+curl -s 'http://localhost:8090/api/v1/approvals/my?size=20' -H "Authorization: Bearer $CUSTOMER_TOKEN"
+curl -s http://localhost:8090/api/v1/approvals/my/{approvalNo} -H "Authorization: Bearer $CUSTOMER_TOKEN"
 ```
 
 ### 5.8 Token 与成本统计
 
 ```bash
-curl -s 'http://localhost:8080/api/v1/usage/summary' -H 'X-API-Key: demo-agent-key'
-curl -s 'http://localhost:8080/api/v1/usage/summary?from=2026-01-01T00:00:00Z&to=2026-12-31T23:59:59Z' \
+curl -s 'http://localhost:8090/api/v1/usage/summary' -H 'X-API-Key: demo-agent-key'
+curl -s 'http://localhost:8090/api/v1/usage/summary?from=2026-01-01T00:00:00Z&to=2026-12-31T23:59:59Z' \
   -H 'X-API-Key: demo-admin-key'
 ```
 

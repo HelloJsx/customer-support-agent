@@ -17,7 +17,7 @@ WORKDIR /app
 COPY --from=build /build/target/customer-support-agent-*.jar app.jar
 
 USER app
-EXPOSE 8080
+EXPOSE 8090
 
 ENV JAVA_OPTS="-XX:MaxRAMPercentage=75 -Djava.security.egd=file:/dev/./urandom"
 ENTRYPOINT ["sh", "-c", "java $JAVA_OPTS -jar app.jar"]
