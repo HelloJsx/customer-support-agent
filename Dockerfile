@@ -11,13 +11,13 @@ RUN mvn -B -q -DskipTests package
 # ---------- runtime ----------
 FROM eclipse-temurin:21-jre-alpine
 
-RUN addgroup -S app && adduser -S app -G app
+RUN addgroup -g 10001 -S app && adduser -u 10001 -S app -G app
 WORKDIR /app
 
 COPY --from=build /build/target/customer-support-agent-*.jar app.jar
 
-USER app
+USER 10001:10001
 EXPOSE 8090
 
-ENV JAVA_OPTS="-XX:MaxRAMPercentage=75 -Djava.security.egd=file:/dev/./urandom"
+ENV JAVA_OPTS="-XX:MaxRAMPercentage=75 -Djava.security.egd=file:/dev/./urandom -Djava.io.tmpdir=/tmp"
 ENTRYPOINT ["sh", "-c", "java $JAVA_OPTS -jar app.jar"]

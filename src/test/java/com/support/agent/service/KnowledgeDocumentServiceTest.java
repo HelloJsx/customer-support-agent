@@ -1,6 +1,8 @@
 package com.support.agent.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -12,9 +14,11 @@ import com.support.agent.model.enums.KnowledgeDocumentStatus;
 import com.support.agent.repository.KnowledgeDocumentRepository;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -71,6 +75,23 @@ class KnowledgeDocumentServiceTest {
         TransactionSynchronizationManager.clearSynchronization();
 
         verifyNoInteractions(syncService, refreshPublisher, knowledgeService);
+    }
+
+    @Test
+    void seedToleratesConcurrentInsertConflicts() {
+        when(documentRepository.existsByDocKey(anyString())).thenReturn(false);
+        AtomicInteger saveCalls = new AtomicInteger();
+        when(documentRepository.saveAndFlush(any(KnowledgeDocument.class))).thenAnswer(invocation -> {
+            if (saveCalls.getAndIncrement() == 0) {
+                throw new DataIntegrityViolationException("duplicate doc_key");
+            }
+            return invocation.getArgument(0);
+        });
+
+        int imported = service.seedFromClasspathIfMissing();
+
+        assertThat(imported).isPositive();
+        assertThat(saveCalls.get()).isEqualTo(imported + 1);
     }
 
     private KnowledgeDocument draft(String docKey) {

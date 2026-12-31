@@ -461,6 +461,9 @@ mvn test
 | `CHAT_LIMITS_CONCURRENCY_TTL` | `10m` | Redis 并发计数键 TTL，防止实例崩溃后槽位永久泄漏 |
 | `KNOWLEDGE_REFRESH_CHECK_INTERVAL_MS` | `30000` | Redis 模式下知识索引定时对账间隔（毫秒），补偿丢失的跨实例刷新信号 |
 | `SCHEDULER_LOCK_STORE` | `in-memory` | `docker` 使用 `redis`；退款 Outbox 轮询、超时事件回收与接管超时释放任务通过分布式锁保证多实例每轮仅一个实例执行，Redis 不可用时降级本实例执行 |
+| `DB_POOL_MAX_SIZE` / `DB_POOL_MIN_IDLE` / `DB_POOL_CONNECTION_TIMEOUT` | `20` / `5` / `30000`（docker profile） | 每个副本的 HikariCP 连接池上限、最小空闲与获取超时；多副本部署时需保证 `副本数 × DB_POOL_MAX_SIZE` 小于 PostgreSQL `max_connections`（或前置 PgBouncer） |
+| `REDIS_USERNAME` / `REDIS_PASSWORD` / `REDIS_SSL` | 空 / 空 / `false` | 托管 Redis 的用户名、密码与 TLS 开关（docker profile 生效）；Sentinel/Cluster 通过 Spring Boot 原生 `SPRING_DATA_REDIS_SENTINEL_*` / `SPRING_DATA_REDIS_CLUSTER_*` 环境变量配置 |
+| `SHUTDOWN_TIMEOUT` | `20s` | 优雅停机等待在途请求完成的最长时间（`spring.lifecycle.timeout-per-shutdown-phase`），K8s 清单设为 `30s` |
 | `REFUND_OUTBOX_PROCESSING_TIMEOUT` | `5m` | Outbox 事件停留在 `PROCESSING` 超过该时长后由 reaper 回收为 `FAILED` 并计入一次重试 |
 | `REFUND_OUTBOX_REAPER_INTERVAL_MS` | `30000` | Outbox 卡死事件回收任务巡检间隔（毫秒） |
 | `AGENT_CONVERSATION_EVENTS_HEARTBEAT` | `15s` | 会话事件 SSE（`/chat/{conversationId}/events`）空闲心跳间隔，发送 SSE 注释帧防止代理断开；`0` 关闭 |
@@ -481,6 +484,17 @@ mvn test
 
 Supervisor 返回非法 JSON、未知意图或空结果时自动回退 `RuleBasedRouter`；LLM 输出的 `parallelIntents` 仅保留 `ORDER` / `KNOWLEDGE` 且 `ESCALATION` / `UNKNOWN` 主意图不并行。规则兜底无法匹配时返回 `UNKNOWN`（不误判为 KNOWLEDGE/ESCALATION），由 Clarification Agent 追问澄清；`RuleBasedRouter` 只在“转人工/人工客服/人工服务/找人工”等短语出现时升级人工，“人工审批要多久”等咨询不会被误升级。
 
+### Kubernetes 多副本部署
+
+应用层无状态（JWT 认证、无 session 粘滞），跨实例状态统一放在 PostgreSQL 与 Redis；`deploy/k8s/` 提供 `kustomization.yaml`、ConfigMap、Deployment、Service、Ingress、PDB，以及可选的 ServiceMonitor 与 KEDA ScaledObject：
+
+- 探针：`/actuator/health/liveness`（startup/liveness）与 `/actuator/health/readiness`（readiness，启动 runner 完成后才就绪）；`/actuator/health` 根端点继续对授权调用方展示 DB/Redis 详情。
+- 优雅停机：`preStop` 等待 10s 摘除端点，`terminationGracePeriodSeconds: 60` 覆盖 `SHUTDOWN_TIMEOUT=30s`；SSE 客户端通过 `afterId`/`since` 续传，对话请求通过 `clientMessageId` 幂等重放恢复。
+- 长连接：Ingress 关闭代理缓冲并把读写超时设为 1h；外层 LB 空闲超时需大于 SSE 心跳 15s（`AGENT_CONVERSATION_EVENTS_HEARTBEAT`）。
+- 启动并发安全：Flyway 依赖 PostgreSQL advisory lock；classpath 知识种子逐篇独立事务写入，遇唯一约束冲突直接忽略；演示数据种子关闭；启动向量重建通过 `SchedulerLock`（`knowledge-index-bootstrap`）互斥。
+- 指标与扩缩容：启用 `micrometer-registry-prometheus`，暴露 `/actuator/prometheus`（`ADMIN`/`SERVICE` 权限，`ServiceMonitor` 用独立 Secret 中的 Bearer API key 抓取）；`chat_admission_active` 表示本实例在途对话请求数（同步与流式均持有许可至管道结束），作为按负载扩缩容指标比 CPU 更合适。
+- 依赖：生产需外部 HA PostgreSQL（`pgvector`）与 HA Redis（托管主端点、Sentinel 或 Cluster），按副本数控制连接池总和；`deploy/k8s/secret.env.example` 列出了必须通过 Secret 注入的密码、令牌与 API Key，`deploy/k8s/README.md` 给出部署步骤。详见 [deploy/k8s/README.md](deploy/k8s/README.md)。
+
 ## 8. 生产化待办（骨架已留扩展点）
 
 已完成 P1：
@@ -493,9 +507,9 @@ Supervisor 返回非法 JSON、未知意图或空结果时自动回退 `RuleBase
 仍待扩展：
 
 - 可选的生产化增强：将静态 API Key / 服务密钥升级为可轮换、可吊销的凭证体系（如 API Key 数据库化管理，或接入 OAuth2 / JWT / 统一身份中心），支持租户级角色与审计（当前已接入 Spring Security 无状态认证与角色授权，演示与内部场景已够用）。
+- 前端聊天界面与分布式链路追踪后端（OTLP 导出）部署。
 - 生产化支付/物流渠道适配器（`RefundGateway` / `LogisticsProvider` 已预留扩展点，默认 Mock/Local）。
 - 工单分配、SLA、通知；多客服协同。
-- 前端聊天界面与分布式链路追踪后端（OTLP 导出）部署。
 - 向量索引增量更新与文档版本管理。
 - 评估集持续扩充到真实线上分布并支持人工抽检；人工纠正、投诉与点踩会话已支持一键脱敏回流为评估用例（`POST /api/v1/evaluation/cases/from-ticket/{ticketNo}` / `from-conversation/{conversationId}`）。
 

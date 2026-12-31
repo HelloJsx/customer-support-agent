@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -119,7 +120,11 @@ public class KnowledgeDocumentService {
         return knowledgeService.searchDocuments(sources, request.query(), request.topK());
     }
 
-    @Transactional
+    /**
+     * Imports missing classpath seeds using one repository transaction per document so concurrent
+     * instance startups are safe: the unique {@code doc_key} constraint resolves races and a
+     * duplicate-key violation simply means another instance inserted the same seed first.
+     */
     public int seedFromClasspathIfMissing() {
         List<ClasspathKnowledgeDocuments.Seed> seeds;
         try {
@@ -140,8 +145,12 @@ public class KnowledgeDocumentService {
             document.setStatus(KnowledgeDocumentStatus.PUBLISHED);
             document.setPublishedAt(Instant.now());
             applyMetadata(document, seed.metadata());
-            documentRepository.saveAndFlush(document);
-            imported++;
+            try {
+                documentRepository.saveAndFlush(document);
+                imported++;
+            } catch (DataIntegrityViolationException ex) {
+                log.debug("Knowledge seed {} was inserted concurrently by another instance", seed.docKey());
+            }
         }
         return imported;
     }

@@ -1,0 +1,20 @@
+# Requires KEDA (https://keda.sh). Scales on in-flight chat requests instead of CPU because chat
+# throughput is dominated by LLM/network IO. Adjust serverAddress and the namespace label to match
+# your Prometheus. When Prometheus requires auth add "authModes: bearer" plus "authRef".
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: customer-support-agent
+spec:
+  scaleTargetRef:
+    name: customer-support-agent
+  minReplicaCount: 2
+  maxReplicaCount: 10
+  pollingInterval: 30
+  cooldownPeriod: 300
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus-operated.monitoring.svc.cluster.local:9090
+        query: sum(chat_admission_active{namespace="customer-support-agent"})
+        threshold: "8"

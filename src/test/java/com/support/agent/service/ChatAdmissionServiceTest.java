@@ -116,6 +116,41 @@ class ChatAdmissionServiceTest {
                         .isEqualTo(ErrorCode.CHAT_RATE_LIMITED));
     }
 
+    @Test
+    void tracksActiveRequestsUntilPermitReleased() {
+        ChatLimitProperties properties = properties(1, 100, Duration.ofMinutes(1));
+        ChatAdmissionService service = new ChatAdmissionService(properties);
+
+        assertThat(service.activeRequests()).isZero();
+        ChatAdmissionService.Permit first = service.acquire("CUST-001");
+        assertThat(service.activeRequests()).isEqualTo(1);
+
+        assertThatThrownBy(() -> service.acquire("CUST-001"))
+                .isInstanceOf(BusinessException.class);
+        assertThat(service.activeRequests()).isEqualTo(1);
+
+        ChatAdmissionService.Permit other = service.acquire("CUST-002");
+        assertThat(service.activeRequests()).isEqualTo(2);
+
+        first.close();
+        first.close();
+        assertThat(service.activeRequests()).isEqualTo(1);
+        other.close();
+        assertThat(service.activeRequests()).isZero();
+    }
+
+    @Test
+    void tracksActiveRequestsWhenLimitsAreDisabled() {
+        ChatLimitProperties properties = properties(1, 1, Duration.ofMinutes(1));
+        properties.setEnabled(false);
+        ChatAdmissionService service = new ChatAdmissionService(properties);
+
+        ChatAdmissionService.Permit permit = service.acquire("CUST-001");
+        assertThat(service.activeRequests()).isEqualTo(1);
+        permit.close();
+        assertThat(service.activeRequests()).isZero();
+    }
+
     private ChatLimitProperties properties(int maxConcurrent, int maxRequests, Duration window) {
         ChatLimitProperties properties = new ChatLimitProperties();
         properties.setEnabled(true);

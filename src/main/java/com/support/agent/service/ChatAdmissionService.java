@@ -6,6 +6,7 @@ import com.support.agent.config.ChatLimitProperties;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -32,6 +33,7 @@ public class ChatAdmissionService {
     private final Clock clock;
     private final ChatAdmissionBackend primary;
     private final ChatAdmissionBackend fallback;
+    private final AtomicInteger activeRequests = new AtomicInteger();
 
     @Autowired
     public ChatAdmissionService(ChatLimitProperties properties, StringRedisTemplate redisTemplate) {
@@ -59,54 +61,69 @@ public class ChatAdmissionService {
     }
 
     public Permit acquire(String customerNo) {
-        if (!properties.isEnabled()) {
-            return Permit.NOOP;
-        }
-        String key = StringUtils.hasText(customerNo) ? customerNo.trim() : "anonymous";
+        activeRequests.incrementAndGet();
+        try {
+            if (!properties.isEnabled()) {
+                return new Permit(activeRequests::decrementAndGet);
+            }
+            String key = StringUtils.hasText(customerNo) ? customerNo.trim() : "anonymous";
 
-        int maxConcurrent = properties.getMaxConcurrentPerCustomer();
-        Runnable releaseConcurrency = () -> {
-        };
-        if (maxConcurrent > 0) {
-            Duration concurrencyTtl = concurrencyTtl();
-            ChatAdmissionBackend backend = primary;
-            boolean admitted;
-            try {
-                admitted = primary.tryAcquireConcurrency(key, maxConcurrent, concurrencyTtl);
-            } catch (RuntimeException ex) {
-                log.warn("Admission concurrency store unavailable; falling back to local counters: {}",
-                        ex.getMessage());
-                backend = fallback;
-                admitted = fallback.tryAcquireConcurrency(key, maxConcurrent, concurrencyTtl);
+            int maxConcurrent = properties.getMaxConcurrentPerCustomer();
+            Runnable releaseConcurrency = () -> {
+            };
+            if (maxConcurrent > 0) {
+                Duration concurrencyTtl = concurrencyTtl();
+                ChatAdmissionBackend backend = primary;
+                boolean admitted;
+                try {
+                    admitted = primary.tryAcquireConcurrency(key, maxConcurrent, concurrencyTtl);
+                } catch (RuntimeException ex) {
+                    log.warn("Admission concurrency store unavailable; falling back to local counters: {}",
+                            ex.getMessage());
+                    backend = fallback;
+                    admitted = fallback.tryAcquireConcurrency(key, maxConcurrent, concurrencyTtl);
+                }
+                if (!admitted) {
+                    throw new BusinessException(ErrorCode.CHAT_CONCURRENCY_LIMITED,
+                            "当前客户对话并发数已达上限（" + maxConcurrent + "），请稍后再试");
+                }
+                ChatAdmissionBackend releaseBackend = backend;
+                releaseConcurrency = () -> releaseQuietly(releaseBackend, key);
             }
-            if (!admitted) {
-                throw new BusinessException(ErrorCode.CHAT_CONCURRENCY_LIMITED,
-                        "当前客户对话并发数已达上限（" + maxConcurrent + "），请稍后再试");
-            }
-            ChatAdmissionBackend releaseBackend = backend;
-            releaseConcurrency = () -> releaseQuietly(releaseBackend, key);
-        }
 
-        int maxRequests = properties.getMaxRequestsPerWindow();
-        if (maxRequests > 0) {
-            long now = clock.millis();
-            long windowMillis = Math.max(1L, properties.getWindow().toMillis());
-            boolean allowed;
-            try {
-                allowed = primary.tryAcquireRequest(key, maxRequests, now, windowMillis);
-            } catch (RuntimeException ex) {
-                log.warn("Admission rate store unavailable; falling back to local counters: {}",
-                        ex.getMessage());
-                allowed = fallback.tryAcquireRequest(key, maxRequests, now, windowMillis);
+            int maxRequests = properties.getMaxRequestsPerWindow();
+            if (maxRequests > 0) {
+                long now = clock.millis();
+                long windowMillis = Math.max(1L, properties.getWindow().toMillis());
+                boolean allowed;
+                try {
+                    allowed = primary.tryAcquireRequest(key, maxRequests, now, windowMillis);
+                } catch (RuntimeException ex) {
+                    log.warn("Admission rate store unavailable; falling back to local counters: {}",
+                            ex.getMessage());
+                    allowed = fallback.tryAcquireRequest(key, maxRequests, now, windowMillis);
+                }
+                if (!allowed) {
+                    releaseConcurrency.run();
+                    throw new BusinessException(ErrorCode.CHAT_RATE_LIMITED,
+                            "对话请求过于频繁（" + formatWindow(properties.getWindow()) + "内最多 "
+                                    + maxRequests + " 次），请稍后再试");
+                }
             }
-            if (!allowed) {
-                releaseConcurrency.run();
-                throw new BusinessException(ErrorCode.CHAT_RATE_LIMITED,
-                        "对话请求过于频繁（" + formatWindow(properties.getWindow()) + "内最多 "
-                                + maxRequests + " 次），请稍后再试");
-            }
+            Runnable releaseConcurrencyCounted = releaseConcurrency;
+            return new Permit(() -> {
+                releaseConcurrencyCounted.run();
+                activeRequests.decrementAndGet();
+            });
+        } catch (RuntimeException ex) {
+            activeRequests.decrementAndGet();
+            throw ex;
         }
-        return new Permit(releaseConcurrency);
+    }
+
+    /** Chat requests currently being processed on this instance (sync and streaming). */
+    public int activeRequests() {
+        return activeRequests.get();
     }
 
     private Duration concurrencyTtl() {
@@ -134,9 +151,6 @@ public class ChatAdmissionService {
     }
 
     public static final class Permit implements AutoCloseable {
-
-        static final Permit NOOP = new Permit(() -> {
-        });
 
         private final Runnable release;
         private final AtomicBoolean closed = new AtomicBoolean(false);

@@ -63,7 +63,7 @@ flowchart LR
 8. 短事务内先锁会话行、再锁工单行（`AgentTraceService.allocateTurn` 在锁内用 `MAX+1` 一次性分配本轮 `turn_no` 与起始 `step_no`），将用户消息与 Agent 回复、全部 `agent_traces`（含预计算结果）放在同一事务中原子提交；提交前重新核对退款草稿金额/状态等敏感事实，不一致时改写为保守措辞；同一事务内完成幂等记录。事务提交后再调用 `ConversationMemoryService.addTurn` 追加本轮用户+助手记忆并保存会话槽位（带 `turnSeq`，旧轮次不得覆盖新槽位；记忆更新失败时从持久化 `ticket_messages` 重建）。分发或持久化失败时不会留下无回复的用户消息或记忆条目。
 9. 返回 `ChatResponse`（或经 SSE 输出 `meta` / `token` / `done`，按需附带 `progress` / `replace` 事件），包含完整 `trace`。
 10. 并行 Agent、工具循环并发工具与 SSE 流式服务统一使用 `AsyncContextPropagation.newVirtualThreadExecutor()`（自动传播 MDC `traceId` 与 Spring `SecurityContext`），并行 Agent 与工具任务额外用 `LlmUsageService.wrap` 显式携带请求级用量 collector；超时晚到任务在 collector `flush` 关闭后被忽略，不会污染后续请求。
-11. 可观测性：接入 Micrometer Tracing + OpenTelemetry（`micrometer-tracing-bridge-otel`，OTLP 导出由 `OTEL_TRACING_EXPORT_ENABLED` / `MANAGEMENT_OTLP_TRACING_ENDPOINT` 控制，默认仅进程内记录）；`TraceSpans` 为 `agent.dispatch`、`llm.complete`、`llm.stream`、`llm.tool_loop`、`tool.execute`、`knowledge.vector_search`、`logistics.query`、`refund.gateway_execute` 创建 span 并附加 Agent/模型/Prompt 版本/token/工具名/结果数等标签；`llm_usage` 记录 `prompt_version` 与 `latency_ms`（V11）。
+11. 可观测性：接入 Micrometer Tracing + OpenTelemetry（`micrometer-tracing-bridge-otel`，OTLP 导出由 `OTEL_TRACING_EXPORT_ENABLED` / `MANAGEMENT_OTLP_TRACING_ENDPOINT` 控制，默认仅进程内记录）；`TraceSpans` 为 `agent.dispatch`、`llm.complete`、`llm.stream`、`llm.tool_loop`、`tool.execute`、`knowledge.vector_search`、`logistics.query`、`refund.gateway_execute` 创建 span 并附加 Agent/模型/Prompt 版本/token/工具名/结果数等标签；`llm_usage` 记录 `prompt_version` 与 `latency_ms`（V11）；Micrometer Prometheus 端点 `/actuator/prometheus` 暴露 `chat.admission.active` 等指标（需 `ADMIN`/`SERVICE` 权限）。
 11. 人工/系统消息实时推送：`humanReply`、审批决议系统消息与退款执行结果落库后，在事务提交后通过 `ConversationEventBus` 发布（默认进程内广播，`app.events.bus=redis` 时经 Redis Pub/Sub 频道 `chat:events:{conversationId}` 跨实例广播，各实例经模式订阅分发给本地订阅者；Redis 发布失败降级本地投递）；客户可订阅 `GET /api/v1/chat/{conversationId}/events`（SSE 先发 `connected`，随后推送 `message` 事件；空闲时每 `app.agent.conversation-events-heartbeat`（默认 15s）发送 `:heartbeat` 注释帧保活，独立过期时间 `app.agent.conversation-events-timeout`（默认 30m），响应头带 `Cache-Control: no-cache` 与 `X-Accel-Buffering: no`，写操作按 emitter 串行化，发送失败即取消订阅并结束流），断线重连通过 `GET /api/v1/chat/{conversationId}/messages?afterId=&since=&limit=` 增量补偿。
 
 SSE 流式一致性策略：
@@ -228,7 +228,21 @@ stateDiagram-v2
 | `EVALUATION_DATASET` | `classpath:evaluation/cases.jsonl` | 评估数据集资源路径；数据集可自由扩充，验收测试按文件动态校验规模 |
 | `EVALUATION_LLM_JUDGE` | `false` | 开启 AI 时是否启用 LLM-as-judge；`ai-evaluation` profile 默认 `true` |
 | `EVALUATION_WRITE_ENABLED` | `false`（`local`/`ai-evaluation` 默认 `true`） | 是否允许写入式评估；业务/生产环境保持关闭时 `/evaluation/run` 返回 403 |
-| `SEED_DEMO_DATA` | `false`（`local` 默认 `true`） | 是否在启动时写入演示客户/员工/订单数据 |
+| `SEED_DEMO_DATA` | `false`（`local` 默认 `true`） | 是否在启动时写入演示客户/员工/订单数据；多副本并发启动时重复键冲突会被忽略，生产保持关闭 |
+| `DB_POOL_MAX_SIZE` / `DB_POOL_MIN_IDLE` / `DB_POOL_CONNECTION_TIMEOUT` | `20` / `5` / `30000`（docker profile） | 每个实例 HikariCP 连接池上限、最小空闲与获取超时；K8s 按 `副本数 × DB_POOL_MAX_SIZE < max_connections` 调整，或使用 PgBouncer |
+| `REDIS_USERNAME` / `REDIS_PASSWORD` / `REDIS_SSL` | 空 / 空 / `false` | 托管 Redis 认证与 TLS（docker profile 生效）；Sentinel/Cluster 直接使用 `SPRING_DATA_REDIS_SENTINEL_*` / `SPRING_DATA_REDIS_CLUSTER_*` 环境变量 |
+| `SHUTDOWN_TIMEOUT` | `20s` | 优雅停机等待在途请求完成的最长时间（`spring.lifecycle.timeout-per-shutdown-phase`）；K8s 清单设为 `30s`，需小于 terminationGracePeriodSeconds 减去 preStop |
+
+### 5.2 Kubernetes 多副本部署
+
+`deploy/k8s/` 提供 Kustomize 基础清单（Namespace、ConfigMap、Deployment、Service、Ingress、PDB）及可选 `optional/servicemonitor.yaml`、`optional/keda-scaledobject.yaml`，部署步骤与外部 PostgreSQL/Redis 要求见 `deploy/k8s/README.md`。要点：
+
+- **就绪/存活探针**：启用 `management.endpoint.health.probes.enabled=true`；startup/liveness 使用 `/actuator/health/liveness`，readiness 使用 `/actuator/health/readiness`（`ApplicationRunner` 完成前保持未就绪），根 `/actuator/health` 仍只对 `ADMIN`/`SERVICE` 展示组件详情。
+- **优雅停机与长连接**：`preStop` 等待端点摘除 + `terminationGracePeriodSeconds: 60` + `SHUTDOWN_TIMEOUT=30s`；Ingress 关闭代理缓冲并将读写超时提高到 1h，保持大于 SSE 心跳（默认 15s）；客户端依赖 `clientMessageId` 幂等重放和会话事件 `afterId`/`since` 续传。
+- **启动并发安全**：Flyway 由 PostgreSQL advisory lock 串行；`KnowledgeDocumentService.seedFromClasspathIfMissing` 按文档独立事务写入并使用 `doc_key` 唯一约束冲突兜底（冲突视为已由其他实例写入）；`DataSeeder` 单行独立事务且忽略重复键冲突；`KnowledgeIndexBootstrap` 用 `SchedulerLock`（`knowledge-index-bootstrap`，租约 10 分钟）互斥并在锁内二次检查空表；`KnowledgeDocumentBootstrap` 在导入种子后发布知识索引刷新信号。
+- **连接预算与依赖**：每个副本连接池默认 20（K8s 清单设为 10/2），总连接数需低于 PostgreSQL `max_connections` 或经 PgBouncer；Redis 生产使用 HA/托管端点，认证与 TLS 通过 `REDIS_USERNAME`/`REDIS_PASSWORD`/`REDIS_SSL` 注入，Sentinel/Cluster 可用 Spring Boot 原生 `SPRING_DATA_REDIS_*` 环境变量扩展。
+- **指标与扩缩容**：引入 `micrometer-registry-prometheus`，暴露 `health,info,metrics,prometheus`；`/actuator/prometheus` 保持 `ADMIN`/`SERVICE` 授权（ServiceMonitor 使用专用 Secret 的 Bearer API Key 抓取）；`ChatRuntimeMetrics` 注册 `chat.admission.active` gauge（`ChatAdmissionService` 当前在途对话请求数，同步与流式请求均持有许可直至结束），KEDA ScaledObject 以此指标扩缩容；CPU 不适合作为此类 LLM/IO 密集型负载的主要扩缩容信号。
+- **镜像安全**：Dockerfile 应用用户固定为 UID/GID `10001`，配合 `runAsNonRoot`、只读根文件系统与 `/tmp` emptyDir 挂载运行。
 
 ## 6. 安全边界
 

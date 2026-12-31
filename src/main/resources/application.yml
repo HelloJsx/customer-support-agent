@@ -8,7 +8,7 @@ spring:
   profiles:
     default: local
   lifecycle:
-    timeout-per-shutdown-phase: 20s
+    timeout-per-shutdown-phase: ${SHUTDOWN_TIMEOUT:20s}
   threads:
     virtual:
       enabled: true
@@ -151,10 +151,12 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics
+        include: health,info,metrics,prometheus
   endpoint:
     health:
       show-details: when_authorized
+      probes:
+        enabled: true
   tracing:
     sampling:
       probability: ${TRACING_SAMPLING_PROBABILITY:1.0}
